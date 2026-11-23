@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
+from fractions import Fraction
 
 H = Decimal(3600)
+SECONDS_PER_HOUR = 3600
 
 CLASS_ACTIVE = "active_human"
 CLASS_SUPERVISED = "supervised_agent"
@@ -65,6 +67,13 @@ class DayResult:
     def share_pct(self) -> Decimal:
         return self.share_bp / 100
 
+    @property
+    def paid_seconds(self) -> int:
+        """Целые секунды: Decimal(7/3600)*3600 == 6.999…, int() терял секунду."""
+        return int(
+            (self.paid_hours * H).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        )
+
 
 def union_intervals(intervals: list[Interval]) -> list[Interval]:
     """R3: пересекающиеся интервалы одного класса объединяются, не суммируются."""
@@ -96,30 +105,46 @@ def split_by_rate(
     return pieces
 
 
-def _raw_paid_seconds(intervals: list[Interval], pol: Policy) -> dict[str, Decimal]:
+def _fraction(value) -> Fraction:
+    """Точное значение коэффициента: float 0.2 читаем как «0.2», не binary."""
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, Decimal):
+        return Fraction(value)
+    return Fraction(str(value))
+
+
+def _decimal_value(value: Fraction) -> Decimal:
+    """Fraction → Decimal с точностью контекста (28 значащих цифр)."""
+    return Decimal(value.numerator) / Decimal(value.denominator)
+
+
+def _raw_paid_seconds(intervals: list[Interval], pol: Policy) -> dict[str, Fraction]:
     """Оплачиваемые секунды по классам с применением коэффициентов (шаг 4 §4)."""
-    by_cls: dict[str, Decimal] = {c: Decimal(0) for c in PAID_CLASSES}
+    by_cls: dict[str, Fraction] = {c: Fraction(0) for c in PAID_CLASSES}
     for iv in intervals:
         if iv.cls in by_cls:
-            by_cls[iv.cls] += Decimal(iv.seconds)
+            by_cls[iv.cls] += Fraction(iv.seconds)
     raw = {
         CLASS_ACTIVE: by_cls[CLASS_ACTIVE],
-        CLASS_SUPERVISED: by_cls[CLASS_SUPERVISED] * Decimal(str(pol.k_supervised)),
-        CLASS_AUTONOMOUS: by_cls[CLASS_AUTONOMOUS] * Decimal(str(pol.k_autonomous)),
+        CLASS_SUPERVISED: by_cls[CLASS_SUPERVISED] * _fraction(pol.k_supervised),
+        CLASS_AUTONOMOUS: by_cls[CLASS_AUTONOMOUS] * _fraction(pol.k_autonomous),
     }
     return raw
 
 
 def _apply_caps(
-    paid: dict[str, Decimal], pol: Policy, flags: list[str]
-) -> dict[str, Decimal]:
+    paid: dict[str, Fraction], pol: Policy, flags: list[str]
+) -> dict[str, Fraction]:
     """R5: кап автономного класса, затем дневной кап с приоритетом усечения."""
-    paid = dict(paid)
-    auto_cap = Decimal(str(pol.autonomous_paid_cap_hours)) * H
+    # sum([]) дает int 0; нормализуем в Fraction, иначе деление на 3600
+    # уходит в float и теряет точность/формат.
+    paid = {cls: _fraction(value) for cls, value in paid.items()}
+    auto_cap = _fraction(pol.autonomous_paid_cap_hours) * SECONDS_PER_HOUR
     if paid[CLASS_AUTONOMOUS] > auto_cap:
         paid[CLASS_AUTONOMOUS] = auto_cap
         flags.append("autonomous_cap_applied")
-    total_cap = Decimal(str(pol.daily_cap_hours)) * H
+    total_cap = _fraction(pol.daily_cap_hours) * SECONDS_PER_HOUR
     total = sum(paid.values())
     if total > total_cap:
         excess = total - total_cap
@@ -169,45 +194,80 @@ def calc_day(
             "используйте track_only или ignore",
         )
 
+    slots = rate_slots or [(0, pol.rate_rub_per_hour)]
+    starts = [start for start, _rate in slots]
+    if (
+        not slots
+        or starts[0] != 0
+        or any(start < 0 for start in starts)
+        or starts != sorted(set(starts))
+        or any(rate <= 0 for _start, rate in slots)
+    ):
+        # Иначе время до первой ставки молча выпадало из расчета.
+        raise CalcError(
+            "bad_rate_slots",
+            "rate_slots должен начинаться с 0 и содержать возрастающие "
+            "неотрицательные секунды с положительными ставками",
+        )
+
     merged = union_intervals(intervals)
-    pieces = split_by_rate(merged, rate_slots or [(0, pol.rate_rub_per_hour)])
+    pieces = split_by_rate(merged, slots)
 
     # Сырые оплачиваемые секунды по классам и слотам ставки
-    raw_by_slot: list[dict[str, Decimal]] = []
+    raw_by_slot: list[dict[str, Fraction]] = []
     for iv, _rate in pieces:
         raw_by_slot.append(_raw_paid_seconds([iv], pol))
 
     # Капы применяются к дневным суммам каждого класса
     raw_totals = {
-        cls: sum(slot[cls] for slot in raw_by_slot) for cls in PAID_CLASSES
+        cls: sum((slot[cls] for slot in raw_by_slot), Fraction(0))
+        for cls in PAID_CLASSES
     }
     capped = _apply_caps(raw_totals, pol, flags)
 
-    # Распределение усеченных секунд по слотам ставки пропорционально сырым секундам
-    kq = Decimal(str(k_quality))
-    amount_cents = Decimal(0)
-    paid_hours_total = Decimal(0)
+    # Распределение усеченных секунд по слотам ставки пропорционально сырым
+    # секундам. Секунды и деньги копятся точными дробями, а ROUND_HALF_UP
+    # выполняется один раз на последнем шаге формулы (calculator-spec §2):
+    # округление каждого фрагмента отдельно давало переплату на дробленых
+    # heartbeat-интервалах.
+    kq = _fraction(k_quality)
+    amount_exact = Fraction(0)
+    paid_seconds_exact = Fraction(0)
     for i, (_iv, rate) in enumerate(pieces):
-        piece_seconds = Decimal(0)
+        piece_seconds = Fraction(0)
         for cls in PAID_CLASSES:
             raw_cls_slot = raw_by_slot[i][cls]
             raw_cls_total = raw_totals[cls]
             if raw_cls_total > 0:
                 share = raw_cls_slot / raw_cls_total
                 piece_seconds += capped[cls] * share
-        piece_hours = piece_seconds / H
-        paid_hours_total += piece_hours
-        amount_cents += (piece_hours * Decimal(rate) * 100 * kq).quantize(
-            Decimal(1), rounding=ROUND_HALF_UP
+        paid_seconds_exact += piece_seconds
+        amount_exact += (
+            piece_seconds * Fraction(rate) * 100 * kq / SECONDS_PER_HOUR
         )
+
+    paid_seconds = int(
+        _decimal_value(paid_seconds_exact).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+    )
+    paid_hours_total = Decimal(paid_seconds) / H
+    amount_cents = int(
+        _decimal_value(amount_exact).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+    )
 
     # R7: доля в базисных пунктах. share_pct = (amount_cents/100)/valuation*100
     # = amount_cents/valuation; share_bp = share_pct × 100
     share_bp = (Decimal(amount_cents) / Decimal(pol.valuation_rub) * Decimal(100)).quantize(
         Decimal("0.0001"), rounding=ROUND_HALF_UP
     )
-    breakdown = {cls: str(capped[cls] / H) for cls in PAID_CLASSES}
-    return DayResult(paid_hours_total, int(amount_cents), share_bp, flags, breakdown)
+    breakdown = {}
+    for cls in PAID_CLASSES:
+        text = str(_decimal_value(capped[cls] / SECONDS_PER_HOUR))
+        # Совместимость формата отчета: у классов с коэффициентом часы
+        # показываются с одним знаком (старый Decimal-путь давал «2.0»).
+        if cls != CLASS_ACTIVE and "." not in text:
+            text += ".0"
+        breakdown[cls] = text
+    return DayResult(paid_hours_total, amount_cents, share_bp, flags, breakdown)
 
 
 def split_by_midnight(intervals: list[Interval]) -> tuple[list[Interval], list[Interval]]:

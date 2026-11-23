@@ -17,6 +17,7 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import audit
@@ -30,73 +31,77 @@ from . import models
 
 router = APIRouter(prefix="/v1")
 
+# Сигналы — счетчики, а не журнал работы; 8 КиБ достаточно и ограничивает
+# рост JSON в БД недобросовестным клиентом.
+MAX_SIGNALS_BYTES = 8 * 1024
+
 
 # ---------- схемы запросов ----------
 
 
 class SessionIn(BaseModel):
     session_id: str = Field(min_length=1, max_length=64)
-    participant_id: str
-    project_id: str
-    task_ref: str | None = None
-    branch: str | None = None
+    participant_id: str = Field(min_length=1, max_length=64)
+    project_id: str = Field(min_length=1, max_length=64)
+    task_ref: str | None = Field(default=None, max_length=255)
+    branch: str | None = Field(default=None, max_length=255)
     agent_attached: bool = True
-    started_at_utc: str
+    started_at_utc: str = Field(max_length=40)
 
 
 class HeartbeatIn(BaseModel):
     event_id: str = Field(min_length=1, max_length=64)
-    session_id: str
+    session_id: str = Field(min_length=1, max_length=64)
     seq: int = Field(ge=0)
     cls: str = Field(pattern="^(active_human|supervised_agent|autonomous_agent|idle)$")
-    start_utc: str
-    end_utc: str
+    start_utc: str = Field(max_length=40)
+    end_utc: str = Field(max_length=40)
     signals: dict | None = None
-    received_at_utc: str | None = None
-    # Время отправки события устройством (ISO UTC). В MVP используется для
-    # детектов clock_skew/late_rejected; подпись устройства — M8 (threat-model §4).
+    received_at_utc: str | None = Field(default=None, max_length=40)
+    # Время отправки события устройством (ISO UTC). В production игнорируется:
+    # сервер фиксирует received_at сам (PARTNER_TRUST_CLIENT_RECEIVED_AT=0).
 
 
 class PolicyIn(BaseModel):
-    project_id: str
+    project_id: str = Field(min_length=1, max_length=64)
     params_json: dict
-    approved_by: str
-    reason: str = "обновление политики"
+    approved_by: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="обновление политики", max_length=2000)
 
 
 class RateVersionIn(BaseModel):
-    policy_id: str
+    policy_id: str = Field(min_length=1, max_length=64)
     effective_from: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     value_cents: int = Field(gt=0)
-    reason: str
-    approved_by: str
+    reason: str = Field(min_length=1, max_length=2000)
+    approved_by: str = Field(min_length=1, max_length=128)
 
 
 class DisputeIn(BaseModel):
-    participant_id: str
-    opened_by: str
-    reason: str = Field(min_length=3)
-    interval_ids: list[str] = Field(default_factory=list)
+    participant_id: str = Field(min_length=1, max_length=64)
+    opened_by: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=3, max_length=4000)
+    interval_ids: list[str] = Field(default_factory=list, max_length=1000)
 
 
 class DisputeResolveIn(BaseModel):
-    decided_by: str
+    decided_by: str = Field(min_length=1, max_length=128)
     decision: str = Field(pattern="^(approved|rejected)$")
     # required для approved (корректировка закрытого дня), иначе — ошибка домена
     delta_cents: int | None = None
-    resolution: str | None = None
+    resolution: str | None = Field(default=None, max_length=4000)
 
 
 class GateIn(BaseModel):
     """Снятие гейта юристом: done требует evidence (документ/дата/подписант)."""
 
     status: str = Field(pattern="^(open|done)$")
-    evidence: str = ""
-    actor: str
+    evidence: str = Field(default="", max_length=4000)
+    actor: str = Field(min_length=1, max_length=128)
 
 
 class ActorIn(BaseModel):
-    actor: str
+    actor: str = Field(min_length=1, max_length=128)
 
 
 # ---------- зависимости ----------
@@ -145,7 +150,19 @@ def _tenant_tokens() -> dict[str, dict]:
         )
     tokens: dict[str, dict] = {}
     for token, value in data.items():
+        if not str(token).strip():
+            raise HTTPException(
+                500,
+                {"code": "tenant_tokens_invalid",
+                 "detail": "пустой токен недопустим"},
+            )
         if isinstance(value, str):
+            if not value.strip():
+                raise HTTPException(
+                    500,
+                    {"code": "tenant_tokens_invalid",
+                     "detail": f"токен {token!r}: tenant_id не может быть пустым"},
+                )
             tokens[str(token)] = {"tenant_id": value, "role": "director"}
         elif isinstance(value, dict):
             role = value.get("role") or "director"
@@ -156,8 +173,17 @@ def _tenant_tokens() -> dict[str, dict]:
                      "detail": f"роль {role!r} недопустима для tenant-токена: "
                                f"{', '.join(TENANT_ROLES)}"},
                 )
+            tenant_id = value.get("tenant_id")
+            # Fail closed: иначе tenant-токен без привязки мог бы выбрать
+            # произвольный tenant через заголовок X-Partner-Tenant.
+            if not isinstance(tenant_id, str) or not tenant_id.strip():
+                raise HTTPException(
+                    500,
+                    {"code": "tenant_tokens_invalid",
+                     "detail": f"токен {token!r}: tenant_id обязателен для роли {role}"},
+                )
             tokens[str(token)] = {
-                "tenant_id": value.get("tenant_id"),
+                "tenant_id": tenant_id,
                 "role": role,
                 "participant_id": value.get("participant_id"),
             }
@@ -474,13 +500,25 @@ def create_session(
             session_id=payload.session_id,
             participant_id=payload.participant_id,
             project_id=payload.project_id,
-            task_ref=payload.task_ref,
-            branch=payload.branch,
+            # Пустая строка — тоже «нет привязки» (T-6), а не оплачиваемая задача.
+            task_ref=payload.task_ref or None,
+            branch=payload.branch or None,
             agent_attached=payload.agent_attached,
             started_at_utc=service.parse_utc(payload.started_at_utc).isoformat(timespec="seconds"),
         )
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Параллельный повтор create_session: PK уже занят другим воркером.
+        db.rollback()
+        raced = db.get(models.Session, payload.session_id)
+        if raced is None:
+            raise
+        raced_project = db.get(models.Project, raced.project_id)
+        if raced_project is not None:
+            ensure_project_tenant(db, raced_project, principal)
+        return {"status": "duplicate", "session_id": payload.session_id}
     return {"status": "created", "session_id": payload.session_id}
 
 
@@ -505,6 +543,20 @@ def post_heartbeat(
         project = db.get(models.Project, session.project_id)
         if project is not None:
             ensure_project_tenant(db, project, principal)
+    if payload.signals is not None:
+        encoded = json.dumps(payload.signals, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > MAX_SIGNALS_BYTES:
+            raise HTTPException(
+                413,
+                {"code": "signals_too_large",
+                 "detail": f"signals больше {MAX_SIGNALS_BYTES} байт"},
+            )
+    # Время приема — серверное (time-accounting §3, threat-model T-4).
+    # Клиентское received_at_utc принимается только на тестовых стендах:
+    # иначе подстановка «свежего» времени обходит late_rejected (T-9).
+    received_at = datetime.now(timezone.utc)
+    if settings.trust_client_received_at and payload.received_at_utc:
+        received_at = service.parse_utc(payload.received_at_utc)
     try:
         result = service.ingest_heartbeat(
             db,
@@ -514,11 +566,7 @@ def post_heartbeat(
             cls=payload.cls,
             start_utc=payload.start_utc,
             end_utc=payload.end_utc,
-            received_at=(
-                service.parse_utc(payload.received_at_utc)
-                if payload.received_at_utc
-                else datetime.now(timezone.utc)
-            ),
+            received_at=received_at,
             signals=payload.signals,
         )
     except service.DomainError as err:
@@ -546,6 +594,18 @@ def _verify_device_signature(
             meta={"event": payload.event_id},
         )
         raise HTTPException(403, {"code": "device_invalid", "detail": "устройство не зарегистрировано или отозвано"})
+    session = db.get(models.Session, payload.session_id)
+    if session is not None and device.participant_id != session.participant_id:
+        audit.incident(
+            db, code="device_participant_mismatch", entity="devices",
+            entity_id=device_id,
+            meta={"event": payload.event_id, "session": payload.session_id},
+        )
+        raise HTTPException(
+            403,
+            {"code": "device_participant_mismatch",
+             "detail": "устройство принадлежит другому участнику"},
+        )
     expected = sign_heartbeat(
         device.secret,
         payload.event_id,
@@ -566,7 +626,7 @@ def _verify_device_signature(
 
 
 class DeviceIn(BaseModel):
-    participant_id: str
+    participant_id: str = Field(min_length=1, max_length=64)
     label: str = Field(default="", max_length=128)
 
 
@@ -1118,7 +1178,17 @@ def create_policy_version(
             params_json=payload.params_json,
         )
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Два директора создали версию одновременно — второй получает 409,
+        # а не 500, и перечитывает актуальную версию.
+        db.rollback()
+        raise HTTPException(
+            409,
+            {"code": "policy_conflict",
+             "detail": "политика уже обновлена параллельным запросом; повторите"},
+        )
     audit.record(
         db,
         actor=payload.approved_by,
@@ -1184,7 +1254,12 @@ def create_rate_version(
             approved_by=payload.approved_by,
         )
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return {"status": "duplicate", "policy_id": payload.policy_id,
+                "effective_from": payload.effective_from}
     audit.record(
         db,
         actor=payload.approved_by,

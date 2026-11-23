@@ -32,7 +32,7 @@ def save_day_record(
     policy_version: int = 1,
     cash_share_pct: float = 0.0,
 ) -> str:
-    paid_seconds = int(result.paid_hours * calc.H)
+    paid_seconds = result.paid_seconds
     # Аудит-фикс F2b: cash/equity из политики (R8), а не захардкоженный 0.0.
     cash_cents, equity_cents = calc.cash_split(result.amount_cents, cash_share_pct)
     payload = json.dumps(

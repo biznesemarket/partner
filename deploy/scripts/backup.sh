@@ -21,8 +21,18 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG"; }
 
 dump_once() {
     mkdir -p "$BACKUP_DIR"
+    TMP="$OUT.tmp"
     log "начало дампа → $OUT"
-    pg_dump -Fc | gzip > "$OUT"
+    # Без pipe: в POSIX sh `set -e` не видит падение pg_dump в конвейере
+    # `pg_dump | gzip` (код возврата — у gzip), и битый дамп мог быть
+    # засчитан как успешный. Сначала проверяем код pg_dump, затем сжимаем.
+    if ! pg_dump -Fc > "$TMP"; then
+        log "ОШИБКА: pg_dump завершился с ошибкой"; rm -f "$TMP"; return 1
+    fi
+    if ! gzip -c "$TMP" > "$OUT"; then
+        log "ОШИБКА: gzip не смог сжать дамп"; rm -f "$TMP" "$OUT"; return 1
+    fi
+    rm -f "$TMP"
     # битый дамп не считается бэкапом: проверка сразу после снятия
     if ! gzip -t "$OUT"; then
         log "ОШИБКА: дамп $OUT поврежден (gzip -t)"; rm -f "$OUT"; return 1

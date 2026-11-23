@@ -72,6 +72,8 @@ jobs:
       PARTNER_API_TOKEN: ci-token
       PARTNER_SCHEDULER: "0"
       PARTNER_GRACE_HOURS: "24"
+      # smoke использует фиксированную дату 2026-11-12; только тестовый стенд
+      PARTNER_TRUST_CLIENT_RECEIVED_AT: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

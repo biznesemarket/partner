@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from . import audit, connectors, models
 from .db import get_db
-from .routes import Principal, ensure_project_tenant, get_project, require_token
+from .routes import Principal, ensure_project_tenant, get_project, require_roles, require_token
 
 router = APIRouter(prefix="/v1/connectors", tags=["connectors"])
 
@@ -25,24 +25,28 @@ FACT_KINDS = (
     "dispute_link",
 )
 
+# Публичный вебхук до проверки подписи читает тело в память. GitHub/Forgejo
+# присылают метаданные события; 1 МиБ с запасом, всё большее — 413.
+MAX_WEBHOOK_BYTES = 1024 * 1024
+
 
 class ImportItemIn(BaseModel):
     kind: str = Field(pattern="^(" + "|".join(FACT_KINDS) + ")$")
-    ref: str | None = None
-    task_ref: str | None = None
-    branch: str | None = None
-    actor: str | None = None
-    occurred_at: str | None = None
+    ref: str | None = Field(default=None, max_length=255)
+    task_ref: str | None = Field(default=None, max_length=255)
+    branch: str | None = Field(default=None, max_length=255)
+    actor: str | None = Field(default=None, max_length=128)
+    occurred_at: str | None = Field(default=None, max_length=40)
     payload: dict = Field(default_factory=dict)
 
 
 class ImportIn(BaseModel):
-    project_id: str
-    repo: str
-    forge: str = "github"
-    source: str = "api"
-    delivery_id: str | None = None
-    items: list[ImportItemIn] = Field(default_factory=list, min_length=1)
+    project_id: str = Field(min_length=1, max_length=64)
+    repo: str = Field(min_length=1, max_length=255)
+    forge: str = Field(default="github", max_length=32)
+    source: str = Field(default="api", max_length=16)
+    delivery_id: str | None = Field(default=None, max_length=128)
+    items: list[ImportItemIn] = Field(default_factory=list, min_length=1, max_length=5000)
 
 
 def _raise(err: connectors.ConnectorError) -> None:
@@ -57,7 +61,20 @@ async def webhook(
     db: Session = Depends(get_db),
 ):
     """Прием вебхука GitHub/Forgejo/Gitea с проверкой HMAC-подписи."""
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_WEBHOOK_BYTES:
+        raise HTTPException(
+            413,
+            {"code": "payload_too_large",
+             "detail": f"тело вебхука больше {MAX_WEBHOOK_BYTES} байт"},
+        )
     raw = await request.body()
+    if len(raw) > MAX_WEBHOOK_BYTES:
+        raise HTTPException(
+            413,
+            {"code": "payload_too_large",
+             "detail": f"тело вебхука больше {MAX_WEBHOOK_BYTES} байт"},
+        )
     try:
         payload = json.loads(raw) if raw else {}
     except json.JSONDecodeError:
@@ -121,9 +138,14 @@ def import_facts(
     forge: str,
     payload: ImportIn,
     db: Session = Depends(get_db),
-    principal: Principal = Depends(require_token),
+    principal: Principal = Depends(require_roles("director")),
 ):
-    """Импорт фактов из API платформы (backfill) — идемпотентно по delivery_id."""
+    """Импорт фактов из API платформы (backfill) — идемпотентно по delivery_id.
+
+    Импорт подменяет/дополняет доказательства результата (task_ref, branch),
+    поэтому доступен только директору: участник не должен фабриковать
+    коммиты/PR, влияющие на оплату собственных сессий.
+    """
     if forge not in connectors.FORGES:
         raise HTTPException(404, {"code": "unknown_forge", "detail": forge})
     try:

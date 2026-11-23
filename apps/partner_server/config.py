@@ -17,6 +17,10 @@ class Settings:
     scheduler_enabled: bool = False
     # Грейс приема опоздавших событий в часах (time-accounting.md §7, T-08/T-09)
     grace_hours: float = 24.0
+    # Только для тестовых стендов: доверять received_at_utc из запроса.
+    # В production время приема — серверное (time-accounting §3, threat-model T-4):
+    # иначе клиент подставляет «свежее» время и обходит late_rejected.
+    trust_client_received_at: bool = False
     # Часовой пояс закрытия дня по умолчанию (переопределяется политикой проекта)
     close_tz: str = "Europe/Moscow"
     # M6.3 каналы доставки дайджестов. Порядок: агент-чат (основной),
@@ -66,6 +70,8 @@ class Settings:
             api_token=os.getenv("PARTNER_API_TOKEN", ""),
             scheduler_enabled=os.getenv("PARTNER_SCHEDULER", "0") == "1",
             grace_hours=float(os.getenv("PARTNER_GRACE_HOURS", "24")),
+            trust_client_received_at=os.getenv("PARTNER_TRUST_CLIENT_RECEIVED_AT", "0")
+            == "1",
             close_tz=os.getenv("PARTNER_CLOSE_TZ", cls.close_tz),
             agent_chat_url=os.getenv("PARTNER_AGENT_CHAT_URL", ""),
             agent_chat_token=os.getenv("PARTNER_AGENT_CHAT_TOKEN", ""),

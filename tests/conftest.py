@@ -93,10 +93,15 @@ def client(factory):
     # Lifespan (catch-up/retry) не должен трогать локальную data/*.db:
     # направляем его на тестовую БД той же фикстуры.
     old_db_url = settings.db_url
+    old_trust = settings.trust_client_received_at
     object.__setattr__(settings, "db_url", str(factory.kw["bind"].url))
+    # Тесты управляют временем приема через received_at_utc (детерминированные
+    # даты 2026-11-12); production по умолчанию это поле игнорирует.
+    object.__setattr__(settings, "trust_client_received_at", True)
     try:
         with TestClient(app) as test_client:  # lifespan: catch-up
             yield test_client
     finally:
         object.__setattr__(settings, "db_url", old_db_url)
+        object.__setattr__(settings, "trust_client_received_at", old_trust)
         app.dependency_overrides.pop(get_db, None)

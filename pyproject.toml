@@ -4,7 +4,8 @@ version = "1.3.0"
 description = "Партнер — учет времени работы с ИИ-агентом и ежедневного начисления долей"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "LicenseRef-Proprietary"
+license-files = ["LICENSE"]
 authors = [{ name = "Проект «Партнер»" }]
 dependencies = [
     "typer>=0.12",
@@ -43,7 +44,8 @@ partner-connector = "partner_connectors.cli:app"
 partner-seed = "partner_server.seed:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+# Нижняя граница закрывает CVE-2024-6345 и PYSEC-2026-3447/GHSA-xmj3-9gf7-h52w
+requires = ["setuptools>=84.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

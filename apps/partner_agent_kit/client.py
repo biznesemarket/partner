@@ -36,6 +36,16 @@ Transport = Callable[
 ]
 
 
+# Эндпоинты, где сервер выбирает проект через ?project_id=. Для /notifications
+# фильтр не добавляем: у legacy-уведомлений project_id NULL, а участник и так
+# ограничен recipient=self.
+_PROJECT_SCOPED_PREFIXES = ("/days/", "/digest/", "/status/", "/snapshots", "/legal/export")
+
+
+def _project_scoped(path: str) -> bool:
+    return path.startswith(_PROJECT_SCOPED_PREFIXES)
+
+
 def _decode_detail(data: dict) -> tuple[str, str]:
     detail = data.get("detail")
     if isinstance(detail, dict):
@@ -85,11 +95,15 @@ class PartnerClient:
         *,
         timeout: float = 15.0,
         transport: Transport | None = None,
+        project_id: str = "",
     ):
         self.base_url = base_url.rstrip("/")
         self.api_token = api_token
         self.timeout = timeout
         self.transport = transport or urllib_transport
+        # v1.2: сервер выбирает проект через ?project_id=; без него в
+        # мультипроектном tenant молча берется лексикографически первый.
+        self.project_id = project_id
 
     def _request(
         self,
@@ -99,6 +113,13 @@ class PartnerClient:
         extra_headers: dict[str, str] | None = None,
     ) -> dict:
         url = self.base_url + "/v1" + path
+        if (
+            self.project_id
+            and _project_scoped(path)
+            and "project_id=" not in url
+        ):
+            sep = "&" if "?" in url else "?"
+            url += sep + urllib.parse.urlencode({"project_id": self.project_id})
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {
             "Accept": "application/json",

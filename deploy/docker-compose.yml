@@ -16,6 +16,8 @@ x-server-env: &server-env
   PARTNER_SCHEDULER: "1"                 # джоба закрытия дня 00:00 (ADR-0017)
   PARTNER_CLOSE_TZ: ${PARTNER_CLOSE_TZ:-Europe/Moscow}
   PARTNER_GRACE_HOURS: ${PARTNER_GRACE_HOURS:-24}
+  # только тестовые стенды; в production 0 — время приема серверное
+  PARTNER_TRUST_CLIENT_RECEIVED_AT: ${PARTNER_TRUST_CLIENT_RECEIVED_AT:-0}
   PARTNER_DISPUTE_DAYS: ${PARTNER_DISPUTE_DAYS:-3}
   PARTNER_LEGAL_FILE: /srv/legal/legal.yaml
   # каналы доставки M6 (необязательные)

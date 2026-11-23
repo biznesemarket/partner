@@ -191,13 +191,24 @@ def deliver(sess: Session, n: models.Notification) -> bool:
     return False
 
 
-def retry_pending(sess: Session) -> dict:
-    """Повтор недоставленных уведомлений (вызывается планировщиком и при старте)."""
-    rows = sess.scalars(
-        select(models.Notification)
-        .where(models.Notification.status == PENDING)
-        .order_by(models.Notification.created_at)
-    ).all()
+def retry_pending(
+    sess: Session,
+    *,
+    tenant_id: str | None = None,
+    project_id: str | None = None,
+) -> dict:
+    """Повтор недоставленных уведомлений (вызывается планировщиком и при старте).
+
+    tenant_id/project_id сужают область: планировщик вызывает функцию для
+    каждого проекта, и без фильтра одно и то же уведомление получало бы
+    notify_max_attempts неудачных попыток за один цикл по всем проектам.
+    """
+    stmt = select(models.Notification).where(models.Notification.status == PENDING)
+    if tenant_id:
+        stmt = stmt.where(models.Notification.tenant_id == tenant_id)
+    if project_id:
+        stmt = stmt.where(models.Notification.project_id == project_id)
+    rows = sess.scalars(stmt.order_by(models.Notification.created_at)).all()
     sent = 0
     for n in rows:
         if deliver(sess, n):
@@ -245,7 +256,19 @@ def dispatch_monthly(sess: Session, project: models.Project, month: str) -> list
             )
         }
     )
+    existing = {
+        (n.recipient, (n.payload_json or {}).get("month"))
+        for n in sess.scalars(
+            select(models.Notification)
+            .where(models.Notification.kind == "month_digest")
+            .where(models.Notification.project_id == project.project_id)
+        ).all()
+    }
     for pid in participant_ids:
+        # Планировщик может проснуться несколько раз 1-го числа (несколько
+        # проектов/поясов, рестарт): месячный дайджест за месяц — один раз.
+        if (pid, month) in existing:
+            continue
         try:
             md = digest.month_digest(sess, project, pid, month)
         except digest.DigestError:

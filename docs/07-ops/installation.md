@@ -39,6 +39,10 @@ docker compose -f deploy/docker-compose.yml ps   # migrate = Exit 0, server = he
 вебхуки возвращают 503. URL вебхука: `https://<host>/v1/connectors/github/webhook`
 (аналогично `forgejo`/`gitea`).
 
+Время приема heartbeat всегда серверное. `PARTNER_TRUST_CLIENT_RECEIVED_AT=1`
+разрешает доверять клиентскому `received_at_utc` — только для тестовых
+стендов; в production оставляйте `0`, иначе обходится `late_rejected`.
+
 Мультитенантность v1.2: `PARTNER_TENANT_TOKENS` — JSON-карта
 `{"<token>": "<tenant_id>"}` (или `{"<token>": {"tenant_id": "...",
 "role": "director", "participant_id": "..."}}`). Токен из карты видит только

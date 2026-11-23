@@ -10,7 +10,7 @@ DoD итерации: «дайджест дня содержит только ч
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -170,11 +170,18 @@ def _month_unclosed_days(
     sess: Session, project: models.Project, participant_id: str, month: str, tz: ZoneInfo
 ) -> list[str]:
     """Дни месяца с интервалами, но без закрытой записи (pending-статус)."""
+    month_start = datetime.fromisoformat(month + "-01T00:00:00").replace(tzinfo=tz)
+    next_month = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+    lower_iso = month_start.astimezone(timezone.utc).isoformat(timespec="seconds")
+    upper_iso = next_month.astimezone(timezone.utc).isoformat(timespec="seconds")
     rows = sess.execute(
         select(models.Interval.start_utc, models.Interval.end_utc)
         .join(models.Session, models.Interval.session_id == models.Session.session_id)
         .where(models.Session.participant_id == participant_id)
         .where(models.Session.project_id == project.project_id)
+        # Без границ месяца дайджест перебирал всю историю интервалов.
+        .where(models.Interval.end_utc > lower_iso)
+        .where(models.Interval.start_utc < upper_iso)
     ).all()
     dates = set()
     for start_s, end_s in rows:
@@ -200,8 +207,10 @@ def _month_unclosed_days(
 
 def month_digest(sess: Session, project: models.Project, participant_id: str, month: str) -> dict:
     """Итог месяца: оплачиваемые часы, вклад ₽, доли, остаток пула, pending."""
-    if not (len(month) == 7 and month[4] == "-"):
-        raise DigestError("bad_month", f"ожидается формат YYYY-MM, получено {month!r}")
+    try:
+        service.parse_month(month)
+    except service.DomainError as err:
+        raise DigestError(err.code, err.message) from err
     rows = sess.scalars(
         select(models.DayRecord)
         .where(models.DayRecord.participant_id == participant_id)

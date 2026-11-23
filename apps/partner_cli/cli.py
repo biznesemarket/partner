@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import pathlib
+import urllib.parse
 import zoneinfo
 from decimal import Decimal
 
@@ -290,9 +291,17 @@ def policy_set(
 
 
 def _server_request(
-    method: str, path: str, body: dict | None = None, server_url: str | None = None
+    method: str,
+    path: str,
+    body: dict | None = None,
+    server_url: str | None = None,
+    project_id: str | None = None,
 ) -> dict:
-    """Вызов HTTP API сервера «Партнер» (M6). Ошибки домена — человекочитаемо."""
+    """Вызов HTTP API сервера «Партнер» (M6). Ошибки домена — человекочитаемо.
+
+    project_id обязателен для мультипроектных tenant: сервер иначе берет
+    лексикографически первый проект (options --project раньше игнорировались).
+    """
     import json
     import os
     import urllib.error
@@ -305,6 +314,9 @@ def _server_request(
             "через сервер: PARTNER_SERVER_URL=http://localhost:8000 partner dispute …[/red]"
         )
         raise typer.Exit(1)
+    if project_id and "project_id=" not in path:
+        sep = "&" if "?" in path else "?"
+        path += sep + urllib.parse.urlencode({"project_id": project_id})
     url = base.rstrip("/") + "/v1" + path
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -321,6 +333,9 @@ def _server_request(
         raise typer.Exit(1)
     except urllib.error.URLError as err:
         console.print(f"[red]сервер недоступен ({base}): {err.reason}[/red]")
+        raise typer.Exit(1)
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        console.print(f"[red]сервер вернул не JSON ({base}): {err}[/red]")
         raise typer.Exit(1)
 
 
@@ -342,6 +357,7 @@ def dispute(
             "reason": reason,
             "interval_ids": list(interval),
         },
+        project_id=project_id,
     )
     console.print(
         f"[green]Спор {result['dispute_id']} открыт по дню {date}. "
@@ -384,10 +400,15 @@ def digest(
     project_id: str = typer.Option("partner", "--project"),
 ) -> None:
     """Дайджест дня/месяца: числа воспроизводимы из БД сервера."""
+    query = urllib.parse.urlencode({"participant_id": participant_id})
     if what == "day":
-        result = _server_request("GET", f"/digest/day/{key}?participant_id={participant_id}")
+        result = _server_request(
+            "GET", f"/digest/day/{key}?{query}", project_id=project_id
+        )
     elif what == "month":
-        result = _server_request("GET", f"/digest/month/{key}?participant_id={participant_id}")
+        result = _server_request(
+            "GET", f"/digest/month/{key}?{query}", project_id=project_id
+        )
     else:
         console.print("[red]what должен быть day или month[/red]")
         raise typer.Exit(1)
@@ -451,7 +472,9 @@ def snapshot_close(
     project_id: str = typer.Option("partner", "--project"),
 ) -> None:
     """Месячный снапшот долей (M7.1): sha256 + git-якорь, иммутабелен."""
-    result = _server_request("POST", f"/snapshots/{month}", {"actor": by})
+    result = _server_request(
+        "POST", f"/snapshots/{month}", {"actor": by}, project_id=project_id
+    )
     if result["status"] == "duplicate":
         console.print(
             f"[yellow]Снапшот {month} уже закреплен: sha256 {result['sha256'][:16]}…[/yellow]"
@@ -529,7 +552,9 @@ def export_legal(
     project_id: str = typer.Option("partner", "--project"),
 ) -> None:
     """Пакет юристу (legal-module.md §7): политика, снапшоты, гейты, шаблоны."""
-    bundle = _server_request("POST", "/legal/export", {"actor": by})
+    bundle = _server_request(
+        "POST", "/legal/export", {"actor": by}, project_id=project_id
+    )
     files = _write_export_bundle(bundle, to)
     console.print(
         f"[green]Пакет юристу собран: {to} ({len(files)} файлов).[/green]\n"

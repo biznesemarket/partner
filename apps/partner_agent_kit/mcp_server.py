@@ -142,7 +142,11 @@ class MCPServer:
         clock: Clock | None = None,
     ):
         self.config = config
-        self.client = client or PartnerClient(config.server_url, config.api_token)
+        self.client = client or PartnerClient(
+            config.server_url, config.api_token, project_id=config.project_id
+        )
+        if client is not None and not client.project_id:
+            client.project_id = config.project_id
         self.session = session or AgentSession(
             config, client=self.client, clock=clock or utc_now
         )

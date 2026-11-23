@@ -64,9 +64,9 @@ def init(
     )
     if not no_device:
         try:
-            device = PartnerClient(cfg.server_url, cfg.api_token).register_device(
-                participant, device_label or "agent-kit"
-            )
+            device = PartnerClient(
+                cfg.server_url, cfg.api_token, project_id=cfg.project_id
+            ).register_device(participant, device_label or "agent-kit")
             cfg.device_id = device["device_id"]
             cfg.device_secret = device["secret"]
             console.print(
@@ -94,9 +94,9 @@ def device_register(
     """Зарегистрировать новое устройство и заменить секрет в конфиге."""
     cfg = _load(path)
     try:
-        device = PartnerClient(cfg.server_url, cfg.api_token).register_device(
-            cfg.participant_id, label
-        )
+        device = PartnerClient(
+            cfg.server_url, cfg.api_token, project_id=cfg.project_id
+        ).register_device(cfg.participant_id, label)
     except PartnerError as err:
         _fail(err)
     cfg.device_id = device["device_id"]
@@ -274,9 +274,9 @@ def status(
     if local_only:
         return
     try:
-        remote = PartnerClient(cfg.server_url, cfg.api_token).get_status(
-            cfg.participant_id, month or None
-        )
+        remote = PartnerClient(
+            cfg.server_url, cfg.api_token, project_id=cfg.project_id
+        ).get_status(cfg.participant_id, month or None)
     except PartnerError as err:
         console.print(f"[yellow]Сервер: {err}[/yellow]")
         return
@@ -294,9 +294,9 @@ def day(
     """Итог дня участника с сервера."""
     cfg = _load(path)
     try:
-        data = PartnerClient(cfg.server_url, cfg.api_token).get_day(
-            date, cfg.participant_id
-        )
+        data = PartnerClient(
+            cfg.server_url, cfg.api_token, project_id=cfg.project_id
+        ).get_day(date, cfg.participant_id)
     except PartnerError as err:
         _fail(err)
     console.print(
@@ -313,9 +313,9 @@ def explain(
     """Раскладка начисления дня с сервера."""
     cfg = _load(path)
     try:
-        data = PartnerClient(cfg.server_url, cfg.api_token).explain_day(
-            date, cfg.participant_id
-        )
+        data = PartnerClient(
+            cfg.server_url, cfg.api_token, project_id=cfg.project_id
+        ).explain_day(date, cfg.participant_id)
     except PartnerError as err:
         _fail(err)
     console.print_json(data=data)

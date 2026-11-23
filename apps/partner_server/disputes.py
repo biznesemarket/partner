@@ -51,6 +51,7 @@ def open_dispute(
     interval_ids: list[str] | None = None,
 ) -> dict:
     """Шаг 1: разработчик открывает спор по закрытому дню."""
+    service.parse_date(date_iso)
     rec = service.find_day_record(sess, project, participant_id, date_iso)
     if rec is None or not rec.closed:
         raise DisputeError("day_not_closed", "спор открывается только по закрытому дню")
@@ -74,12 +75,17 @@ def open_dispute(
     # Пометка интервалов: проверяем принадлежность участнику/проекту
     interval_ids = interval_ids or []
     if interval_ids:
+        day_lower, day_upper = service._day_window(project, date_iso)
         known = set(
             sess.scalars(
                 select(models.Interval.interval_id)
                 .join(models.Session, models.Interval.session_id == models.Session.session_id)
                 .where(models.Session.participant_id == participant_id)
                 .where(models.Session.project_id == project.project_id)
+                # Спор дня не может ссылаться на интервалы другого дня:
+                # иначе дайджест показывает чужие спорные интервалы.
+                .where(models.Interval.end_utc > day_lower)
+                .where(models.Interval.start_utc < day_upper)
             ).all()
         )
         unknown = [i for i in interval_ids if i not in known]

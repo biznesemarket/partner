@@ -319,8 +319,10 @@ def build_month_snapshot(
     тот же sha — duplicate; изменившиеся числа — snapshot_conflict (снапшот
     иммутабелен; правки — только новый месяц).
     """
-    if not (len(month) == 7 and month[4] == "-" and month[5:].isdigit()):
-        raise LegalError("bad_month", f"ожидается формат YYYY-MM, получено {month!r}")
+    try:
+        service.parse_month(month)
+    except service.DomainError as err:
+        raise LegalError(err.code, err.message) from err
 
     rows = sess.execute(
         select(models.DayRecord)

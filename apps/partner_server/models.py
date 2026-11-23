@@ -120,6 +120,9 @@ class ValuationVersion(Base):
 
 class Session(Base):
     __tablename__ = "sessions"
+    __table_args__ = (
+        Index("ix_sessions_participant_project", "participant_id", "project_id"),
+    )
 
     session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     participant_id: Mapped[str] = mapped_column(
@@ -159,6 +162,7 @@ class Interval(Base):
             "cls IN ('active_human','supervised_agent','autonomous_agent','idle')",
             name="ck_interval_cls",
         ),
+        Index("ix_intervals_session_window", "session_id", "end_utc", "start_utc"),
     )
 
     interval_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -176,6 +180,12 @@ class DayRecord(Base):
     __tablename__ = "day_records"
     __table_args__ = (
         Index("ix_day_records_project_date", "project_id", "date"),
+        Index(
+            "ix_day_records_participant_project_date",
+            "project_id",
+            "participant_id",
+            "date",
+        ),
     )
 
     day_id: Mapped[str] = mapped_column(String(96), primary_key=True)
@@ -255,6 +265,10 @@ class Dispute(Base):
     """
 
     __tablename__ = "disputes"
+    __table_args__ = (
+        Index("ix_disputes_project_status", "project_id", "status"),
+        Index("ix_disputes_day", "day_id"),
+    )
 
     dispute_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     day_id: Mapped[str] = mapped_column(
@@ -292,6 +306,7 @@ class Notification(Base):
     __tablename__ = "notifications"
     __table_args__ = (
         Index("ix_notifications_tenant_project", "tenant_id", "project_id"),
+        Index("ix_notifications_status_created", "status", "created_at"),
     )
 
     notification_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -329,6 +344,7 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
     __table_args__ = (
         Index("ix_audit_logs_tenant_project", "tenant_id", "project_id"),
+        Index("ix_audit_logs_ts", "ts"),
     )
 
     audit_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -353,6 +369,9 @@ class ConnectorEvent(Base):
     """
 
     __tablename__ = "connector_events"
+    __table_args__ = (
+        Index("ix_connector_events_project_received", "project_id", "received_at"),
+    )
 
     delivery_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     forge: Mapped[str] = mapped_column(String(32), nullable=False)
