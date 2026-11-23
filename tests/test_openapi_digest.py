@@ -33,5 +33,6 @@ def test_api_reference_lists_every_operation():
 def test_api_reference_has_error_codes_and_auth():
     document = digest.DOC_PATH.read_text(encoding="utf-8")
     assert "PARTNER_TENANT_TOKENS" in document
+    assert "PARTNER_METRICS_TOKEN" in document
     assert "manual_only_policy_not_supported" in document
     assert "participant_scope_denied" in document

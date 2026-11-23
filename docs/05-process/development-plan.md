@@ -228,8 +228,9 @@ snapshot-close, export-legal.
    (версия схемы, ≥15 таблиц, количество и сумма day_records, sha256).
    Пересмотр ADR-0013 зафиксирован в **ADR-0020** (офсайт-копия
    обязательна).
-4. **8.4 Мониторинг.** `GET /v1/metrics` (Prometheus text, без токена —
-   только агрегаты, без персональных данных): heartbeats_total/last_hour,
+4. **8.4 Мониторинг.** `GET /v1/metrics` (Prometheus text, Bearer
+   `PARTNER_METRICS_TOKEN`/`PARTNER_API_TOKEN` — только агрегаты, без
+   персональных данных): heartbeats_total/last_hour,
    intervals, days_closed, **day_close_delay_seconds** (closed_at − 00:00
    след. дня, новая колонка closed_at в day_records), **days_open_overdue**
    (незакрытые дни старше грейса), digest_pending/failed, disputes_open.

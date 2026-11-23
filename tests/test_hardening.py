@@ -322,6 +322,72 @@ def test_security_headers_present(client):
     assert response.headers["referrer-policy"] == "no-referrer"
 
 
+def test_metrics_open_in_demo_without_tokens(client):
+    old_api = settings.api_token
+    old_metrics = settings.metrics_token
+    old_tenants = settings.tenant_tokens_json
+    object.__setattr__(settings, "api_token", "")
+    object.__setattr__(settings, "metrics_token", "")
+    object.__setattr__(settings, "tenant_tokens_json", "")
+    try:
+        assert client.get("/v1/metrics").status_code == 200
+    finally:
+        object.__setattr__(settings, "api_token", old_api)
+        object.__setattr__(settings, "metrics_token", old_metrics)
+        object.__setattr__(settings, "tenant_tokens_json", old_tenants)
+
+
+def test_metrics_requires_token_when_auth_configured(client):
+    old_api = settings.api_token
+    old_metrics = settings.metrics_token
+    old_tenants = settings.tenant_tokens_json
+    object.__setattr__(settings, "api_token", "api-secret")
+    object.__setattr__(settings, "metrics_token", "metrics-secret")
+    object.__setattr__(settings, "tenant_tokens_json", "")
+    try:
+        denied = client.get("/v1/metrics")
+        assert denied.status_code == 401
+        assert denied.json()["detail"]["code"] == "metrics_auth_required"
+
+        wrong = client.get(
+            "/v1/metrics", headers={"Authorization": "Bearer wrong"}
+        )
+        assert wrong.status_code == 401
+
+        allowed = client.get(
+            "/v1/metrics", headers={"Authorization": "Bearer metrics-secret"}
+        )
+        assert allowed.status_code == 200
+        assert allowed.headers["content-type"].startswith("text/plain")
+    finally:
+        object.__setattr__(settings, "api_token", old_api)
+        object.__setattr__(settings, "metrics_token", old_metrics)
+        object.__setattr__(settings, "tenant_tokens_json", old_tenants)
+
+
+def test_metrics_fail_closed_with_tenant_tokens_only(client):
+    old_api = settings.api_token
+    old_metrics = settings.metrics_token
+    old_tenants = settings.tenant_tokens_json
+    object.__setattr__(settings, "api_token", "")
+    object.__setattr__(settings, "metrics_token", "")
+    object.__setattr__(
+        settings,
+        "tenant_tokens_json",
+        json.dumps({"tok-dev": {"tenant_id": "fonii", "role": "participant"}}),
+    )
+    try:
+        denied = client.get(
+            "/v1/metrics", headers={"Authorization": "Bearer tok-dev"}
+        )
+        assert denied.status_code == 503
+        assert denied.json()["detail"]["code"] == "metrics_token_missing"
+    finally:
+        object.__setattr__(settings, "api_token", old_api)
+        object.__setattr__(settings, "metrics_token", old_metrics)
+        object.__setattr__(settings, "tenant_tokens_json", old_tenants)
+
+
 def test_device_must_belong_to_session_participant(client, factory):
     from partner_cli.signing import sign_heartbeat
 

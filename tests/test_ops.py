@@ -11,8 +11,8 @@
         после закрытия дня → 0
 - O-06  digest_pending/failed и disputes_open видны в метриках
 - O-07  dayclose_cli: незакрытый день закрывается разовой джобой
-- O-08  /v1/metrics доступен без Bearer-токена даже при заданном токене
-        (скрейп Prometheus) и содержит только агрегаты
+- O-08  /v1/metrics при заданном токене требует Bearer (метрики или API)
+        и содержит только агрегаты
 """
 from __future__ import annotations
 
@@ -168,8 +168,8 @@ def test_dayclose_cli_closes_open_day(client, factory, tmp_path):
 
 # --- O-08 ----------------------------------------------------------------
 
-def test_metrics_open_with_token_configured(client, factory):
-    """Скрейп Prometheus без Bearer: /v1/metrics открыт, но не раскрывает дни."""
+def test_metrics_require_token_when_configured(client, factory):
+    """При заданном токене /v1/metrics без Bearer → 401; с токеном — 200."""
     from partner_server.config import settings
 
     prev = settings.api_token
@@ -181,7 +181,10 @@ def test_metrics_open_with_token_configured(client, factory):
                   "cls": "idle", "start_utc": moscow_local(0),
                   "end_utc": moscow_local(1)},
         ).status_code == 401
-        r = client.get("/v1/metrics")
+        assert client.get("/v1/metrics").status_code == 401
+        r = client.get(
+            "/v1/metrics", headers={"Authorization": "Bearer sekret-token"}
+        )
         assert r.status_code == 200
         assert "dev1" not in r.text and "fonii" not in r.text
     finally:

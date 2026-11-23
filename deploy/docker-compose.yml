@@ -13,6 +13,8 @@ name: partner
 x-server-env: &server-env
   PARTNER_DB_URL: postgresql+psycopg://partner:${POSTGRES_PASSWORD}@db:5432/partner
   PARTNER_API_TOKEN: ${PARTNER_API_TOKEN:?задайте в .env}
+  # /v1/metrics: отдельный least-privilege токен (пусто — API-токен)
+  PARTNER_METRICS_TOKEN: ${PARTNER_METRICS_TOKEN:-}
   PARTNER_SCHEDULER: "1"                 # джоба закрытия дня 00:00 (ADR-0017)
   PARTNER_CLOSE_TZ: ${PARTNER_CLOSE_TZ:-Europe/Moscow}
   PARTNER_GRACE_HOURS: ${PARTNER_GRACE_HOURS:-24}
@@ -121,9 +123,12 @@ services:
       PARTNER_BACKUP_DIR: /srv/backups
       PARTNER_BACKUP_KEEP_DAYS: ${PARTNER_BACKUP_KEEP_DAYS:-14}
       PARTNER_BACKUP_AT: ${PARTNER_BACKUP_AT:-02:00}
+      # состояние юрмодуля лежит вне БД: бэкапим вместе с дампом
+      PARTNER_LEGAL_FILE: /srv/legal/legal.yaml
     volumes:
       - ./backups:/srv/backups
       - ./scripts:/srv/scripts:ro
+      - ./legal:/srv/legal:ro
     depends_on:
       db:
         condition: service_healthy

@@ -13,6 +13,10 @@ class Settings:
     db_url: str = "sqlite:///./data/partner_server.db"
     # Пустой токен = demo-режим без авторизации (только для local); в prod задавать обязательно
     api_token: str = ""
+    # Отдельный Bearer-токен для /v1/metrics (least privilege для Prometheus).
+    # Пусто — принимается PARTNER_API_TOKEN; если заданы только tenant-токены,
+    # метрики закрыты до настройки PARTNER_METRICS_TOKEN.
+    metrics_token: str = ""
     # Планировщик закрытия дня 00:00 (ADR-0017): 1 — включен при старте uvicorn
     scheduler_enabled: bool = False
     # Грейс приема опоздавших событий в часах (time-accounting.md §7, T-08/T-09)
@@ -68,6 +72,7 @@ class Settings:
         return cls(
             db_url=os.getenv("PARTNER_DB_URL", cls.db_url),
             api_token=os.getenv("PARTNER_API_TOKEN", ""),
+            metrics_token=os.getenv("PARTNER_METRICS_TOKEN", ""),
             scheduler_enabled=os.getenv("PARTNER_SCHEDULER", "0") == "1",
             grace_hours=float(os.getenv("PARTNER_GRACE_HOURS", "24")),
             trust_client_received_at=os.getenv("PARTNER_TRUST_CLIENT_RECEIVED_AT", "0")

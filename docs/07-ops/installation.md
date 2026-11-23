@@ -61,7 +61,8 @@ docker compose -f deploy/docker-compose.yml ps   # migrate = Exit 0, server = he
 
 ```bash
 curl -fsS http://localhost:8080/healthz     # {"status":"ok"}
-curl -fsS http://localhost:8080/v1/metrics  # метрики (§6)
+curl -fsS -H "Authorization: Bearer $PARTNER_METRICS_TOKEN" \
+  http://localhost:8080/v1/metrics            # метрики (§6)
 docker compose logs server | grep dayclose  # планировщик закрытия дня
 ```
 
@@ -143,12 +144,14 @@ CI клиента (`repo-pack/workflows/partner-policy-check.yml`) берет п
 |---|---|---|
 | PostgreSQL | сервис `backup`: pg_dump -Fc + проверка дампа | ежедневно, `PARTNER_BACKUP_AT` (02:00) |
 | policy.yaml и AGENTS.md | сам репозиторий проекта | при каждом коммите |
-| legal.yaml (состояние юрмодуля) | администратор (не в git, legal-module.md §6) | при изменении |
+| legal.yaml (состояние юрмодуля) | сервис `backup`: gzip-копия `partner_<stamp>.legal.yaml.gz` + проверка | ежедневно вместе с дампом |
 | git-якоря (ledger/) | сам git | при каждом якоре |
 | Ключи и лицензия | менеджер секретов клиента | при изменении |
 
 Хранение: `PARTNER_BACKUP_KEEP_DAYS` дней (дефолт 14); каждый дамп
-проверяется сразу после снятия (`gzip -t` + `pg_restore --list`).
+проверяется сразу после снятия (`gzip -t` + `pg_restore --list`), копия
+`legal.yaml` — `gzip -t`. Если юридический модуль не активирован, файла
+нет и шаг пропускается с записью в `backup.log`.
 
 **Офсайт-копия обязательна** (замена ADR-0013, ADR-0020 §3): минимум одна
 копия дампов вне сервера. Способ фиксирует клиент (S3-совместимое
@@ -162,12 +165,21 @@ docker compose exec backup /srv/scripts/restore_check.sh  # репетиция (
 ```
 
 Репетиция восстановления выполняется после установки, ежеквартально и
-входит в upgrade.sh перед каждой миграцией.
+входит в upgrade.sh перед каждой миграцией. Восстановление `legal.yaml`
+из архива (на хосте, до запуска сервера):
+
+```bash
+gunzip -c deploy/backups/partner_<stamp>.legal.yaml.gz > deploy/legal/legal.yaml
+```
 
 ## 6. Мониторинг (M8.4)
 
 Метрики отдаются на `GET /v1/metrics` (формат Prometheus text, без
-персональных данных — только агрегаты; скрейп каждые 60 с без токена).
+персональных данных — только агрегаты; скрейп каждые 60 с). Доступ —
+по Bearer-токену `PARTNER_METRICS_TOKEN` (least privilege; если не задан,
+принимается `PARTNER_API_TOKEN`). Если настроены только tenant-токены и
+`PARTNER_METRICS_TOKEN` пуст, метрики закрыты (503): глобальные агрегаты
+не должны быть видны tenant. В demo-режиме без токенов маршрут открыт.
 
 | Метрика | Норма | Алерт (runbook §3) |
 |---|---|---|

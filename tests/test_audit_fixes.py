@@ -40,8 +40,8 @@ def _set_token(settings_obj, value: str):
 
 def test_financial_gets_require_token(factory, client, monkeypatch):
     """При заданном PARTNER_API_TOKEN финансовые GET без заголовка → 401;
-    с корректным Bearer → 200; /v1/metrics и /v1/license остаются открытыми
-    (задокументировано: runbook §мониторинг, licensing.py §metrics_gauge)."""
+    с корректным Bearer → 200. /v1/metrics требует Bearer (метрики),
+    /v1/license остается открытым для мониторинга (runbook §мониторинг)."""
     from partner_server.config import settings
 
     with factory() as s:
@@ -69,8 +69,11 @@ def test_financial_gets_require_token(factory, client, monkeypatch):
         for p in paths:
             r = client.get(p, headers={"Authorization": "Bearer audit-secret-token"})
             assert r.status_code == 200, f"{p} с валидным Bearer должен отвечать 200"
-        # публичные эндпоинты (задокументировано) открыты без токена
-        assert client.get("/v1/metrics").status_code == 200
+        # публичные эндпоинты: license открыт, metrics — только по Bearer
+        assert client.get("/v1/metrics").status_code == 401
+        assert client.get(
+            "/v1/metrics", headers={"Authorization": "Bearer audit-secret-token"}
+        ).status_code == 200
         assert client.get("/v1/license").status_code == 200
     finally:
         _set_token(settings, "")

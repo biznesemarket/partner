@@ -279,6 +279,42 @@ def require_roles(*roles: str):
     return dependency
 
 
+def require_metrics_token(
+    authorization: str | None = Header(default=None),
+) -> None:
+    """Метрики — глобальные агрегаты: в production только по Bearer-токену.
+
+    Порядок: PARTNER_METRICS_TOKEN (least privilege) или PARTNER_API_TOKEN.
+    Если настроены только tenant-токены, без отдельного metrics-токена маршрут
+    закрыт: tenant не должен видеть агрегаты других организаций. Demo без
+    токенов (локальный запуск) остается открытым.
+    """
+    expected = [
+        token for token in (settings.metrics_token, settings.api_token) if token
+    ]
+    if expected:
+        supplied = _bearer_token(authorization)
+        if not supplied or not any(
+            hmac.compare_digest(supplied, token) for token in expected
+        ):
+            raise HTTPException(
+                401,
+                {
+                    "code": "metrics_auth_required",
+                    "detail": "требуется Bearer-токен метрик",
+                },
+            )
+        return
+    if (settings.tenant_tokens_json or "").strip():
+        raise HTTPException(
+            503,
+            {
+                "code": "metrics_token_missing",
+                "detail": "задайте PARTNER_METRICS_TOKEN для /v1/metrics",
+            },
+        )
+
+
 def ensure_participant_scope(
     db: Session, principal: Principal, participant_id: str
 ) -> None:
@@ -458,12 +494,16 @@ def healthz(db: Session = Depends(get_db)):
 
 
 @router.get("/metrics", tags=["system"])
-def metrics(db: Session = Depends(get_db)):
+def metrics(
+    db: Session = Depends(get_db),
+    _auth: None = Depends(require_metrics_token),
+):
     """M8.4: эксплуатационные метрики в формате Prometheus text.
 
-    Открыт без Bearer-токена (скрейп Prometheus), содержит только агрегаты —
-    без персональных данных (runbook §алерты: алерты на days_open_overdue,
-    digest_failed, day_close_delay).
+    Доступ: Bearer PARTNER_METRICS_TOKEN (или PARTNER_API_TOKEN, если
+    отдельный токен не задан). В demo-режиме без токенов открыт локально.
+    Содержит только агрегаты — без персональных данных (runbook §алерты:
+    days_open_overdue, digest_failed, day_close_delay).
     """
     from . import ops
 

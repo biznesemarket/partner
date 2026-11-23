@@ -22,7 +22,8 @@
    источник правил; сервер читает и версионирует политику.
 4. **Deny by default.** Bearer-токен на всех данных, tenant-токены
    `PARTNER_TENANT_TOKENS`, HMAC устройства и HMAC вебхуков; открыты
-   только `/healthz`, `/v1/healthz`, `/v1/metrics`, `/v1/license`.
+   только `/healthz`, `/v1/healthz`, `/v1/license`; `/v1/metrics` —
+   по Bearer `PARTNER_METRICS_TOKEN` (или `PARTNER_API_TOKEN`).
    Роли tenant-токенов (T-06): `director` — агрегаты и управление,
    `participant` — только свои данные, `lawyer` — только legal/snapshots;
    отказы и выход за `participant_id` пишутся в аудит.

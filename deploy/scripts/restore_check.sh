@@ -7,7 +7,8 @@
 #   без аргумента — берется последний partner_*.dump.gz в PARTNER_BACKUP_DIR
 #
 # Проверки: схемы 0004_m8; число таблиц; количество day_records и сумма
-# amount_cents совпадают с боевой БД; sha256 первой закрытой записи.
+# amount_cents совпадают с боевой БД; sha256 первой закрытой записи;
+# legal.yaml (если бэкап его содержит) распаковывается и является YAML-объектом.
 # Код возврата 0 — восстановление отрепетировано успешно.
 set -eu
 
@@ -17,6 +18,10 @@ CHECK_DB="partner_restore_check_$$"
 pick_dump() {
     if [ "${1:-}" != "" ]; then printf '%s\n' "$1"; return; fi
     ls -1t "$BACKUP_DIR"/partner_*.dump.gz 2>/dev/null | head -n 1 || true
+}
+
+pick_legal() {
+    ls -1t "$BACKUP_DIR"/partner_*.legal.yaml.gz 2>/dev/null | head -n 1 || true
 }
 
 DUMP="$(pick_dump "${1:-}")"
@@ -66,5 +71,20 @@ FIRST_SHA_RST="$(psql -d "$CHECK_DB" -t -A -c \
   "SELECT sha256_input FROM day_records ORDER BY day_id LIMIT 1")"
 [ "$FIRST_SHA_SRC" = "$FIRST_SHA_RST" ] || fail "sha256 первой записи расходится"
 echo "ok: sha256 первой закрытой записи совпадает"
+
+# 6. legal.yaml — состояние юрмодуля вне БД: архив должен читаться как YAML-объект
+LEGAL_ARCHIVE="$(pick_legal)"
+if [ -n "$LEGAL_ARCHIVE" ]; then
+    [ -f "$LEGAL_ARCHIVE" ] || fail "legal.yaml архив не найден: $LEGAL_ARCHIVE"
+    gzip -t "$LEGAL_ARCHIVE" || fail "legal.yaml архив поврежден: $LEGAL_ARCHIVE"
+    if ! gunzip -c "$LEGAL_ARCHIVE" | python -c \
+        'import sys, yaml; data = yaml.safe_load(sys.stdin); assert isinstance(data, dict)' \
+        > /dev/null 2>&1; then
+        fail "legal.yaml не читается как YAML-объект: $LEGAL_ARCHIVE"
+    fi
+    echo "ok: legal.yaml восстановим из $LEGAL_ARCHIVE"
+else
+    echo "legal.yaml: архив не найден (модуль не использовался)"
+fi
 
 echo "РЕПЕТИЦИЯ ВОССТАНОВЛЕНИЯ ПРОЙДЕНА: $DUMP"
