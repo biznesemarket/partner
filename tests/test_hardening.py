@@ -611,6 +611,27 @@ def test_close_catch_up_does_not_close_empty_next_day(factory):
         assert sess.get(models.DayRecord, "partner|dev1|2026-11-13") is None
 
 
+def test_close_day_queues_digest_without_sync_delivery(factory):
+    """Закрытие дня не вызывает SMTP/webhook: уведомление ждет retry_pending."""
+    with factory() as sess:
+        _hb(
+            sess,
+            "ev-digest-queue",
+            datetime(2026, 11, 12, 7, 0, tzinfo=timezone.utc),
+            datetime(2026, 11, 12, 8, 0, tzinfo=timezone.utc),
+        )
+        sess.commit()
+
+    with factory() as sess:
+        project = sess.get(models.Project, "partner")
+        result = service.close_day(sess, project, "dev1", DATE)
+        assert result["closed"] is True
+        rows = sess.query(models.Notification).filter_by(kind="day_digest").all()
+        assert rows, "дайджест дня должен быть поставлен в очередь"
+        assert all(n.status == "pending" for n in rows)
+        assert all((n.attempts or 0) == 0 for n in rows)
+
+
 # ---------- споры ----------
 
 

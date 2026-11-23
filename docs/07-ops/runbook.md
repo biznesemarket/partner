@@ -86,10 +86,16 @@ scrape_configs:
    `PARTNER_AGENT_CHAT_URL`/`PARTNER_AGENT_CHAT_TOKEN` (адаптер чата агента).
    Агент может забрать очередь через MCP `partner_inbox`.
 3. Webhook: проверить `PARTNER_WEBHOOK_URL` доступность (curl с хоста).
-   SMTP: `PARTNER_SMTP_HOST/PORT/FROM/TO`, попытки — 3 (attempts),
+   SMTP: `PARTNER_SMTP_HOST/PORT/FROM/TO` + AUTH
+   `PARTNER_SMTP_USER/PASSWORD` (оба обязательны в production) и
+   `PARTNER_SMTP_STARTTLS` (0 — только local relay). Попытки — 3 (attempts),
    после чего `failed`; повтор — `docker compose restart server`
-   (retry_pending выполняется при старте).
+   (retry_pending выполняется при старте). Таймаут доставки —
+   `PARTNER_NOTIFY_TIMEOUT` (10 с).
 4. Доставка не влияет на расчеты: дайджест — витрина (ADR-0018).
+   При закрытии дня уведомление только ставится в очередь; API доставляет
+   его фоновой задачей после ответа, планировщик/старт — через
+   `retry_pending`. Закрытие дня не ждет SMTP/webhook.
 
 ### 4.4 Спор о дне
 

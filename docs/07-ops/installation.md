@@ -95,7 +95,10 @@ Participant-токен видит только свои данные и не о�
    --version latest --download dist-release` (токен не нужен). Для
    приватного зеркала с API URL asset задайте `--token`/`GH_TOKEN`
    (fine-grained PAT, Contents: Read-only).
-3. **Локальная разработка продукта**: `pip install -e ".[dev,server]"`.
+3. **Локальная разработка продукта**:
+   `pip install --constraint constraints.txt -e ".[dev,server]"`.
+   `constraints.txt` фиксирует версии runtime/test/audit-зависимостей
+   (Python 3.11, как в CI); Dockerfile использует тот же файл.
 
 ```bash
 partner init                  # мастер настройки (docs/00-start/quickstart.md)

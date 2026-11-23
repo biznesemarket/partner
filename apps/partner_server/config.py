@@ -40,6 +40,13 @@ class Settings:
     smtp_port: int = 587
     smtp_from: str = "partner@example.local"
     smtp_to: str = ""
+    # SMTP AUTH и STARTTLS: user/password пусты — сервер без аутентификации
+    # (только для локального relay); в production задавайте оба.
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_starttls: bool = True
+    # Таймаут HTTP/SMTP-доставки, секунд: не блокировать close_day дольше
+    notify_timeout: float = 10.0
     # Число попыток доставки до перевода в failed
     notify_max_attempts: int = 3
     # M6.4 окно спора дня в календарных днях (time-accounting.md §спор)
@@ -85,6 +92,10 @@ class Settings:
             smtp_port=int(os.getenv("PARTNER_SMTP_PORT", "587")),
             smtp_from=os.getenv("PARTNER_SMTP_FROM", cls.smtp_from),
             smtp_to=os.getenv("PARTNER_SMTP_TO", ""),
+            smtp_user=os.getenv("PARTNER_SMTP_USER", ""),
+            smtp_password=os.getenv("PARTNER_SMTP_PASSWORD", ""),
+            smtp_starttls=os.getenv("PARTNER_SMTP_STARTTLS", "1") == "1",
+            notify_timeout=float(os.getenv("PARTNER_NOTIFY_TIMEOUT", "10")),
             notify_max_attempts=int(os.getenv("PARTNER_NOTIFY_ATTEMPTS", "3")),
             dispute_window_days=int(os.getenv("PARTNER_DISPUTE_DAYS", "3")),
             legal_file=os.getenv("PARTNER_LEGAL_FILE", cls.legal_file),

@@ -855,12 +855,14 @@ def close_day(
         raise
 
     # M6.1: дайджест дня сразу после закрытия — в очередь уведомлений.
-    # Сбой доставки не влияет на закрытие: уведомление остается в очереди.
+    # Сеть (SMTP/webhook) не вызывается здесь: доставка не должна задерживать
+    # фиксацию начисления; ее выполняет фоновая задача API/планировщик.
+    notification_id = None
     try:
         from . import digest, notify  # локальный импорт: digest зависит от service
 
         d = digest.day_digest(sess, project, participant_id, date_iso)
-        notify.on_day_closed(
+        notification_id = notify.on_day_closed(
             sess,
             project,
             participant_id,
@@ -871,7 +873,13 @@ def close_day(
     except Exception:  # noqa: BLE001 — закрытие дня важнее дайджеста
         log.exception("не удалось поставить дайджест дня %s в очередь", day_id)
 
-    return {**computed, "day_id": day_id, "sha256": sha, "closed": True}
+    return {
+        **computed,
+        "day_id": day_id,
+        "sha256": sha,
+        "closed": True,
+        "notification_id": notification_id,
+    }
 
 
 def get_day(

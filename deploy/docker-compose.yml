@@ -28,6 +28,10 @@ x-server-env: &server-env
   PARTNER_SMTP_PORT: ${PARTNER_SMTP_PORT:-587}
   PARTNER_SMTP_FROM: ${PARTNER_SMTP_FROM:-partner@example.local}
   PARTNER_SMTP_TO: ${PARTNER_SMTP_TO:-}
+  PARTNER_SMTP_USER: ${PARTNER_SMTP_USER:-}
+  PARTNER_SMTP_PASSWORD: ${PARTNER_SMTP_PASSWORD:-}
+  PARTNER_SMTP_STARTTLS: ${PARTNER_SMTP_STARTTLS:-1}
+  PARTNER_NOTIFY_TIMEOUT: ${PARTNER_NOTIFY_TIMEOUT:-10}
   # M9.1 лицензирование подписки (ADR-0018) — аудит-фикс F9 (P1):
   # раньше compose не пробрасывал лицензионные переменные, и боевая
   # установка всегда работала в demo-режиме (REQUIRED=1 был недостижим).

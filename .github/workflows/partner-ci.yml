@@ -25,7 +25,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Установить пакет (CLI + сервер)
-        run: pip install -e ".[dev,server]"
+        run: pip install --constraint constraints.txt -e ".[dev,server]"
       - name: Линтер кода (ruff)
         run: ruff check .
       - name: Golden-сценарии T-01..T-12 и интеграционные тесты сервера
@@ -80,7 +80,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Установить пакет (CLI + сервер)
-        run: pip install -e ".[dev,server]"
+        run: pip install --constraint constraints.txt -e ".[dev,server]"
       - name: Миграции PostgreSQL
         run: |
           alembic upgrade head

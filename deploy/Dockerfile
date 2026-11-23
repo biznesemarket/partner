@@ -13,10 +13,11 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md LICENSE alembic.ini ./
+COPY pyproject.toml constraints.txt README.md LICENSE alembic.ini ./
 COPY apps ./apps
 COPY migrations ./migrations
-RUN pip install --no-deps . && pip install ".[server]"
+RUN pip install --constraint constraints.txt --no-deps . \
+    && pip install --constraint constraints.txt ".[server]"
 
 # policy.yaml клиента и legal.yaml монтируются томами (legal.yaml не в git —
 # legal-module.md §6). Миграции: сервис migrate (`alembic upgrade head`).

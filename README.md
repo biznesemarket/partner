@@ -67,7 +67,7 @@ Self-hosted система ежедневного учета вклада раз
 калькулятор дня с 12 приемочными тестами и валидатор политики.
 
 ```bash
-pip install -e ".[dev,server]"
+pip install --constraint constraints.txt -e ".[dev,server]"
 pytest                       # весь набор: T-01..T-12 + сервер, антифрод, дайджесты
 ruff check .                 # линтер кода (CI: Linux + Windows)
 python tools/policy_lint.py docs/02-policy/policy.example.yaml
@@ -100,7 +100,7 @@ FastAPI-сервер учета времени: идемпотентный heart
 (снапшоты долей, гейты, экспорт юристу).
 
 ```bash
-pip install -e .[server]
+pip install --constraint constraints.txt -e .[server]
 export PARTNER_DB_URL="sqlite:///./data/partner.db"   # или PostgreSQL-DSN
 export PARTNER_SCHEDULER=1                            # закрытие дня 00:00 + дайджесты
 # каналы доставки (M6.3): agent_chat встроен; опционально:

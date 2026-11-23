@@ -104,7 +104,7 @@ def _send_agent_chat(sess: Session, n: models.Notification) -> None:
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=settings.notify_timeout) as resp:
         if resp.status >= 300:
             raise RuntimeError(f"agent_chat вернул {resp.status}")
 
@@ -117,8 +117,13 @@ def _send_email(sess: Session, n: models.Notification) -> None:
     msg["To"] = settings.smtp_to or n.recipient
     msg["Subject"] = f"Партнер: {n.kind} для {n.recipient}"
     msg.set_content(n.text or json.dumps(n.payload_json, ensure_ascii=False))
-    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as smtp:
-        smtp.starttls()
+    with smtplib.SMTP(
+        settings.smtp_host, settings.smtp_port, timeout=settings.notify_timeout
+    ) as smtp:
+        if settings.smtp_starttls:
+            smtp.starttls()
+        if settings.smtp_user:
+            smtp.login(settings.smtp_user, settings.smtp_password)
         smtp.send_message(msg)
 
 
@@ -140,7 +145,7 @@ def _send_webhook(sess: Session, n: models.Notification) -> None:
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=settings.notify_timeout) as resp:
         if resp.status >= 300:
             raise RuntimeError(f"webhook вернул {resp.status}")
 
@@ -218,15 +223,14 @@ def retry_pending(
 
 def on_day_closed(
     sess: Session, project: models.Project, participant_id: str, date_iso: str, text: str, payload: dict
-) -> str | None:
-    """Хук после закрытия дня: дайджест дня в очередь (M6.1).
+) -> str:
+    """Хук после закрытия дня: дайджест дня только в очередь (M6.1).
 
-    Импортируется локально из service.close_day — здесь цикла нет.
-    Доставка выполняется сразу; при недоставке уведомление остается в
-    очереди и подхватывается retry_pending.
+    SMTP/webhook не вызываются в пути закрытия дня: сетевой канал не должен
+    задерживать фиксацию начисления. Доставку выполняет retry_pending —
+    фоновой задачей API, планировщиком или при старте сервера.
     """
-
-    notification_id = queue(
+    return queue(
         sess,
         kind="day_digest",
         recipient=participant_id,
@@ -235,9 +239,6 @@ def on_day_closed(
         tenant_id=project.tenant_id,
         project_id=project.project_id,
     )
-    n = sess.get(models.Notification, notification_id)
-    deliver(sess, n)
-    return notification_id
 
 
 def dispatch_monthly(sess: Session, project: models.Project, month: str) -> list[str]:

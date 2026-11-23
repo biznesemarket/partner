@@ -9,12 +9,21 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import pathlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+)
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -30,6 +39,8 @@ from .db import get_db
 from . import models
 
 router = APIRouter(prefix="/v1")
+
+log = logging.getLogger("partner.routes")
 
 # Сигналы — счетчики, а не журнал работы; 8 КиБ достаточно и ограничивает
 # рост JSON в БД недобросовестным клиентом.
@@ -757,7 +768,7 @@ def get_day(
     """День участника: часы, сумма, доля и флаги; до закрытия — preview."""
     # Аудит F1 (P0): суммы/доли дня — персональные финансовые данные;
     # читаются только с Bearer (data-model.md §аутентификация). Открыты
-    # лишь задокументированно публичные /v1/metrics и /v1/license.
+    # лишь задокументированно публичные /v1/license и /v1/metrics (с токеном).
     check_tenant_isolation(db, project, participant_id, principal)
     try:
         return service.get_day(db, project, participant_id, date)
@@ -765,10 +776,27 @@ def get_day(
         raise HTTPException(_status_for(err), {"code": err.code, "detail": err.message})
 
 
+def _deliver_notification_after_close(engine, notification_id: str | None) -> None:
+    """Фоновая доставка одного уведомления; сбой не влияет на ответ API."""
+    if not notification_id:
+        return
+    from . import notify
+    from .db import make_sessionmaker
+
+    try:
+        with make_sessionmaker(engine)() as sess:
+            n = sess.get(models.Notification, notification_id)
+            if n is not None and n.status == notify.PENDING:
+                notify.deliver(sess, n)
+    except Exception:  # noqa: BLE001 — доставка не должна ронять процесс
+        log.exception("фоновая доставка %s завершилась с ошибкой", notification_id)
+
+
 @router.post("/days/{date}/close", tags=["days"])
 def close_day(
     date: str,
     participant_id: str,
+    background_tasks: BackgroundTasks,
     project: models.Project = Depends(get_project),
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_roles("director", "participant")),
@@ -776,9 +804,17 @@ def close_day(
     """Закрыть день: неизменяемая запись, идемпотентно, поздние события — в adjustments."""
     check_tenant_isolation(db, project, participant_id, principal)
     try:
-        return service.close_day(db, project, participant_id, date)
+        result = service.close_day(db, project, participant_id, date)
     except service.DomainError as err:
         raise HTTPException(_status_for(err), {"code": err.code, "detail": err.message})
+    # Очередь уведомлений уже содержит дайджест; доставка (SMTP/webhook) —
+    # после ответа, чтобы сетевой канал не задерживал закрытие дня.
+    background_tasks.add_task(
+        _deliver_notification_after_close,
+        db.get_bind(),
+        result.get("notification_id"),
+    )
+    return result
 
 
 @router.get("/license", tags=["system"])
