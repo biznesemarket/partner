@@ -136,13 +136,13 @@ jobs:
           python-version: "3.11"
       - name: Собрать wheel и sdist
         run: |
-          pip install build
+          pip install --constraint constraints.txt build
           python -m build
       - name: Установить wheel в чистое окружение
         run: |
           python -m venv /tmp/pkg-venv
           /tmp/pkg-venv/bin/pip install --upgrade pip
-          /tmp/pkg-venv/bin/pip install dist/*.whl
+          /tmp/pkg-venv/bin/pip install --constraint constraints.txt dist/*.whl
           /tmp/pkg-venv/bin/partner --help >/dev/null
           /tmp/pkg-venv/bin/python -c "import partner_cli, partner_agent_kit, partner_connectors; print('wheel OK')"
           /tmp/pkg-venv/bin/python -c "from importlib.resources import files; assert (files('partner_server')/'dashboard.html').is_file(); print('dashboard asset OK')"
@@ -158,7 +158,7 @@ jobs:
           PY
           python -m venv /tmp/delivery-venv
           /tmp/delivery-venv/bin/pip install --upgrade pip
-          /tmp/delivery-venv/bin/pip install /tmp/delivery/*.whl
+          /tmp/delivery-venv/bin/pip install --constraint constraints.txt /tmp/delivery/*.whl
           mkdir -p /tmp/delivery-client
           cp repo-pack/policy.example.yaml /tmp/delivery-client/policy.yaml
           cd /tmp/delivery-client
