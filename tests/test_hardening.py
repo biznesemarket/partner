@@ -572,6 +572,26 @@ def _hb(sess, event_id: str, start: datetime, end: datetime, seq: int = 0):
     )
 
 
+def test_heartbeat_stores_normalized_received_at_utc(factory):
+    """received_at с поясом источника + канонический UTC для индекса/метрик."""
+    msk = timezone(timedelta(hours=3))
+    received = datetime(2026, 11, 12, 10, 0, tzinfo=msk)
+    with factory() as sess:
+        service.ingest_heartbeat(
+            sess,
+            event_id="ev-received-utc",
+            session_id="s1",
+            seq=1,
+            cls="active_human",
+            start_utc="2026-11-12T06:00:00+00:00",
+            end_utc="2026-11-12T07:00:00+00:00",
+            received_at=received,
+        )
+        hb = sess.get(models.Heartbeat, "ev-received-utc")
+        assert hb.received_at == "2026-11-12T10:00:00+03:00"
+        assert hb.received_at_utc == "2026-11-12T07:00:00+00:00"
+
+
 def test_close_catch_up_closes_every_day_of_long_interval(factory):
     # 23:00 MSK 12-го → 01:00 MSK 14-го: заняты дни 12, 13 и 14.
     start = datetime(2026, 11, 12, 20, 0, tzinfo=timezone.utc)

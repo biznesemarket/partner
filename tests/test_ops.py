@@ -58,18 +58,34 @@ def test_metrics_empty_db(client):
 # --- O-02 ----------------------------------------------------------------
 
 def test_metrics_count_heartbeats_with_tz_offset(client, factory):
-    # received_at в MSK (+03:00) — должно считаться, а не сравниваться строкой
+    # legacy-строка: received_at в MSK (+03:00), нормализованного поля нет —
+    # ops должен разобрать offset, а не сравнивать строку
     now = datetime.now(timezone.utc)
     rec = (now - timedelta(minutes=10)).astimezone().isoformat(timespec="seconds")
     r = _hb(client, "s1", 0, "active_human", moscow_local(0), moscow_local(2))
     assert r.status_code == 200
-    # перезапишем received_at на свежий с явным offset
     with factory() as s:
         hb = s.get(models.Heartbeat, "e0")
         hb.received_at = rec
+        hb.received_at_utc = None
         s.commit()
     body = client.get("/v1/metrics").text
     assert "partner_heartbeats_total 1" in body
+    assert "partner_heartbeats_last_hour 1" in body
+
+
+def test_metrics_use_normalized_received_at(client, factory):
+    """Новое поле канонического UTC работает даже при старом received_at."""
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(minutes=5)).isoformat(timespec="seconds")
+    r = _hb(client, "s1", 0, "active_human", moscow_local(0), moscow_local(2))
+    assert r.status_code == 200
+    with factory() as s:
+        hb = s.get(models.Heartbeat, "e0")
+        hb.received_at = "2000-01-01T00:00:00+03:00"
+        hb.received_at_utc = recent
+        s.commit()
+    body = client.get("/v1/metrics").text
     assert "partner_heartbeats_last_hour 1" in body
 
 

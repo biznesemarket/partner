@@ -142,7 +142,12 @@ class Heartbeat(Base):
     """event_id — ключ идемпотентности (защита от replay на уровне приема)."""
 
     __tablename__ = "heartbeats"
-    __table_args__ = (UniqueConstraint("session_id", "seq", name="uq_session_seq"),)
+    __table_args__ = (
+        UniqueConstraint("session_id", "seq", name="uq_session_seq"),
+        # Метрики/антифрод не должны сканировать всю историю received_at:
+        # канонический UTC хранится отдельно и индексируется (миграция 0009).
+        Index("ix_heartbeats_received_at_utc", "received_at_utc"),
+    )
 
     event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     session_id: Mapped[str] = mapped_column(
@@ -150,6 +155,9 @@ class Heartbeat(Base):
     )
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
     received_at: Mapped[str] = mapped_column(String(32))
+    # Канонический UTC для сравнений; legacy-строки без него разбираются
+    # в Python (ops._parse_iso).
+    received_at_utc: Mapped[str | None] = mapped_column(String(32), nullable=True)
     signals: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 

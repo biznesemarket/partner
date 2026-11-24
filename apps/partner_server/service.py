@@ -296,12 +296,18 @@ def ingest_heartbeat(
             "duplicate_seq", f"seq={seq} для сессии {session_id!r} уже записан"
         )
 
+    received_at_iso = received_at.isoformat(timespec="seconds")
+    if received_at.tzinfo is None:
+        received_at = received_at.replace(tzinfo=timezone.utc)
+    received_at_utc = received_at.astimezone(timezone.utc).isoformat(timespec="seconds")
+
     sess.add(
         models.Heartbeat(
             event_id=event_id,
             session_id=session_id,
             seq=seq,
-            received_at=received_at.isoformat(timespec="seconds"),
+            received_at=received_at_iso,
+            received_at_utc=received_at_utc,
             signals=signals,
         )
     )

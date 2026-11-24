@@ -42,7 +42,7 @@ CLI). Прототипная схема `apps/partner_cli/schema.sql` сохра
 | rate_versions | история ставки | FK policy, effective_from, value_cents |
 | valuation_versions | история оценки | FK policy, effective_from, value_rub, adr_ref |
 | sessions | сессии работы с агентом | session_id, FK participant/project, task_ref, branch |
-| heartbeats | сырые события активности | event_id (UUID), FK session, seq, received_at |
+| heartbeats | сырые события активности | event_id (UUID), FK session, seq, received_at, received_at_utc (канонический UTC, индекс) |
 | intervals | классифицированные интервалы | interval_id, FK session, class, start/end UTC |
 | day_records | закрытые дни | day_id, project_id (v1.2), participant, date (пояс), paid_seconds, amount_cents, share_bp |
 | adjustments | компенсирующие записи | adjustment_id, FK day_record, reason, approved_by |
