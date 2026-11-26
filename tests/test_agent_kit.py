@@ -375,6 +375,50 @@ def test_mcp_tools_and_human_confirmation(client, tmp_path):
     assert bad_inbox["result"]["isError"] is True
 
 
+def test_mcp_rejects_malformed_params_and_arguments(tmp_path):
+    """LLM может прислать мусор: JSON-RPC должен вернуть -32602, не упасть."""
+    mcp = MCPServer(_config(tmp_path), clock=FakeClock())
+    bad_messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": []},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "partner_day", "arguments": []}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+         "params": {"name": 123, "arguments": {}}},
+    ]
+    for message in bad_messages:
+        response = mcp.handle(message)
+        assert response["error"]["code"] == -32602, message
+
+    bad_intervals = mcp.handle({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {
+            "name": "partner_dispute",
+            "arguments": {
+                "date": "2026-11-12", "reason": "abc", "confirm": True,
+                "interval_ids": "not-a-list",
+            },
+        },
+    })
+    assert bad_intervals["result"]["isError"] is True
+
+    bad_start = mcp.handle({
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {
+            "name": "partner_start_session",
+            "arguments": {"confirm": True, "agent_attached": "yes"},
+        },
+    })
+    assert bad_start["result"]["isError"] is True
+
+    mcp.session.session_id = "s-test"
+    bad_idle = mcp.handle({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "partner_heartbeat", "arguments": {"idle_sec": {}}},
+    })
+    assert bad_idle["result"]["isError"] is True
+
+
 def test_mcp_inbox_returns_pending_digest(client, factory, tmp_path):
     """B-03: агент может забрать дайджест из очереди через MCP."""
     from partner_server import notify
