@@ -210,9 +210,21 @@ def list_facts(
     if branch:
         stmt = stmt.where(models.RepoFact.branch == branch)
     if since:
-        stmt = stmt.where(models.RepoFact.occurred_at >= since)
+        since_norm = connectors.normalize_ts(since)
+        if since_norm is None:
+            raise HTTPException(
+                422,
+                {"code": "bad_datetime", "detail": "since должен быть ISO-датой"},
+            )
+        stmt = stmt.where(models.RepoFact.occurred_at >= since_norm)
     if until:
-        stmt = stmt.where(models.RepoFact.occurred_at < until)
+        until_norm = connectors.normalize_ts(until)
+        if until_norm is None:
+            raise HTTPException(
+                422,
+                {"code": "bad_datetime", "detail": "until должен быть ISO-датой"},
+            )
+        stmt = stmt.where(models.RepoFact.occurred_at < until_norm)
     rows = db.scalars(stmt).all()
     return {
         "count": len(rows),

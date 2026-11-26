@@ -336,3 +336,13 @@ def test_no_output_not_flagged_with_tool_calls(client):
     day = client.get("/v1/days/2026-11-12", params={"participant_id": "dev1"}).json()
     assert day["paid_seconds"] > 3 * 3600
     assert "no_output" not in day["flags"]
+
+
+def test_facts_reject_bad_datetime_filter(client):
+    for key in ("since", "until"):
+        response = client.get(
+            "/v1/connectors/facts",
+            params={"project_id": "partner", key: "not-a-date"},
+        )
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "bad_datetime"
