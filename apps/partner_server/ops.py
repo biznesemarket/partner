@@ -167,6 +167,15 @@ def collect(sess: OrmSession) -> dict[str, float]:
     return metrics
 
 
+def _format_value(value: float) -> str:
+    """Без экспоненты: некоторые парсеры/тесты читают метрику как decimal."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, float):
+        return f"{value:.10f}".rstrip("0").rstrip(".")
+    return str(value)
+
+
 def render(metrics: dict[str, float]) -> str:
     """Prometheus text format: HELP/TYPE для алертящих gauge + значения."""
     gauges = {
@@ -182,5 +191,5 @@ def render(metrics: dict[str, float]) -> str:
     for name in sorted(metrics):
         kind = "gauge" if name in gauges else "counter"
         lines.append(f"# TYPE {name} {kind}")
-        lines.append(f"{name} {metrics[name]:g}")
+        lines.append(f"{name} {_format_value(metrics[name])}")
     return "\n".join(lines) + "\n"

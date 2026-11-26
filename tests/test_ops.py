@@ -89,6 +89,13 @@ def test_metrics_use_normalized_received_at(client, factory):
     assert "partner_heartbeats_last_hour 1" in body
 
 
+def test_metrics_render_avoids_scientific_notation():
+    """Большая задержка не должна превращаться в 1.2e+06 в Prometheus text."""
+    text = ops.render({"partner_day_close_delay_seconds": 1_200_916.0})
+    assert "partner_day_close_delay_seconds 1200916" in text
+    assert "e+" not in text
+
+
 # --- O-03 ----------------------------------------------------------------
 
 def test_close_day_records_closed_at_and_delay(client):
@@ -96,10 +103,10 @@ def test_close_day_records_closed_at_and_delay(client):
     r = client.post("/v1/days/2026-11-12/close", params={"participant_id": "dev1"})
     assert r.status_code == 200
     body = client.get("/v1/metrics").text
-    m = re.search(r"partner_day_close_delay_seconds ([\d.]+)", body)
+    m = re.search(r"partner_day_close_delay_seconds ([\d.eE+]+)", body)
     assert m, "метрика задержки закрытия должна присутствовать"
     delay = float(m.group(1))
-    # день 2026-11-12 закрыт сейчас (2026-11-13 UTC) → задержка порядка часов
+    # день 2026-11-12 закрыт сейчас (текущая дата позже) → задержка порядка дней
     assert delay >= 0
     # полуночь 2026-11-13 MSK = 21:00 2026-11-12 UTC; закрытие — после этого
     midnight = BASE_DAY.replace(hour=21)  # 2026-11-12T21:00 UTC == 00:00 MSK 11-13
