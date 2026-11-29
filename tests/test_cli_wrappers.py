@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from partner_agent_kit import cli as agent_cli
 from partner_agent_kit.client import PartnerError
 from partner_agent_kit.config import AgentConfig, load_config, save_config
+from partner_cli.signing import generate_keypair
 from partner_connectors import cli as connector_cli
 from partner_connectors.sync import SyncError
 
@@ -23,6 +24,7 @@ def _config(tmp_path: pathlib.Path, **overrides) -> pathlib.Path:
         "participant_id": "dev1",
         "project_id": "partner",
         "buffer_path": str(tmp_path / "agent-buffer.jsonl"),
+        "device_private_key_path": str(tmp_path / "device_ed25519.key"),
     }
     values.update(overrides)
     cfg = AgentConfig(**values)
@@ -52,9 +54,9 @@ def test_agent_init_registers_device(tmp_path, monkeypatch):
         def __init__(self, url, token, *, project_id=""):
             self.project_id = project_id
 
-        def register_device(self, participant, label):
-            calls.append((participant, label))
-            return {"device_id": "dev-1", "secret": "s" * 64}
+        def register_device(self, participant, public_key, label):
+            calls.append((participant, public_key, label))
+            return {"device_id": "dev-1"}
 
     monkeypatch.setattr(agent_cli, "PartnerClient", FakeClient)
     path = tmp_path / "agent.yaml"
@@ -68,18 +70,20 @@ def test_agent_init_registers_device(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     cfg = load_config(path)
     assert cfg.device_id == "dev-1"
-    assert cfg.device_secret == "s" * 64
-    assert calls == [("dev1", "ноутбук")]
+    assert cfg.device_private_key and len(cfg.device_private_key) == 64
+    assert calls[0][0] == "dev1" and calls[0][2] == "ноутбук"
+    assert len(calls[0][1]) == 64  # сервер получает только публичный ключ
 
 
 def test_agent_show_config_redacts_secrets(tmp_path):
-    path = _config(tmp_path, api_token="api-secret", device_secret="device-secret")
+    private_hex, _public_hex = generate_keypair()
+    path = _config(tmp_path, api_token="api-secret", device_private_key=private_hex)
     result = CliRunner().invoke(
         agent_cli.app, ["show-config", "--config", str(path)]
     )
     assert result.exit_code == 0, result.output
     assert "api-secret" not in result.output
-    assert "device-secret" not in result.output
+    assert private_hex not in result.output
     assert "***" in result.output
 
 
@@ -190,8 +194,8 @@ def test_agent_device_register_saves_secret(tmp_path, monkeypatch):
         def __init__(self, *args, **kwargs):
             pass
 
-        def register_device(self, participant, label):
-            return {"device_id": "dev-2", "secret": "n" * 64}
+        def register_device(self, participant, public_key, label):
+            return {"device_id": "dev-2"}
 
     monkeypatch.setattr(agent_cli, "PartnerClient", FakeClient)
     path = _config(tmp_path)
@@ -201,7 +205,7 @@ def test_agent_device_register_saves_secret(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     cfg = load_config(path)
     assert cfg.device_id == "dev-2"
-    assert cfg.device_secret == "n" * 64
+    assert cfg.device_private_key and len(cfg.device_private_key) == 64
 
 
 def test_agent_heartbeat_pause_resume(tmp_path, monkeypatch):

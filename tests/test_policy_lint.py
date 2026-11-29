@@ -32,8 +32,8 @@ def test_non_numeric_fields_do_not_crash(tmp_path):
     path = tmp_path / "policy.yaml"
     path.write_text(
         "meta: {}\n"
-        "economics: {pool_pct: не-число, founder_floor_pct: 1, "
-        "rate_rub_per_hour: x}\n"
+        "economics: {rate_rub_per_hour: x, valuation_rub: 10_000_000, "
+        "currency: RUB}\n"
         "time: {daily_cap_hours: x}\n"
         "versions:\n"
         "  rate:\n"
@@ -49,4 +49,4 @@ def test_non_numeric_fields_do_not_crash(tmp_path):
 
 
 def test_policy_example_is_valid():
-    assert lint("docs/02-policy/policy.example.yaml", as_of_arg="2026-11-14") == []
+    assert lint("docs/02-policy/policy.example.yaml", as_of_arg="2026-11-28") == []

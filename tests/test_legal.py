@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+from decimal import Decimal
 
 import pytest
 from typer.testing import CliRunner
@@ -24,7 +25,7 @@ from partner_server.routes import settings as routes_settings
 DATE = "2026-11-12"
 DATE_NEXT = "2026-11-13"
 MONTH = "2026-11"
-ALL_GATES = [f"G-0{i}" for i in range(1, 9)]
+ALL_GATES = [f"G-0{i}" for i in range(1, 10)]
 
 _SEQ = itertools.count()  # уникальный seq: события одной сессии не должны конфликтовать
 
@@ -85,7 +86,7 @@ def test_default_all_gates_open(legal_file, client):
     data = r.json()
     assert data["enabled"] is False
     assert sorted(data["unclosed_gates"]) == ALL_GATES
-    assert len(data["gates"]) == 8
+    assert len(data["gates"]) == len(ALL_GATES)
     assert data["gates"][0]["gate_id"] == "G-01"
     assert data["gates"][0]["priority"] == "P0"
     assert "фантомная доля" in data["gates"][1]["subject"]
@@ -108,7 +109,7 @@ def test_enable_blocked_with_unclosed_gates(legal_file, client):
     assert r.status_code == 422
     body = r.json()
     assert body["detail"]["code"] == "legal_gates_not_cleared"
-    assert "G-01" in body["detail"]["detail"] and "G-08" in body["detail"]["detail"]
+    assert "G-01" in body["detail"]["detail"] and "G-09" in body["detail"]["detail"]
     # модуль остался выключен; попытка зафиксирована как инцидент
     assert client.get("/v1/legal").json()["enabled"] is False
     audits = client.get("/v1/audit", params={"entity": "legal"}).json()
@@ -123,7 +124,7 @@ def test_gate_done_requires_evidence(legal_file, client):
     assert r.json()["detail"]["code"] == "gate_evidence_required"
     # неизвестный гейт
     r = client.post(
-        "/v1/legal/gates/G-09", json={"status": "done", "evidence": "документ", "actor": "юрист"}
+        "/v1/legal/gates/G-99", json={"status": "done", "evidence": "документ", "actor": "юрист"}
     )
     assert r.status_code == 422
     assert r.json()["detail"]["code"] == "unknown_gate"
@@ -183,8 +184,9 @@ def test_month_snapshot_matches_day_records(legal_file, client):
     assert "dev1" in detail["text"]
     assert "sha256 снапшота:" in detail["text"]
     assert "расчетная доля" in detail["text"]  # красная линия: не обещание доли в ООО
-    # пул 30% = 3000 бп
-    assert payload["pool_bp"] == "3000.0000"
+    # ADR-0027: пула больше нет; фиксируется доля месяца и доля основателя
+    assert payload["accrued_bp_month"] == "3.0000"
+    assert Decimal(payload["founder_share"]) == Decimal("0.9997")
     assert payload["policy_version"] == 1
 
 
@@ -249,6 +251,9 @@ def test_export_bundle_content(legal_file, client):
     assert len(bundle["questions_to_lawyer"]) == 6
     assert set(bundle["templates"]) == {
         "templates/participant-agreement.md",
+        "templates/weekly-equity-letter.md",
+        "templates/revaluation-letter.md",
+        "templates/amendment.md",
         "templates/option-agreement.md",
         "templates/loan-agreement.md",
         "templates/newco-fixation-checklist.md",
@@ -303,5 +308,5 @@ def test_cli_legal_gates_table(legal_file, client, monkeypatch):
     runner = CliRunner()
     result = runner.invoke(cli_mod.app, ["legal-gates"])
     assert result.exit_code == 0, result.output
-    assert "G-01" in result.output and "G-08" in result.output
+    assert "G-01" in result.output and "G-09" in result.output
     assert "выключен" in result.output

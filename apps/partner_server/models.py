@@ -102,7 +102,7 @@ class RateVersion(Base):
 
 
 class ValuationVersion(Base):
-    """Версия оценки проекта; обязательна ссылка на ADR (V-05)."""
+    """Устаревшая версия оценки политики; новая модель — ProjectValuation."""
 
     __tablename__ = "valuation_versions"
 
@@ -116,6 +116,64 @@ class ValuationVersion(Base):
     reason: Mapped[str] = mapped_column(Text)
     approved_by: Mapped[str] = mapped_column(String(128))
     adr_ref: Mapped[str] = mapped_column(String(64))
+
+
+class ProjectRate(Base):
+    """Ставка проекта по умолчанию с датой; заднее число запрещено (V-04)."""
+
+    __tablename__ = "project_rates"
+
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.project_id"), primary_key=True
+    )
+    effective_from: Mapped[str] = mapped_column(String(10), primary_key=True)
+    value_cents: Mapped[int] = mapped_column(
+        Integer, CheckConstraint("value_cents > 0"), nullable=False
+    )
+    reason: Mapped[str] = mapped_column(Text)
+    approved_by: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class ParticipantRate(Base):
+    """Индивидуальная ставка участника в проекте; приоритетнее ставки проекта."""
+
+    __tablename__ = "participant_rates"
+    __table_args__ = (
+        Index("ix_participant_rates_project_participant", "project_id", "participant_id"),
+    )
+
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.project_id"), primary_key=True
+    )
+    participant_id: Mapped[str] = mapped_column(
+        ForeignKey("participants.participant_id"), primary_key=True
+    )
+    effective_from: Mapped[str] = mapped_column(String(10), primary_key=True)
+    value_cents: Mapped[int] = mapped_column(
+        Integer, CheckConstraint("value_cents > 0"), nullable=False
+    )
+    reason: Mapped[str] = mapped_column(Text)
+    approved_by: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class ProjectValuation(Base):
+    """Версия оценки проекта (ADR-0027): проектный уровень, с датой."""
+
+    __tablename__ = "project_valuations"
+
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.project_id"), primary_key=True
+    )
+    effective_from: Mapped[str] = mapped_column(String(10), primary_key=True)
+    value_rub: Mapped[int] = mapped_column(
+        Integer, CheckConstraint("value_rub > 0"), nullable=False
+    )
+    reason: Mapped[str] = mapped_column(Text)
+    approved_by: Mapped[str] = mapped_column(String(128))
+    adr_ref: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
 class Session(Base):
@@ -209,7 +267,17 @@ class DayRecord(Base):
     amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     cash_cents: Mapped[int] = mapped_column(Integer, default=0)
     equity_cents: Mapped[int] = mapped_column(Integer, default=0)
+    # ADR-0027: ставка дня и оценка на дату закрытия.
+    rate_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    valuation_rub: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Зафиксированная доля дня (доля единицы) и её представление в б.п.
+    share: Mapped[str] = mapped_column(String(64), default="0", nullable=False)
     share_bp: Mapped[str] = mapped_column(String(32), nullable=False)  # Decimal → TEXT
+    vmax_rub: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Доля, не поместившаяся в лимит 100% (ожидает решения директора).
+    pending_share: Mapped[str] = mapped_column(String(64), default="0", nullable=False)
+    # Нехватка из-за рублёвого порога (заполняется корректировками).
+    cap_unmet: Mapped[str] = mapped_column(String(64), default="0", nullable=False)
     rate_version: Mapped[int] = mapped_column(Integer, nullable=False)
     valuation_version: Mapped[int] = mapped_column(Integer, nullable=False)
     policy_version: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -230,8 +298,39 @@ class Adjustment(Base):
         ForeignKey("day_records.day_id"), nullable=False
     )
     delta_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Компенсация доли при пересчете закрытого дня (append-only).
+    delta_share: Mapped[str] = mapped_column(String(64), default="0", nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     approved_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class EquityAdjustment(Base):
+    """Корректировка лимита 100%: cap_unmet по проекту/участнику (append-only).
+
+    Создается при переоценке, когда рублёвый порог требует больше 100%.
+    Уже принятые доли не меняются; запись фиксирует запрошенный,
+    начисленный и неначисленный прирост.
+    """
+
+    __tablename__ = "equity_adjustments"
+    __table_args__ = (
+        Index("ix_equity_adjustments_project_date", "project_id", "date"),
+    )
+
+    adjustment_id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.project_id"), nullable=False
+    )
+    participant_id: Mapped[str] = mapped_column(
+        ForeignKey("participants.participant_id"), nullable=False
+    )
+    date: Mapped[str] = mapped_column(String(10), nullable=False)
+    valuation_rub: Mapped[int] = mapped_column(Integer, nullable=False)
+    requested_share: Mapped[str] = mapped_column(String(64), nullable=False)
+    allocated_share: Mapped[str] = mapped_column(String(64), nullable=False)
+    unmet_share: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
@@ -264,6 +363,33 @@ class Snapshot(Base):
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)
     # Содержимое снапшота (canonical JSON, M7.1); на PostgreSQL — jsonb-совместимо
     payload_json: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class LegalDocument(Base):
+    """Сгенерированный юридический документ (PDF) по утвержденному шаблону.
+
+    Создается только при approved_by_lawyer/pdf_enabled; хранит версию
+    шаблона, данные, sha256 PDF и связь с уведомлением доставки.
+    """
+
+    __tablename__ = "legal_documents"
+    __table_args__ = (
+        Index("ix_legal_documents_project_created", "project_id", "created_at"),
+    )
+
+    document_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.project_id"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    template_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    recipient: Mapped[str] = mapped_column(String(128), nullable=False)
+    data_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    pdf_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    notification_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
 class Dispute(Base):
@@ -336,6 +462,9 @@ class Notification(Base):
     payload_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     text: Mapped[str | None] = mapped_column(Text, nullable=True)
     # отрендеренный текст дайджеста (детерминированный из чисел БД)
+    # PDF-вложение юридического документа (путь на сервере, не в git)
+    attachment_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    attachment_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)
     sent_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
@@ -425,14 +554,12 @@ class RepoFact(Base):
 
 
 class Device(Base):
-    """Устройство источника heartbeats (threat-model §4, реализация M9).
+    """Устройство источника heartbeats (threat-model §4, ADR-0026/0027).
 
-    Секрет устройства выдается один раз при регистрации (POST /v1/devices)
-    и хранится только у агента; каждый heartbeat может подписываться
-    HMAC-SHA256(secret, event_id|session_id|seq|start_utc|end_utc) в
-    заголовках X-Partner-Device / X-Partner-Sign. PARTNER_REQUIRE_DEVICE_SIGN=1
-    отбрасывает неподписанные батчи (threat-model: unsigned heartbeat).
-    Отзыв — статус revoked (ротация: новое устройство + отзыв старого).
+    Устройство генерирует пару Ed25519: приватный ключ остается у агента,
+    на сервере хранится только публичный ключ. Каждый heartbeat подписывается
+    приватным ключом; сервер проверяет подпись публичным. HMAC-секрет
+    устройства в БД не хранится. Отзыв — статус revoked.
     """
 
     __tablename__ = "devices"
@@ -442,7 +569,8 @@ class Device(Base):
         ForeignKey("participants.participant_id"), nullable=False
     )
     label: Mapped[str] = mapped_column(String(128), default="")
-    secret: Mapped[str] = mapped_column(String(64), nullable=False)  # hex, выдан один раз
+    # Публичный ключ Ed25519 (hex или base64); приватный ключ не покидает агент.
+    public_key: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(
         String(16),
         CheckConstraint("status IN ('active','revoked')"),

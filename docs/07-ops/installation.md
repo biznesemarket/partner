@@ -148,6 +148,7 @@ CI клиента (`repo-pack/workflows/partner-policy-check.yml`) берет п
 | PostgreSQL | сервис `backup`: pg_dump -Fc + проверка дампа | ежедневно, `PARTNER_BACKUP_AT` (02:00) |
 | policy.yaml и AGENTS.md | сам репозиторий проекта | при каждом коммите |
 | legal.yaml (состояние юрмодуля) | сервис `backup`: gzip-копия `partner_<stamp>.legal.yaml.gz` + проверка | ежедневно вместе с дампом |
+| PDF юрмодуля (`PARTNER_LEGAL_DOCS_DIR`) | файловый backup каталога (rsync/S3) | ежедневно, если модуль включен |
 | git-якоря (ledger/) | сам git | при каждом якоре |
 | Ключи и лицензия | менеджер секретов клиента | при изменении |
 
@@ -155,6 +156,13 @@ CI клиента (`repo-pack/workflows/partner-policy-check.yml`) берет п
 проверяется сразу после снятия (`gzip -t` + `pg_restore --list`), копия
 `legal.yaml` — `gzip -t`. Если юридический модуль не активирован, файла
 нет и шаг пропускается с записью в `backup.log`.
+
+Юридические PDF: `PARTNER_LEGAL_DOCS_DIR` (дефолт `data/legal-docs`),
+шрифт — `PARTNER_PDF_FONT`/`PARTNER_PDF_FONT_BOLD` (иначе DejaVu/Arial/
+Liberation). Email: `PARTNER_SMTP_HOST`, `PARTNER_SMTP_PORT`,
+`PARTNER_SMTP_FROM`, `PARTNER_SMTP_USER/PASSWORD`, `PARTNER_SMTP_STARTTLS=1`.
+Без SMTP документ создается, письмо остается `pending` и уходит при
+следующем `retry_pending`.
 
 **Офсайт-копия обязательна** (замена ADR-0013, ADR-0020 §3): минимум одна
 копия дампов вне сервера. Способ фиксирует клиент (S3-совместимое

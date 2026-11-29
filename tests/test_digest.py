@@ -28,7 +28,7 @@ def hb(event: str, cls: str, start_h: int, end_h: int, seq: int, date_offset: in
 
 
 def seed_and_close(client, date=DATE):
-    """Стандартный день T-01 (6,6 ч → 3 300 ₽) и его закрытие."""
+    """Стандартный день S-01 (9 ч → 4 500 ₽) и его закрытие."""
     client.post("/v1/heartbeats", json=hb("e1", "active_human", 10, 14, 0))
     client.post("/v1/heartbeats", json=hb("e2", "supervised_agent", 14, 16, 1))
     client.post("/v1/heartbeats", json=hb("e3", "autonomous_agent", 16, 19, 2))
@@ -52,19 +52,19 @@ def test_day_digest_reproducible_from_db(client, factory):
         rec = service.find_day_record(sess, sess.get(models.Project, "partner"), "dev1", DATE)
         assert d["paid_seconds"] == rec.paid_seconds
         assert d["amount_cents"] == rec.amount_cents
-        assert d["amount_rub"] == "3300"
-        assert d["share_bp"] == rec.share_bp == "3.3000"
+        assert d["amount_rub"] == "4500"
+        assert d["share_bp"] == rec.share_bp == "4.5000"
 
     # часы по классам: пересборка из интервалов БД (T-01: 4 + 2 + 0.6 = 6,6)
     assert d["hours_by_class"] == {
         "active_human": "4",
-        "supervised_agent": "2.0",
-        "autonomous_agent": "0.6",
+        "supervised_agent": "2",
+        "autonomous_agent": "3",
     }
     assert d["effective_amount_cents"] == closed["amount_cents"]  # без корректировок
     # детерминированный текст
     assert d["text"] == d["text"].strip()
-    assert "3300" in d["text"] and "6.6" in d["text"]
+    assert "4500" in d["text"] and "9" in d["text"]
 
 
 def test_day_digest_deterministic_render(client):
@@ -95,7 +95,7 @@ def test_day_digest_mismatch_detected(client, factory):
 # ---------- M6.2 месячный дайджест ----------
 
 
-def test_month_digest_sums_and_pool(client):
+def test_month_digest_sums_and_project_equity(client):
     client.post("/v1/heartbeats", json=hb("a1", "active_human", 10, 14, 0))
     client.post("/v1/heartbeats", json=hb("a2", "active_human", 10, 12, 1, date_offset=1))
     client.post(f"/v1/days/{DATE}/close", params={"participant_id": "dev1"})
@@ -110,10 +110,9 @@ def test_month_digest_sums_and_pool(client):
     assert m["days"] == 2
     # доли: 3000 ₽ / 10 000 000 ₽ = 0.03% = 3 бп
     assert m["share_bp"] == "3.0000"
-    # остаток пула: 30% × 10 000 бп = 3 000 бп − 3 бп = 2 997 бп
-    assert m["pool_bp"] == "3000.0000"
-    assert m["accrued_bp_month"] == "3.0000"
-    assert m["pool_remainder_bp"] == "2997.0000"
+    assert m["project"]["valuation_rub"] == 10_000_000
+    assert m["project"]["pending_share"] == "0"
+    assert m["project"]["cap_unmet"] == "0"
     # pending: незакрытых дней нет, споров нет
     assert m["pending"] == {"open_disputes": [], "unclosed_days": []}
 
@@ -151,7 +150,7 @@ def test_day_digest_delivered_via_agent_chat(client):
     assert row["status"] == "sent"
     assert row["channel"] == "agent_chat"
     assert row["attempts"] == 1
-    assert DATE in row["text"] and "3300" in row["text"]
+    assert DATE in row["text"] and "4500" in row["text"]
 
 
 def test_notify_retry_then_failed(monkeypatch):
@@ -208,7 +207,7 @@ def test_monthly_dispatch_queues_all_participants(client):
         assert row.kind == "month_digest"
         assert row.status == "sent" and row.channel == "agent_chat"
         assert "Итог месяца 2026-11" in row.text
-        assert "3300" in row.text
+        assert "4500" in row.text
     finally:
         sess.close()
 
@@ -218,7 +217,7 @@ def test_monthly_dispatch_queues_all_participants(client):
 
 def test_dispute_full_cycle_with_adjustment(client):
     closed = seed_and_close(client)
-    base_amount = closed["amount_cents"]  # 330_000
+    base_amount = closed["amount_cents"]  # 450_000
 
     r = client.post(
         f"/v1/days/{DATE}/disputes",
@@ -254,7 +253,7 @@ def test_dispute_full_cycle_with_adjustment(client):
     assert day["amount_cents"] == base_amount  # исходная запись неизменна
     assert day["adjustments_delta_cents"] == -10_000
     assert day["effective_amount_cents"] == base_amount - 10_000
-    assert day["effective_amount_rub"] == "3200"
+    assert day["effective_amount_rub"] == "4400"
     assert day["disputes"][0]["status"] == "resolved"
 
     # дайджест видит корректировку и спорный интервал

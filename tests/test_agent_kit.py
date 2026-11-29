@@ -35,6 +35,7 @@ from partner_agent_kit.session import (
     sanitize_signals,
     split_at_midnight,
 )
+from partner_cli.signing import generate_keypair
 from partner_server import models
 
 MSK = timezone(timedelta(hours=3))
@@ -82,15 +83,20 @@ def _config(tmp_path: pathlib.Path, **overrides) -> AgentConfig:
         project_id="partner",
         timezone="Europe/Moscow",
         buffer_path=str(tmp_path / "agent-buffer.jsonl"),
+        device_private_key_path=str(tmp_path / "device_ed25519.key"),
     )
     params.update(overrides)
     return AgentConfig(**params)
 
 
 def _register_device(client) -> dict:
-    response = client.post("/v1/devices", json={"participant_id": "dev1", "label": "тест"})
+    private_hex, public_hex = generate_keypair()
+    response = client.post(
+        "/v1/devices",
+        json={"participant_id": "dev1", "public_key": public_hex, "label": "тест"},
+    )
     assert response.status_code == 201, response.text
-    return response.json()
+    return response.json() | {"private_key": private_hex}
 
 
 def _client(cfg: AgentConfig, transport: HttpTestTransport) -> PartnerClient:
@@ -101,17 +107,22 @@ def _client(cfg: AgentConfig, transport: HttpTestTransport) -> PartnerClient:
 
 
 def test_config_roundtrip_and_redaction(tmp_path):
-    cfg = _config(tmp_path, api_token="tok", device_id="dev-1", device_secret="sec")
+    private_hex, _public_hex = generate_keypair()
+    cfg = _config(
+        tmp_path, api_token="tok", device_id="dev-1",
+        device_private_key=private_hex,
+    )
     path = tmp_path / "agent.yaml"
     saved = save_config(cfg, path)
     assert saved == path
     loaded = load_config(path)
     assert loaded.participant_id == "dev1"
-    assert loaded.device_secret == "sec"
+    assert loaded.device_private_key == private_hex
     assert loaded.redacted()["api_token"] == "***"
-    assert loaded.redacted()["device_secret"] == "***"
+    assert loaded.redacted()["device_private_key"] == "***"
     if os.name != "nt":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(cfg.resolved_private_key_path().stat().st_mode) == 0o600
 
 
 # ---------- подпись и прием ----------
@@ -120,7 +131,7 @@ def test_config_roundtrip_and_redaction(tmp_path):
 def test_signed_heartbeat_accepted_and_replay_is_idempotent(client, factory, tmp_path):
     device = _register_device(client)
     clock = FakeClock()
-    cfg = _config(tmp_path, device_id=device["device_id"], device_secret=device["secret"])
+    cfg = _config(tmp_path, device_id=device["device_id"], device_private_key=device["private_key"])
     transport = HttpTestTransport(client)
     session = AgentSession(cfg, client=_client(cfg, transport), clock=clock)
     session_id = session.start(task_ref="T-1", branch="dev/dev1/T-1")
@@ -137,12 +148,12 @@ def test_signed_heartbeat_accepted_and_replay_is_idempotent(client, factory, tmp
     assert day["paid_seconds"] in (29, 30)
 
     first = _client(cfg, transport).send_heartbeat(
-        events[0], device_id=cfg.device_id, device_secret=cfg.device_secret
+        events[0], device_id=cfg.device_id, device_private_key=cfg.device_private_key
     )
     assert first == {"status": "duplicate", "event_id": events[0]["event_id"]}
 
 
-def test_wrong_device_secret_rejected(client, tmp_path):
+def test_wrong_device_key_rejected(client, tmp_path):
     device = _register_device(client)
     client.post(
         "/v1/sessions",
@@ -153,7 +164,8 @@ def test_wrong_device_secret_rejected(client, tmp_path):
         },
     )
     transport = HttpTestTransport(client)
-    cfg = _config(tmp_path, device_id=device["device_id"], device_secret="0" * 64)
+    other_private, _other_public = generate_keypair()
+    cfg = _config(tmp_path, device_id=device["device_id"], device_private_key=other_private)
     event = {
         "event_id": "evt-bad-sign", "session_id": "s-sign", "seq": 0,
         "cls": "active_human",
@@ -163,7 +175,7 @@ def test_wrong_device_secret_rejected(client, tmp_path):
     }
     with pytest.raises(PartnerHTTPError) as err:
         _client(cfg, transport).send_heartbeat(
-            event, device_id=cfg.device_id, device_secret=cfg.device_secret
+            event, device_id=cfg.device_id, device_private_key=cfg.device_private_key
         )
     assert err.value.status == 403
     assert err.value.code == "device_signature_invalid"
@@ -172,7 +184,7 @@ def test_wrong_device_secret_rejected(client, tmp_path):
 def test_duplicate_seq_rejected(client, tmp_path):
     device = _register_device(client)
     transport = HttpTestTransport(client)
-    cfg = _config(tmp_path, device_id=device["device_id"], device_secret=device["secret"])
+    cfg = _config(tmp_path, device_id=device["device_id"], device_private_key=device["private_key"])
     client_obj = _client(cfg, transport)
     client.post(
         "/v1/sessions",
@@ -190,13 +202,13 @@ def test_duplicate_seq_rejected(client, tmp_path):
         "received_at_utc": "2026-11-12T07:00:31+00:00",
     }
     assert client_obj.send_heartbeat(
-        base, device_id=cfg.device_id, device_secret=cfg.device_secret
+        base, device_id=cfg.device_id, device_private_key=cfg.device_private_key
     )["status"] == "accepted"
     with pytest.raises(PartnerHTTPError) as err:
         client_obj.send_heartbeat(
             base | {"event_id": "evt-b"},
             device_id=cfg.device_id,
-            device_secret=cfg.device_secret,
+            device_private_key=cfg.device_private_key,
         )
     assert err.value.status == 422
     assert err.value.code == "duplicate_seq"
@@ -207,7 +219,7 @@ def test_duplicate_seq_rejected(client, tmp_path):
 
 def test_offline_buffer_replays_in_seq_order(client, factory, tmp_path):
     device = _register_device(client)
-    cfg = _config(tmp_path, device_id=device["device_id"], device_secret=device["secret"])
+    cfg = _config(tmp_path, device_id=device["device_id"], device_private_key=device["private_key"])
     transport = HttpTestTransport(client, online=False)
     clock = FakeClock()
     session = AgentSession(cfg, client=_client(cfg, transport), clock=clock)
@@ -264,7 +276,7 @@ def test_split_interval_at_local_midnight():
 def test_midnight_crossing_heartbeat_lands_in_two_days(client, tmp_path):
     device = _register_device(client)
     transport = HttpTestTransport(client)
-    cfg = _config(tmp_path, device_id=device["device_id"], device_secret=device["secret"])
+    cfg = _config(tmp_path, device_id=device["device_id"], device_private_key=device["private_key"])
     clock = FakeClock(datetime(2026, 11, 12, 23, 50, tzinfo=MSK))
     session = AgentSession(cfg, client=_client(cfg, transport), clock=clock)
     session.start(task_ref="T-1", branch="dev/dev1/T-1")

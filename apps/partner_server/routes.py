@@ -88,6 +88,33 @@ class RateVersionIn(BaseModel):
     approved_by: str = Field(min_length=1, max_length=128)
 
 
+class ProjectValuationIn(BaseModel):
+    """ADR-0027: проектная оценка с датой; задним числом запрещена."""
+
+    project_id: str = Field(min_length=1, max_length=64)
+    effective_from: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    value_rub: int = Field(gt=0)
+    reason: str = Field(min_length=5, max_length=2000)
+    approved_by: str = Field(min_length=1, max_length=128)
+    adr_ref: str = Field(default="ADR-0027", min_length=3, max_length=64)
+
+
+class ProjectRateIn(BaseModel):
+    """ADR-0027: ставка проекта по умолчанию, коп./ч."""
+
+    project_id: str = Field(min_length=1, max_length=64)
+    effective_from: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    value_cents: int = Field(gt=0)
+    reason: str = Field(min_length=5, max_length=2000)
+    approved_by: str = Field(min_length=1, max_length=128)
+
+
+class ParticipantRateIn(ProjectRateIn):
+    """Индивидуальная ставка участника; приоритетнее ставки проекта."""
+
+    participant_id: str = Field(min_length=1, max_length=64)
+
+
 class DisputeIn(BaseModel):
     participant_id: str = Field(min_length=1, max_length=64)
     opened_by: str = Field(min_length=1, max_length=128)
@@ -112,6 +139,23 @@ class GateIn(BaseModel):
 
 
 class ActorIn(BaseModel):
+    actor: str = Field(min_length=1, max_length=128)
+
+
+class TemplateApprovalIn(BaseModel):
+    """Юрист утверждает версию шаблонов; без этого PDF/email отключены."""
+
+    version: str = Field(min_length=1, max_length=32)
+    actor: str = Field(min_length=1, max_length=128)
+    pdf_enabled: bool = True
+    evidence: str = Field(default="", max_length=4000)
+
+
+class LegalDocumentIn(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    kind: str = Field(min_length=1, max_length=32)
+    recipient: str = Field(min_length=1, max_length=128)
+    data: dict = Field(default_factory=dict)
     actor: str = Field(min_length=1, max_length=128)
 
 
@@ -489,6 +533,8 @@ def domain_error_status(code: str) -> int:
         return 403
     if code in ("day_project_conflict", "legal_state_busy"):
         return 409
+    if code == "template_not_approved":
+        return 403
     return 422
 
 
@@ -582,8 +628,8 @@ def post_heartbeat(
     principal: Principal = Depends(require_roles("director", "participant")),
 ):
     """Принять heartbeat: идемпотентно по event_id, с опциональной подписью устройства."""
-    # M9 (threat-model §4): подпись устройства HMAC-SHA256 по канонической
-    # строке события. Заголовки необязательны при require_device_sign=0;
+    # ADR-0026/0027: Ed25519-подпись по канонической строке события.
+    # Заголовки необязательны при require_device_sign=0;
     # при 1 неподписанный батч отклоняется (unsigned_heartbeat).
     if x_partner_device or x_partner_sign or settings.require_device_sign:
         _verify_device_signature(db, payload, x_partner_device, x_partner_sign)
@@ -628,9 +674,7 @@ def post_heartbeat(
 def _verify_device_signature(
     db: Session, payload: HeartbeatIn, device_id: str | None, sign: str | None
 ) -> None:
-    import hmac as hmac_mod
-
-    from partner_cli.signing import sign_heartbeat
+    from partner_cli.signing import verify_heartbeat
 
     if not device_id or not sign:
         audit.incident(
@@ -657,20 +701,20 @@ def _verify_device_signature(
             {"code": "device_participant_mismatch",
              "detail": "устройство принадлежит другому участнику"},
         )
-    expected = sign_heartbeat(
-        device.secret,
+    if not verify_heartbeat(
+        device.public_key,
+        sign,
         payload.event_id,
         payload.session_id,
         payload.seq,
         payload.start_utc,
         payload.end_utc,
-    )
-    if not hmac_mod.compare_digest(sign, expected):
+    ):
         audit.incident(
             db, code="device_signature_invalid", entity="devices",
             entity_id=device_id, meta={"event": payload.event_id},
         )
-        raise HTTPException(403, {"code": "device_signature_invalid", "detail": "подпись heartbeat не сходится с секретом устройства"})
+        raise HTTPException(403, {"code": "device_signature_invalid", "detail": "подпись heartbeat не сходится с публичным ключом устройства"})
 
 
 # ---------- устройства источников (threat-model §4, M9) ----------
@@ -678,6 +722,7 @@ def _verify_device_signature(
 
 class DeviceIn(BaseModel):
     participant_id: str = Field(min_length=1, max_length=64)
+    public_key: str = Field(min_length=64, max_length=128)
     label: str = Field(default="", max_length=128)
 
 
@@ -687,23 +732,31 @@ def register_device(
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_roles("director", "participant")),
 ):
-    """Регистрация устройства агента: секрет выдается ОДИН раз (не читается повторно).
+    """Регистрация устройства: сервер получает только публичный ключ Ed25519.
 
-    Ротация: новое устройство + отзыв старого (threat-model §4).
+    Приватный ключ генерируется и хранится у агента (файл 0600); HMAC-секрет
+    устройства в БД не создается. Ротация: новое устройство + отзыв старого.
     """
     participant = get_participant_or_404(db, payload.participant_id)
     ensure_participant_tenant(db, participant, principal)
     import secrets as pysecrets
     from datetime import datetime as dt
 
+    try:
+        bytes.fromhex(payload.public_key)
+    except ValueError:
+        raise HTTPException(
+            422,
+            {"code": "bad_public_key",
+             "detail": "public_key должен быть hex-строкой Ed25519 (32 байта)"},
+        )
     device_id = f"dev-{pysecrets.token_hex(8)}"
-    secret = pysecrets.token_hex(32)
     db.add(
         models.Device(
             device_id=device_id,
             participant_id=payload.participant_id,
             label=payload.label,
-            secret=secret,
+            public_key=payload.public_key,
             status="active",
             created_at=dt.now(timezone.utc).isoformat(timespec="seconds"),
         )
@@ -714,7 +767,7 @@ def register_device(
         tenant_id=participant.tenant_id,
     )
     db.commit()
-    return {"device_id": device_id, "secret": secret, "participant_id": payload.participant_id}
+    return {"device_id": device_id, "participant_id": payload.participant_id}
 
 
 @router.post("/devices/{device_id}/revoke", tags=["devices"])
@@ -745,7 +798,7 @@ def list_devices(
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_roles("director", "participant")),
 ):
-    """Список устройств участника — без секретов (они не хранятся в открытом виде для витрины)."""
+    """Список устройств участника: публичные метаданные, без приватных ключей."""
     participant = get_participant_or_404(db, participant_id)
     ensure_participant_tenant(db, participant, principal)
     rows = db.scalars(
@@ -904,6 +957,36 @@ def status_summary(
             .group_by(models.DayRecord.participant_id)
         ).all()
     )
+    share_rows = db.execute(
+        select(
+            models.DayRecord.participant_id,
+            models.DayRecord.share,
+            models.DayRecord.share_bp,
+            models.DayRecord.pending_share,
+            models.DayRecord.cap_unmet,
+        )
+        .where(models.DayRecord.project_id == project.project_id)
+        .where(models.DayRecord.date.like(f"{month}%"))
+        .where(models.DayRecord.closed == 1)
+    ).all()
+    shares: dict[str, dict[str, Decimal]] = {}
+    for pid, share, share_bp, pending, cap_unmet in share_rows:
+        bucket = shares.setdefault(
+            pid, {"share": Decimal(0), "pending": Decimal(0), "cap_unmet": Decimal(0)}
+        )
+        try:
+            value = Decimal(str(share)) if share not in (None, "", "0") else (
+                Decimal(str(share_bp or "0")) / 10000
+            )
+        except ArithmeticError:
+            value = Decimal(0)
+        bucket["share"] += value
+        try:
+            bucket["pending"] += Decimal(str(pending or "0"))
+            bucket["cap_unmet"] += Decimal(str(cap_unmet or "0"))
+        except ArithmeticError:
+            pass
+    project_view = service.project_equity(db, project)
     return {
         "month": month,
         "project_id": project.project_id,
@@ -916,9 +999,23 @@ def status_summary(
                 "effective_amount_rub": str(
                     (Decimal(ac or 0) + Decimal(deltas.get(pid) or 0)) / 100
                 ),
+                "base_share": str(shares.get(pid, {}).get("share", Decimal(0))),
+                "base_pct": str(
+                    (shares.get(pid, {}).get("share", Decimal(0)) * 100).quantize(
+                        Decimal("0.0001")
+                    )
+                ),
+                "pending_share": str(shares.get(pid, {}).get("pending", Decimal(0))),
+                "pending_pct": str(
+                    (shares.get(pid, {}).get("pending", Decimal(0)) * 100).quantize(
+                        Decimal("0.0001")
+                    )
+                ),
+                "cap_unmet": str(shares.get(pid, {}).get("cap_unmet", Decimal(0))),
             }
             for pid, ps, ac in rows
         ],
+        "project": project_view,
     }
 
 
@@ -937,7 +1034,13 @@ def status_month(
             models.DayRecord.date,
             models.DayRecord.paid_seconds,
             models.DayRecord.amount_cents,
+            models.DayRecord.share,
             models.DayRecord.share_bp,
+            models.DayRecord.pending_share,
+            models.DayRecord.cap_unmet,
+            models.DayRecord.rate_cents,
+            models.DayRecord.valuation_rub,
+            models.DayRecord.vmax_rub,
         )
         .where(models.DayRecord.participant_id == participant_id)
         .where(models.DayRecord.project_id == project.project_id)
@@ -946,22 +1049,39 @@ def status_month(
     ).all()
     paid_seconds = sum(r.paid_seconds for r in rows)
     amount_cents = sum(r.amount_cents for r in rows)
-    # Аудит-фикс F5 (P3): доли суммируются в Decimal (share_bp хранится
-    # как TEXT-Decimal; float-суммирование нарушает calculator-spec.md §2).
-    # Начальное значение Decimal(0): при пустом месяце quantize не падает.
-    share_bp = sum((Decimal(r.share_bp or 0) for r in rows), Decimal(0))
+    share_total = sum(
+        (
+            Decimal(str(r.share))
+            if r.share not in (None, "", "0")
+            else Decimal(str(r.share_bp or "0")) / 10000
+            for r in rows
+        ),
+        Decimal(0),
+    )
+    pending_total = sum((Decimal(str(r.pending_share or "0")) for r in rows), Decimal(0))
+    cap_unmet_total = sum((Decimal(str(r.cap_unmet or "0")) for r in rows), Decimal(0))
     return {
         "participant_id": participant_id,
         "month": month or _current_month(project),
         "days": [
-            {"date": r.date, "paid_seconds": r.paid_seconds, "amount_cents": r.amount_cents}
+            {"date": r.date, "paid_seconds": r.paid_seconds,
+             "amount_cents": r.amount_cents, "share": r.share,
+             "pending_share": r.pending_share, "cap_unmet": r.cap_unmet,
+             "rate_cents": r.rate_cents, "valuation_rub": r.valuation_rub,
+             "vmax_rub": r.vmax_rub}
             for r in rows
         ],
         "paid_seconds_month": paid_seconds,
         "paid_hours_month": str(Decimal(paid_seconds) / 3600),
         "amount_cents_month": amount_cents,
         "amount_rub_month": str(Decimal(amount_cents) / 100),
-        "share_bp_month": str(share_bp.quantize(Decimal("0.0001"))),
+        "share": str(share_total),
+        "share_bp_month": str((share_total * 10000).quantize(Decimal("0.0001"))),
+        "share_pct_month": str((share_total * 100).quantize(Decimal("0.0001"))),
+        "pending_share": str(pending_total),
+        "pending_pct": str((pending_total * 100).quantize(Decimal("0.0001"))),
+        "cap_unmet": str(cap_unmet_total),
+        "project": service.project_equity(db, project),
     }
 
 
@@ -1213,6 +1333,7 @@ def notifications_list(
                 "created_at": n.created_at,
                 "sent_at": n.sent_at,
                 "text": n.text,
+                "attachment_name": n.attachment_name,
             }
             for n in rows
         ],
@@ -1350,6 +1471,227 @@ def create_rate_version(
             "effective_from": payload.effective_from}
 
 
+def _today_local(project: models.Project) -> str:
+    from zoneinfo import ZoneInfo
+
+    return datetime.now(ZoneInfo(project.timezone)).date().isoformat()
+
+
+def _ensure_not_backdated(project: models.Project, effective_from: str) -> None:
+    today = _today_local(project)
+    if effective_from < today:
+        raise HTTPException(
+            422,
+            {"code": "version_backdated",
+             "detail": f"effective_from {effective_from} раньше сегодня ({today}): "
+                       "заднее число запрещено (V-04)"},
+        )
+
+
+@router.post("/project-valuations", status_code=201, tags=["policy"])
+def create_project_valuation(
+    payload: ProjectValuationIn,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_roles("director")),
+):
+    """Новая оценка проекта (ADR-0027): версия с датой, переоценка и cap_unmet."""
+    project = db.get(models.Project, payload.project_id)
+    if project is None:
+        raise HTTPException(404, f"проект {payload.project_id!r} не найден")
+    ensure_project_tenant(db, project, principal)
+    _ensure_not_backdated(project, payload.effective_from)
+    existing = db.get(
+        models.ProjectValuation,
+        (payload.project_id, payload.effective_from),
+    )
+    if existing is not None:
+        return {
+            "status": "duplicate",
+            "project_id": payload.project_id,
+            "effective_from": payload.effective_from,
+            "value_rub": existing.value_rub,
+        }
+    db.add(
+        models.ProjectValuation(
+            project_id=payload.project_id,
+            effective_from=payload.effective_from,
+            value_rub=payload.value_rub,
+            reason=payload.reason,
+            approved_by=payload.approved_by,
+            adr_ref=payload.adr_ref,
+            created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return {"status": "duplicate", "project_id": payload.project_id,
+                "effective_from": payload.effective_from}
+    row = db.get(models.ProjectValuation, (payload.project_id, payload.effective_from))
+    audit.record(
+        db, actor=payload.approved_by, entity="project_valuations",
+        entity_id=f"{payload.project_id}|{payload.effective_from}",
+        action="project_valuation.create",
+        new_value={"value_rub": payload.value_rub, "reason": payload.reason,
+                   "adr_ref": payload.adr_ref},
+        tenant_id=project.tenant_id, project_id=project.project_id,
+    )
+    adjustment_ids: list[str] = []
+    cap_unmet = "0"
+    if row is not None:
+        adjustment_ids = service.record_cap_adjustments(db, project, row)
+        view = service.project_equity(db, project, payload.effective_from)
+        cap_unmet = view["cap_unmet"]
+        db.commit()
+        if Decimal(cap_unmet) > 0:
+            # Директор должен увидеть нехватку лимита, а не молчаливое усечение.
+            try:
+                from . import notify
+
+                notify.queue(
+                    db, kind="cap_unmet", recipient="director",
+                    payload={"project_id": project.project_id,
+                             "valuation": payload.value_rub,
+                             "cap_unmet": cap_unmet,
+                             "adjustments": adjustment_ids},
+                    text=(f"Переоценка {project.project_id} до {payload.value_rub} ₽: "
+                          f"порог требует больше 100%, cap_unmet={cap_unmet}."),
+                    tenant_id=project.tenant_id, project_id=project.project_id,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+    return {
+        "status": "created",
+        "project_id": payload.project_id,
+        "effective_from": payload.effective_from,
+        "value_rub": payload.value_rub,
+        "cap_unmet": cap_unmet,
+        "equity_adjustments": adjustment_ids,
+    }
+
+
+@router.post("/project-rates", status_code=201, tags=["policy"])
+def create_project_rate(
+    payload: ProjectRateIn,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_roles("director")),
+):
+    """Ставка проекта по умолчанию с датой (коп./ч)."""
+    project = db.get(models.Project, payload.project_id)
+    if project is None:
+        raise HTTPException(404, f"проект {payload.project_id!r} не найден")
+    ensure_project_tenant(db, project, principal)
+    _ensure_not_backdated(project, payload.effective_from)
+    existing = db.get(models.ProjectRate, (payload.project_id, payload.effective_from))
+    if existing is not None:
+        return {"status": "duplicate", "project_id": payload.project_id,
+                "effective_from": payload.effective_from}
+    db.add(
+        models.ProjectRate(
+            project_id=payload.project_id,
+            effective_from=payload.effective_from,
+            value_cents=payload.value_cents,
+            reason=payload.reason,
+            approved_by=payload.approved_by,
+            created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return {"status": "duplicate", "project_id": payload.project_id,
+                "effective_from": payload.effective_from}
+    audit.record(
+        db, actor=payload.approved_by, entity="project_rates",
+        entity_id=f"{payload.project_id}|{payload.effective_from}",
+        action="project_rate.create",
+        new_value={"value_cents": payload.value_cents, "reason": payload.reason},
+        tenant_id=project.tenant_id, project_id=project.project_id,
+    )
+    return {"status": "created", "project_id": payload.project_id,
+            "effective_from": payload.effective_from,
+            "value_cents": payload.value_cents}
+
+
+@router.post("/participant-rates", status_code=201, tags=["policy"])
+def create_participant_rate(
+    payload: ParticipantRateIn,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_roles("director")),
+):
+    """Индивидуальная ставка участника: приоритетнее ставки проекта."""
+    project = db.get(models.Project, payload.project_id)
+    if project is None:
+        raise HTTPException(404, f"проект {payload.project_id!r} не найден")
+    ensure_project_tenant(db, project, principal)
+    participant = get_participant_or_404(db, payload.participant_id)
+    ensure_participant_tenant(db, participant, principal)
+    _ensure_not_backdated(project, payload.effective_from)
+    existing = db.get(
+        models.ParticipantRate,
+        (payload.project_id, payload.participant_id, payload.effective_from),
+    )
+    if existing is not None:
+        return {"status": "duplicate", "project_id": payload.project_id,
+                "participant_id": payload.participant_id,
+                "effective_from": payload.effective_from}
+    db.add(
+        models.ParticipantRate(
+            project_id=payload.project_id,
+            participant_id=payload.participant_id,
+            effective_from=payload.effective_from,
+            value_cents=payload.value_cents,
+            reason=payload.reason,
+            approved_by=payload.approved_by,
+            created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return {"status": "duplicate", "project_id": payload.project_id,
+                "participant_id": payload.participant_id,
+                "effective_from": payload.effective_from}
+    audit.record(
+        db, actor=payload.approved_by, entity="participant_rates",
+        entity_id=f"{payload.project_id}|{payload.participant_id}|{payload.effective_from}",
+        action="participant_rate.create",
+        new_value={"value_cents": payload.value_cents, "reason": payload.reason},
+        tenant_id=project.tenant_id, project_id=project.project_id,
+    )
+    return {"status": "created", "project_id": payload.project_id,
+            "participant_id": payload.participant_id,
+            "effective_from": payload.effective_from,
+            "value_cents": payload.value_cents}
+
+
+@router.get("/equity/{project_id}", tags=["status"])
+def equity_summary(
+    project_id: str,
+    as_of: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_roles("director", "participant")),
+):
+    """Проектная сводка долей: базовая/текущая доля, рубли, pending, cap_unmet."""
+    project = db.get(models.Project, project_id)
+    if project is None:
+        raise HTTPException(404, f"проект {project_id!r} не найден")
+    ensure_project_tenant(db, project, principal)
+    try:
+        view = service.project_equity(db, project, as_of)
+    except service.DomainError as err:
+        raise HTTPException(_status_for(err), {"code": err.code, "detail": err.message})
+    if principal.role == "participant":
+        own = principal.participant_id
+        view["participants"] = [
+            p for p in view["participants"] if p["participant_id"] == own
+        ]
+    return view
+
+
 @router.get("/audit", tags=["audit"])
 def audit_list(
     entity: str | None = Query(default=None),
@@ -1396,12 +1738,13 @@ def _legal_status(db: Session) -> dict:
         "enabled_at": state["legal"].get("enabled_at"),
         "unclosed_gates": legal.unclosed_gates(state),
         "gates": legal.gate_report(state),
+        "templates": legal.template_status(state),
     }
 
 
 @router.get("/legal", tags=["legal"])
 def legal_status(db: Session = Depends(get_db), _: Principal = Depends(require_roles("director", "lawyer"))):
-    """Статус юридического модуля и гейты G-01…G-08 (legal-module.md §4)."""
+    """Статус юридического модуля, гейты G-01…G-09 и готовность шаблонов."""
     return _legal_status(db)
 
 
@@ -1429,9 +1772,83 @@ def legal_set_gate(gate_id: str, payload: GateIn, db: Session = Depends(get_db),
     return entry
 
 
+@router.post("/legal/templates/approve", tags=["legal"])
+def legal_approve_templates(
+    payload: TemplateApprovalIn,
+    db: Session = Depends(get_db),
+    _: Principal = Depends(require_roles("lawyer")),
+):
+    """Утвердить версию шаблонов; без этого PDF/email не генерируются."""
+    try:
+        result = legal.approve_templates(
+            pathlib.Path(settings.legal_file),
+            version=payload.version,
+            actor=payload.actor,
+            pdf_enabled=payload.pdf_enabled,
+            evidence=payload.evidence,
+        )
+    except legal.LegalError as err:
+        raise HTTPException(_status_for(err), {"code": err.code, "detail": err.message})
+    audit.record(
+        db, actor=payload.actor, entity="legal", entity_id="templates",
+        action="legal_templates.approve",
+        new_value={"template_version": payload.version,
+                   "pdf_enabled": payload.pdf_enabled},
+    )
+    return result
+
+
+@router.post("/legal/documents", status_code=201, tags=["legal"])
+def legal_generate_document(
+    payload: LegalDocumentIn,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_roles("director", "lawyer")),
+):
+    """Сгенерировать PDF по утвержденному шаблону и поставить email в очередь."""
+    project = db.get(models.Project, payload.project_id)
+    if project is None:
+        raise HTTPException(404, f"проект {payload.project_id!r} не найден")
+    ensure_project_tenant(db, project, principal)
+    try:
+        result = legal.generate_document(
+            db, project, kind=payload.kind, recipient=payload.recipient,
+            data=payload.data, actor=payload.actor,
+        )
+    except legal.LegalError as err:
+        audit.incident(
+            db, code=err.code, entity="legal", entity_id=payload.project_id,
+            meta={"kind": payload.kind, "actor": payload.actor},
+            tenant_id=project.tenant_id, project_id=project.project_id,
+        )
+        raise HTTPException(_status_for(err), {"code": err.code, "detail": err.message})
+    audit.record(
+        db, actor=payload.actor, entity="legal_documents",
+        entity_id=result["document_id"], action="legal_document.generate",
+        new_value={k: result[k] for k in
+                   ("kind", "template_version", "sha256", "recipient")},
+        tenant_id=project.tenant_id, project_id=project.project_id,
+    )
+    return result
+
+
+@router.get("/legal/documents", tags=["legal"])
+def legal_documents(
+    project_id: str = Query(..., min_length=1, max_length=64),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_roles("director", "lawyer")),
+):
+    """Журнал сгенерированных юридических документов проекта."""
+    project = db.get(models.Project, project_id)
+    if project is None:
+        raise HTTPException(404, f"проект {project_id!r} не найден")
+    ensure_project_tenant(db, project, principal)
+    return {"documents": legal.list_documents(db, project, limit)}
+
+
 @router.post("/legal/enable", tags=["legal"])
 def legal_enable(payload: ActorIn, db: Session = Depends(get_db), _: Principal = Depends(require_roles("lawyer"))):
-    """Включение legal.enabled: true — только при снятых G-01…G-08 (M7.3).
+    """Включение legal.enabled: true — только при снятых G-01…G-09 (M7.3).
 
     Незакрытые гейты → 422 legal_gates_not_cleared с перечнем.
     """

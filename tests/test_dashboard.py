@@ -71,6 +71,8 @@ def test_dashboard_page_is_self_contained(client):
     assert "Кабинет директора" in page
     assert "/v1/status/summary" in page and "/v1/flags" in page
     assert "/v1/disputes" in page and "/v1/snapshots" in page
+    assert "/v1/project-valuations" in page and "/v1/participant-rates" in page
+    assert "Сохранить оценку" in page and "Сохранить ставку" in page
     assert "sessionStorage" in page
     # страница не содержит данных; они приходят из API
     assert "no_output" not in page

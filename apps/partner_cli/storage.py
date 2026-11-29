@@ -31,10 +31,15 @@ def save_day_record(
     valuation_version: int = 1,
     policy_version: int = 1,
     cash_share_pct: float = 0.0,
+    valuation_rub: int = 10_000_000,
+    rate_cents: int = 50_000,
 ) -> str:
     paid_seconds = result.paid_seconds
     # Аудит-фикс F2b: cash/equity из политики (R8), а не захардкоженный 0.0.
     cash_cents, equity_cents = calc.cash_split(result.amount_cents, cash_share_pct)
+    # ADR-0027: доля дня = equity / оценка; в прототипе храним её в б.п.
+    share = Decimal(equity_cents) / 100 / Decimal(valuation_rub)
+    share_bp = (share * 10000).quantize(Decimal("0.0001"))
     payload = json.dumps(
         {
             "participant": participant_id,
@@ -64,9 +69,10 @@ def save_day_record(
     conn.execute(
         """INSERT OR REPLACE INTO day_records
            (day_id, participant_id, date, tz, paid_seconds, amount_cents,
-            cash_cents, equity_cents, share_bp, rate_version, valuation_version,
-            policy_version, sha256_input, closed)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)""",
+            cash_cents, equity_cents, rate_cents, valuation_rub, share,
+            vmax_rub, pending_share, cap_unmet, share_bp, rate_version,
+            valuation_version, policy_version, sha256_input, closed)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)""",
         (
             day_id,
             participant_id,
@@ -76,7 +82,13 @@ def save_day_record(
             result.amount_cents,
             cash_cents,
             equity_cents,
-            str(result.share_bp),
+            rate_cents,
+            valuation_rub,
+            str(share),
+            valuation_rub,
+            "0",
+            "0",
+            str(share_bp),
             rate_version,
             valuation_version,
             policy_version,

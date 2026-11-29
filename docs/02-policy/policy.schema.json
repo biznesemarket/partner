@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "partner/policy/schema-1.0",
-  "title": "Политика проекта «Партнер» (POLICY-SCHEMA 1.0)",
+  "$id": "partner/policy/schema-2.0",
+  "title": "Политика проекта «Партнер» (POLICY-SCHEMA 2.0)",
   "type": "object",
   "required": ["meta", "project", "economics", "time", "day", "versions"],
   "additionalProperties": false,
@@ -31,35 +31,27 @@
     },
     "economics": {
       "type": "object",
-      "required": ["valuation_rub", "rate_rub_per_hour", "currency", "pool_pct", "founder_floor_pct"],
+      "required": ["valuation_rub", "rate_rub_per_hour", "currency"],
       "properties": {
         "valuation_rub": {"type": "integer", "minimum": 1},
         "rate_rub_per_hour": {"type": "integer", "minimum": 1},
         "currency": {"type": "string"},
-        "pool_pct": {"type": "number", "minimum": 1, "maximum": 99},
-        "founder_floor_pct": {"type": "number", "minimum": 0, "maximum": 99},
         "cash_share_pct": {"type": "number", "minimum": 0, "maximum": 100},
         "cash_payment_schedule": {"enum": ["daily", "weekly", "monthly"]},
-        "revaluation_notice_days": {"type": "integer", "minimum": 0},
-        "pool_info_pct": {"type": "number", "minimum": 0, "maximum": 100},
-        "pool_warn_pct": {"type": "number", "minimum": 0, "maximum": 100}
+        "revaluation_notice_days": {"type": "integer", "minimum": 0}
       }
     },
     "time": {
       "type": "object",
-      "required": ["mode", "k_supervised", "k_autonomous", "daily_cap_hours", "autonomous_paid_cap_hours"],
+      "required": ["mode", "daily_cap_hours"],
       "properties": {
-        "mode": {"enum": ["time_based", "fixed_price", "hybrid"]},
-        "k_supervised": {"type": "number", "minimum": 0, "maximum": 2},
-        "k_autonomous": {"type": "number", "minimum": 0, "maximum": 1},
-        "daily_cap_hours": {"type": "number", "minimum": 1, "maximum": 24},
-        "autonomous_paid_cap_hours": {"type": "number", "minimum": 0},
+        "mode": {"enum": ["time_based"]},
+        "daily_cap_hours": {"type": "number", "minimum": 1, "maximum": 16},
         "heartbeat_interval_sec": {"type": "integer", "minimum": 5},
         "active_window_sec": {"type": "integer", "minimum": 30},
         "presence_window_sec": {"type": "integer", "minimum": 60},
         "idle_timeout_sec": {"type": "integer", "minimum": 60},
         "max_clock_skew_sec": {"type": "integer", "minimum": 10},
-        "manual_only_policy": {"enum": ["track_only", "bill", "ignore"]},
         "require_task_link": {"type": "boolean"}
       }
     },
@@ -71,21 +63,6 @@
         "dispute_window_days": {"type": "integer", "minimum": 1},
         "digest_hour": {"type": "integer", "minimum": 0, "maximum": 23},
         "digest_channels": {"type": "array", "items": {"type": "string"}}
-      }
-    },
-    "vesting": {
-      "type": "object",
-      "properties": {
-        "enabled": {"type": "boolean"},
-        "months": {"type": "integer", "minimum": 1},
-        "cliff_months": {"type": "integer", "minimum": 0},
-        "active_month_rule": {"enum": ["paid_hours", "amount"]},
-        "active_month_min_paid_hours": {"type": "number", "minimum": 1},
-        "active_month_min_amount_rub": {"type": "integer", "minimum": 1},
-        "cash_vesting": {"type": "boolean"},
-        "acceleration": {"type": "string"},
-        "control_change_threshold_pct": {"type": "number", "minimum": 1, "maximum": 100},
-        "inactive_pause_months": {"type": "integer", "minimum": 0}
       }
     },
     "versions": {
@@ -106,16 +83,6 @@
         "wip_scope": {"enum": ["person", "device", "project"]}
       }
     },
-    "quality": {
-      "type": "object",
-      "properties": {
-        "enabled": {"type": "boolean"},
-        "k_default": {"type": "number", "minimum": 0.1, "maximum": 2},
-        "k_min": {"type": "number", "minimum": 0, "maximum": 2},
-        "k_max": {"type": "number", "minimum": 0, "maximum": 2},
-        "requires_reason": {"type": "boolean"}
-      }
-    },
     "storage": {
       "type": "object",
       "properties": {
@@ -132,7 +99,10 @@
         "entity_name": {"type": ["string", "null"]},
         "entity_ids": {"type": ["object", "null"]},
         "contract_template_ref": {"type": ["string", "null"]},
-        "newco_target_months": {"type": ["integer", "null"]},
+        "template_version": {"type": ["string", "null"]},
+        "approved_by_lawyer": {"type": "boolean"},
+        "pdf_enabled": {"type": "boolean"},
+        "weekly_email_day": {"enum": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]},
         "pd_consent_required": {"type": "boolean"}
       }
     },
@@ -142,7 +112,8 @@
         "require_signed_events": {"type": "boolean"},
         "no_output_flag_hours": {"type": "number", "minimum": 1},
         "night_autonomous_flag_hours": {"type": "number", "minimum": 1},
-        "synthetic_input_detection": {"type": "boolean"}
+        "synthetic_input_detection": {"type": "boolean"},
+        "overlap_flag_enabled": {"type": "boolean"}
       }
     }
   },

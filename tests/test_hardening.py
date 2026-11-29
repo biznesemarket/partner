@@ -18,7 +18,6 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-import pytest
 from typer.testing import CliRunner
 
 from partner_agent_kit.client import PartnerClient
@@ -88,22 +87,11 @@ def test_fragmented_day_rounds_money_and_seconds_once():
     assert result.amount_cents == 50_000
 
 
-def test_rate_slots_must_cover_day_from_zero():
-    with pytest.raises(calc.CalcError) as err:
-        calc.calc_day(
-            [calc.Interval(0, 3600, calc.CLASS_ACTIVE)],
-            calc.Policy(),
-            rate_slots=[(3600, 500)],
-        )
-    assert err.value.code == "bad_rate_slots"
-
-
-def test_rate_split_rounds_total_not_each_slot():
-    """30 с, разрезанные сменой ставки на два слота, дают 417 коп., не 416."""
+def test_rate_is_day_level_and_rounds_once():
+    """Ставка дня применяется целиком; 30 с дают 417 коп. при 500 ₽/ч."""
     result = calc.calc_day(
         [calc.Interval(0, 30, calc.CLASS_ACTIVE)],
-        calc.Policy(),
-        rate_slots=[(0, 500), (15, 500)],
+        calc.Policy(rate_cents_per_hour=50_000),
     )
     assert result.amount_cents == 417
 
@@ -389,16 +377,16 @@ def test_metrics_fail_closed_with_tenant_tokens_only(client):
 
 
 def test_device_must_belong_to_session_participant(client, factory):
-    from partner_cli.signing import sign_heartbeat
+    from partner_cli.signing import generate_keypair, sign_heartbeat
 
-    secret = "a" * 64
+    private_hex, public_hex = generate_keypair()
     with factory() as sess:
         sess.add(
             models.Device(
                 device_id="dev-other",
                 participant_id="dev2",
                 label="чужое",
-                secret=secret,
+                public_key=public_hex,
                 status="active",
                 created_at="2026-11-01T00:00:00+00:00",
             )
@@ -419,7 +407,7 @@ def test_device_must_belong_to_session_participant(client, factory):
         headers={
             "X-Partner-Device": "dev-other",
             "X-Partner-Sign": sign_heartbeat(
-                secret, event["event_id"], event["session_id"], event["seq"],
+                private_hex, event["event_id"], event["session_id"], event["seq"],
                 event["start_utc"], event["end_utc"],
             ),
         },
@@ -610,7 +598,7 @@ def test_close_catch_up_closes_every_day_of_long_interval(factory):
         "partner|dev1|2026-11-14",
     }
     with factory() as sess:
-        assert sess.get(models.DayRecord, "partner|dev1|2026-11-13").amount_cents == 600_000
+        assert sess.get(models.DayRecord, "partner|dev1|2026-11-13").amount_cents == 800_000
 
 
 def test_close_catch_up_does_not_close_empty_next_day(factory):

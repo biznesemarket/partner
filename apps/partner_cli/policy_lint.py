@@ -1,10 +1,10 @@
-"""Валидация policy.yaml (POLICY-SCHEMA 1.0) — модуль пакета partner_cli.
+"""Валидация policy.yaml (POLICY-SCHEMA 2.0) — модуль пакета partner_cli.
 
 Используется из репозитория продукта (tools/policy_lint.py) и из
 репозиториев клиентов (repo-pack/workflows/partner-policy-check.yml):
 python -m partner_cli.policy_lint policy.yaml
 
-Проверки: JSON Schema + кросс-полевые (X-01..X-09) + версионные (V-01..V-08).
+Проверки: JSON Schema + кросс-полевые (X-01..X-05) + версионные (V-01..V-08).
 Запуск: python -m partner_cli.policy_lint path/to/policy.yaml [--as-of YYYY-MM-DD]
 """
 import sys
@@ -72,34 +72,20 @@ def lint(path: str, as_of_arg: str | None = None) -> list[str]:
         loc = "/".join(map(str, e.path)) or "(root)"
         errors.append(f"[schema] {loc}: {e.message}")
 
-    eco = _section(pol, "economics")
     tm = _section(pol, "time")
-    vest = _section(pol, "vesting")
     legal = _section(pol, "legal")
 
-    if _number(eco.get("pool_pct")) + _number(eco.get("founder_floor_pct")) > 100:
-        errors.append("[X-01] pool_pct + founder_floor_pct > 100")
-    if _number(tm.get("autonomous_paid_cap_hours")) > _number(
-        tm.get("daily_cap_hours"), 24
-    ):
-        errors.append("[X-02] автономный кап больше дневного")
+    daily_cap = _number(tm.get("daily_cap_hours"), 16)
+    if daily_cap <= 0 or daily_cap > 16:
+        errors.append("[X-01] daily_cap_hours должен быть в диапазоне (0, 16]")
     if _number(tm.get("presence_window_sec")) <= _number(tm.get("active_window_sec")):
-        errors.append("[X-03] presence_window должен быть больше active_window")
+        errors.append("[X-02] presence_window должен быть больше active_window")
     if _number(tm.get("idle_timeout_sec")) < _number(tm.get("active_window_sec")):
-        errors.append("[X-04] idle_timeout не может быть меньше active_window")
-    if _number(vest.get("cliff_months")) > _number(vest.get("months"), 48):
-        errors.append("[X-05] cliff_months > months")
-    mode, rule = tm.get("mode"), vest.get("active_month_rule")
-    if mode == "time_based" and rule not in (None, "paid_hours"):
-        errors.append("[X-06] time_based требует active_month_rule=paid_hours")
-    if mode == "fixed_price" and rule not in (None, "amount"):
-        errors.append("[X-07] fixed_price требует active_month_rule=amount")
+        errors.append("[X-03] idle_timeout не может быть меньше active_window")
     if legal.get("enabled") and not (legal.get("jurisdiction") and legal.get("entity_name")):
-        errors.append("[X-08] legal.enabled требует jurisdiction и entity_name")
-    if _number(eco.get("pool_info_pct"), 80) >= _number(
-        eco.get("pool_warn_pct"), 90
-    ):
-        errors.append("[X-09] pool_info_pct должен быть меньше pool_warn_pct")
+        errors.append("[X-04] legal.enabled требует jurisdiction и entity_name")
+    if legal.get("pdf_enabled") and not legal.get("approved_by_lawyer"):
+        errors.append("[X-05] pdf_enabled требует approved_by_lawyer=true")
 
     as_of = (parse_dt(as_of_arg) if as_of_arg else datetime.now(MSK)) or datetime.now(MSK)
     if as_of.tzinfo is None:
@@ -107,8 +93,8 @@ def lint(path: str, as_of_arg: str | None = None) -> list[str]:
     day_start = as_of.replace(hour=0, minute=0, second=0, microsecond=0)
 
     versions = _section(pol, "versions")
-    for kind, current in (("rate", eco.get("rate_rub_per_hour")),
-                          ("valuation", eco.get("valuation_rub"))):
+    for kind, current in (("rate", _section(pol, "economics").get("rate_rub_per_hour")),
+                          ("valuation", _section(pol, "economics").get("valuation_rub"))):
         entries = versions.get(kind) or []
         if not isinstance(entries, list):
             errors.append(f"[V-01] versions.{kind} должен быть списком")

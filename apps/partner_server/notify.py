@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import pathlib
 import smtplib
 import urllib.request
 import uuid
@@ -50,6 +51,8 @@ def queue(
     text: str | None = None,
     tenant_id: str | None = None,
     project_id: str | None = None,
+    attachment_path: str | None = None,
+    attachment_name: str | None = None,
 ) -> str:
     """Поставить уведомление в очередь (status=pending). Возвращает id."""
     notification_id = f"ntf-{uuid.uuid4().hex[:12]}"
@@ -63,6 +66,8 @@ def queue(
             status=PENDING,
             payload_json=payload,
             text=text,
+            attachment_path=attachment_path,
+            attachment_name=attachment_name,
             created_at=_now(),
         )
     )
@@ -117,6 +122,15 @@ def _send_email(sess: Session, n: models.Notification) -> None:
     msg["To"] = settings.smtp_to or n.recipient
     msg["Subject"] = f"Партнер: {n.kind} для {n.recipient}"
     msg.set_content(n.text or json.dumps(n.payload_json, ensure_ascii=False))
+    if n.attachment_path:
+        try:
+            data = pathlib.Path(n.attachment_path).read_bytes()
+        except OSError as err:
+            raise RuntimeError(f"вложение недоступно: {err}") from err
+        name = n.attachment_name or pathlib.Path(n.attachment_path).name
+        msg.add_attachment(
+            data, maintype="application", subtype="pdf", filename=name
+        )
     with smtplib.SMTP(
         settings.smtp_host, settings.smtp_port, timeout=settings.notify_timeout
     ) as smtp:
@@ -167,15 +181,22 @@ def _channel_configured(channel: str) -> bool:
     return False
 
 
-def deliver(sess: Session, n: models.Notification) -> bool:
+def deliver(
+    sess: Session,
+    n: models.Notification,
+    *,
+    channels: tuple[str, ...] | None = None,
+) -> bool:
     """Одна попытка доставки по цепочке каналов. True — доставлено.
 
     Не настроенный канал пропускается; ошибка активного канала учитывается
     в attempts/last_error. Исчерпание попыток → failed.
+    `channels` позволяет принудительно выбрать канал (например, email
+    для юридического PDF, минуя agent_chat).
     """
     n.attempts = (n.attempts or 0) + 1
     error: str | None = None
-    for channel in settings.notify_channels:
+    for channel in channels or settings.notify_channels:
         if not _channel_configured(channel):
             continue
         try:

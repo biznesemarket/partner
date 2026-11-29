@@ -137,9 +137,17 @@ class PartnerClient:
 
     # ---------- устройства ----------
 
-    def register_device(self, participant_id: str, label: str = "") -> dict:
+    def register_device(
+        self, participant_id: str, public_key: str, label: str = ""
+    ) -> dict:
         return self._request(
-            "POST", "/devices", {"participant_id": participant_id, "label": label}
+            "POST",
+            "/devices",
+            {
+                "participant_id": participant_id,
+                "public_key": public_key,
+                "label": label,
+            },
         )
 
     def revoke_device(self, device_id: str) -> dict:
@@ -177,13 +185,13 @@ class PartnerClient:
         event: dict,
         *,
         device_id: str | None = None,
-        device_secret: str | None = None,
+        device_private_key: str | None = None,
     ) -> dict:
         headers: dict[str, str] = {}
-        if device_id and device_secret:
+        if device_id and device_private_key:
             headers["X-Partner-Device"] = device_id
             headers["X-Partner-Sign"] = sign_heartbeat(
-                device_secret,
+                device_private_key,
                 event["event_id"],
                 event["session_id"],
                 int(event["seq"]),

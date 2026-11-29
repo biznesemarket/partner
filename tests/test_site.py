@@ -104,7 +104,7 @@ def test_c4_and_guides_have_key_contracts(site):
     assert "service.ingest_heartbeat" in overview
     assert "ADR-0021" in overview
     morning = (out / "docs__08-guides__morning-developer.html").read_text(encoding="utf-8")
-    assert "3 300" in morning and "0,0330" in morning
+    assert "4500" in morning and "0.0450" in morning
     # тексты дайджеста совпадают с render_day_digest (digest.py)
     assert "человек (active_human)" in morning
     assert "агент под наблюдением (supervised_agent)" in morning

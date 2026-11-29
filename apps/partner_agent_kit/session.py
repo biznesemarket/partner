@@ -356,7 +356,7 @@ class AgentSession:
         return self.client.send_heartbeat(
             payload,
             device_id=self.config.device_id,
-            device_secret=self.config.device_secret,
+            device_private_key=self.config.device_private_key,
         )
 
     def flush(self) -> dict:

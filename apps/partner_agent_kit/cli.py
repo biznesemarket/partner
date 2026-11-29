@@ -11,6 +11,12 @@ from rich.console import Console
 from rich.table import Table
 
 from partner_cli.console_io import configure_stdio
+from partner_cli.signing import (
+    generate_keypair,
+    public_key_from_private,
+    read_private_key,
+    write_private_key,
+)
 
 from .client import PartnerClient, PartnerError
 from .config import AgentConfig, load_config, save_config
@@ -64,14 +70,17 @@ def init(
     )
     if not no_device:
         try:
+            private_hex, public_hex = generate_keypair()
             device = PartnerClient(
                 cfg.server_url, cfg.api_token, project_id=cfg.project_id
-            ).register_device(participant, device_label or "agent-kit")
+            ).register_device(participant, public_hex, device_label or "agent-kit")
             cfg.device_id = device["device_id"]
-            cfg.device_secret = device["secret"]
+            cfg.device_private_key = private_hex
+            key_path = cfg.resolved_private_key_path()
+            write_private_key(key_path, private_hex)
             console.print(
                 f"[green]Устройство {cfg.device_id} зарегистрировано.[/green] "
-                "Секрет сохранен только в локальном конфиге."
+                f"Приватный ключ Ed25519 сохранен в {key_path} (0600)."
             )
         except PartnerError as err:
             console.print(
@@ -91,16 +100,24 @@ def device_register(
     label: str = typer.Option("agent-kit", "--label"),
     path: pathlib.Path = typer.Option(None, "--config"),
 ) -> None:
-    """Зарегистрировать новое устройство и заменить секрет в конфиге."""
+    """Зарегистрировать устройство: сервер получает только публичный ключ Ed25519."""
     cfg = _load(path)
+    private_hex = cfg.device_private_key or read_private_key(
+        cfg.resolved_private_key_path()
+    )
+    if private_hex:
+        public_hex = public_key_from_private(private_hex)
+    else:
+        private_hex, public_hex = generate_keypair()
     try:
         device = PartnerClient(
             cfg.server_url, cfg.api_token, project_id=cfg.project_id
-        ).register_device(cfg.participant_id, label)
+        ).register_device(cfg.participant_id, public_hex, label)
     except PartnerError as err:
         _fail(err)
     cfg.device_id = device["device_id"]
-    cfg.device_secret = device["secret"]
+    cfg.device_private_key = private_hex
+    write_private_key(cfg.resolved_private_key_path(), private_hex)
     save_config(cfg, path)
     console.print(f"[green]Устройство {cfg.device_id} сохранено в конфиг.[/green]")
 
@@ -109,7 +126,7 @@ def device_register(
 def start(
     task: str = typer.Option("", "--task", help="Задача/issue"),
     branch: str = typer.Option("", "--branch", help="Ветка"),
-    no_agent: bool = typer.Option(False, "--no-agent", help="Без ИИ-агента (track_only)"),
+    no_agent: bool = typer.Option(False, "--no-agent", help="Без ИИ-агента (время оплачивается)"),
     path: pathlib.Path = typer.Option(None, "--config"),
 ) -> None:
     """Начать сессию учета (идемпотентно при активной сессии)."""

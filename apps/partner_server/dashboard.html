@@ -162,6 +162,11 @@
     gap: 1rem;
     align-items: start;
   }
+  .form-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.6rem; padding: 1rem 1.1rem; align-items: end; }
+  .form-grid label { display: grid; gap: 0.25rem; font-size: 0.78rem; color: var(--muted); }
+  .form-grid input, .form-grid select { width: 100%; }
+  .form-message { padding: 0 1.1rem 1rem; font-size: 0.85rem; color: var(--muted); }
+  @media (max-width: 860px) { .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
   .actions button { padding: 0.3rem 0.55rem; font-size: 0.78rem; border-radius: 8px; }
   .footer { color: var(--muted); font-size: 0.78rem; padding: 0 0.2rem; }
@@ -241,13 +246,54 @@
       </div>
       <div class="panel-body">
         <table>
-          <thead><tr><th>Участник</th><th class="num">Оплачено, ч</th><th class="num">Начислено, ₽</th><th class="num">Корректировка, ₽</th><th class="num">Эффективно, ₽</th></tr></thead>
+          <thead><tr><th>Участник</th><th class="num">Оплачено, ч</th><th class="num">Начислено, ₽</th><th class="num">Корректировка, ₽</th><th class="num">Эффективно, ₽</th><th class="num">Доля, %</th><th class="num">Pending, %</th></tr></thead>
           <tbody id="summary-rows"></tbody>
         </table>
+        <div id="project-equity" class="hint"></div>
         <div id="summary-empty" class="empty" hidden>За выбранный месяц закрытых дней нет.</div>
       </div>
     </section>
 
+    <section class="panel" aria-labelledby="equity-edit-title">
+      <div class="panel-head">
+        <h2 id="equity-edit-title">Оценка и ставка</h2>
+        <span class="hint">Только директор · версии с датой, задним числом запрещено</span>
+      </div>
+      <form id="valuation-form" class="form-grid">
+        <label>Оценка проекта, ₽
+          <input id="valuation-value" type="number" min="1" step="1" required>
+        </label>
+        <label>С даты
+          <input id="valuation-date" type="date" required>
+        </label>
+        <label>Обоснование
+          <input id="valuation-reason" type="text" minlength="5" placeholder="причина переоценки" required>
+        </label>
+        <label>Утвердил
+          <input id="valuation-by" type="text" placeholder="директор" required>
+        </label>
+        <button class="primary" type="submit">Сохранить оценку</button>
+      </form>
+      <form id="rate-form" class="form-grid">
+        <label>Ставка, ₽/ч
+          <input id="rate-value" type="number" min="1" step="1" required>
+        </label>
+        <label>С даты
+          <input id="rate-date" type="date" required>
+        </label>
+        <label>Участник (пусто — ставка проекта)
+          <input id="rate-participant" type="text" placeholder="dev1">
+        </label>
+        <label>Обоснование
+          <input id="rate-reason" type="text" minlength="5" placeholder="причина изменения" required>
+        </label>
+        <label>Утвердил
+          <input id="rate-by" type="text" placeholder="директор" required>
+        </label>
+        <button class="primary" type="submit">Сохранить ставку</button>
+      </form>
+      <div id="equity-form-message" class="form-message" role="status"></div>
+    </section>
     <section class="panel" aria-labelledby="flags-title">
       <div class="panel-head">
         <h2 id="flags-title">Флаги</h2>
@@ -348,6 +394,12 @@
   function currentMonth() {
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  }
+
+  function todayIso() {
+    const now = new Date();
+    const offset = now.getTimezoneOffset();
+    return new Date(now.getTime() - offset * 60000).toISOString().slice(0, 10);
   }
 
   function setError(message) {
@@ -533,8 +585,16 @@
         el("td", { class: "num", text: rubValue(row.amount_rub_month) }),
         el("td", { class: "num", text: deltaCents ? (deltaCents / 100).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "—" }),
         el("td", { class: "num", text: rubValue(row.effective_amount_rub || row.amount_rub_month) }),
+        el("td", { class: "num", text: row.base_pct ? `${row.base_pct} %` : "—" }),
+        el("td", { class: "num", text: Number(row.pending_share || 0) ? `${row.pending_pct} %` : "—" }),
       );
     }));
+    const project = summary.project || {};
+    $("#project-equity").textContent = project.valuation_rub
+      ? `Оценка проекта: ${rubValue(project.valuation_rub)} ₽ · доля разработчиков: ${project.developer_pct} % · `
+        + `доля основателя: ${project.founder_pct} % · cap_unmet: ${project.cap_unmet_pct} % · `
+        + `pending: ${project.pending_pct} %`
+      : "";
     $("#summary-empty").hidden = rows.length > 0;
   }
 
@@ -667,6 +727,72 @@
     $("#snapshots-empty").hidden = rows.length > 0;
   }
 
+  async function submitValuation(event) {
+    event.preventDefault();
+    const message = $("#equity-form-message");
+    if (!state.project) {
+      message.textContent = "Укажите проект в шапке — оценка привязана к проекту.";
+      return;
+    }
+    try {
+      const result = await api("/v1/project-valuations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project_id: state.project,
+          effective_from: $("#valuation-date").value,
+          value_rub: Number($("#valuation-value").value),
+          reason: $("#valuation-reason").value.trim(),
+          approved_by: $("#valuation-by").value.trim() || "директор",
+          adr_ref: "ADR-0027",
+        }),
+      });
+      message.textContent = result.status === "duplicate"
+        ? `Оценка на ${result.effective_from} уже есть: ${rubValue(result.value_rub)} ₽.`
+        : `Оценка ${rubValue(result.value_rub)} ₽ сохранена; cap_unmet: ${result.cap_unmet || "0"}.`;
+      $("#valuation-form").reset();
+      $("#valuation-date").value = todayIso();
+      await loadSummary();
+    } catch (err) {
+      message.textContent = errorMessage(err);
+    }
+  }
+
+  async function submitRate(event) {
+    event.preventDefault();
+    const message = $("#equity-form-message");
+    if (!state.project) {
+      message.textContent = "Укажите проект в шапке — ставка привязана к проекту.";
+      return;
+    }
+    const participant = $("#rate-participant").value.trim();
+    const body = {
+      project_id: state.project,
+      effective_from: $("#rate-date").value,
+      value_cents: Number($("#rate-value").value) * 100,
+      reason: $("#rate-reason").value.trim(),
+      approved_by: $("#rate-by").value.trim() || "директор",
+    };
+    if (participant) body.participant_id = participant;
+    try {
+      const result = await api(
+        participant ? "/v1/participant-rates" : "/v1/project-rates",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      message.textContent = result.status === "duplicate"
+        ? `Ставка на ${result.effective_from} уже есть.`
+        : `Ставка сохранена${participant ? ` для ${participant}` : " для проекта"} с ${result.effective_from}.`;
+      $("#rate-form").reset();
+      $("#rate-date").value = todayIso();
+      await loadSummary();
+    } catch (err) {
+      message.textContent = errorMessage(err);
+    }
+  }
   async function loadSummary() {
     state.summary = await api(`/v1/status/summary?month=${encodeURIComponent(state.month)}`);
     renderSummary();
@@ -727,13 +853,16 @@
   function exportSummary() {
     const rows = (state.summary && state.summary.participants) || [];
     const csv = [
-      "participant_id;paid_hours_month;amount_rub_month;adjustments_delta_rub;effective_amount_rub",
+      "participant_id;paid_hours_month;amount_rub_month;adjustments_delta_rub;effective_amount_rub;base_share_pct;pending_pct;cap_unmet",
       ...rows.map((row) => [
         csvEscape(row.participant_id),
         csvEscape(hoursValue(row.paid_hours_month).replace(",", "."), false),
         csvEscape(rubValue(row.amount_rub_month).replace(/\s/g, "").replace(",", "."), false),
         csvEscape((Number(row.adjustments_delta_cents || 0) / 100).toFixed(2), false),
         csvEscape(rubValue(row.effective_amount_rub || row.amount_rub_month).replace(/\s/g, "").replace(",", "."), false),
+        csvEscape(row.base_pct || "0", false),
+        csvEscape(row.pending_pct || "0", false),
+        csvEscape(row.cap_unmet || "0", false),
       ].join(";")),
     ].join("\r\n");
     download(`partner-summary-${state.month}.csv`, csv, "text/csv;charset=utf-8");
@@ -842,6 +971,10 @@
     });
     $("#snapshot-close").addEventListener("click", (event) => closeSnapshot(event.currentTarget));
     $("#export-summary").addEventListener("click", exportSummary);
+    $("#valuation-form").addEventListener("submit", submitValuation);
+    $("#rate-form").addEventListener("submit", submitRate);
+    $("#valuation-date").value = todayIso();
+    $("#rate-date").value = todayIso();
     $("#export-flags").addEventListener("click", exportFlags);
     $("#export-json").addEventListener("click", exportJson);
 

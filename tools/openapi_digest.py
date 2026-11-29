@@ -151,7 +151,7 @@ def render_digest(spec: dict) -> str:
             'Ошибки возвращаются как `{ "detail": { "code": "...", "detail": "..." } }`.',
             "Основные коды: `no_session`, `no_policy`, `day_other_project`,",
             "`cross_tenant_denied`, `participant_scope_denied`, `day_project_conflict`,",
-            "`legal_state_busy`, `manual_only_policy_not_supported`, `version_backdated`,",
+            "`legal_state_busy`, `version_backdated`, `cap_pending`,",
             "`device_signature_required`, `license_invalid`, `license_expired`.",
             "",
             "Коды и HTTP-статусы совпадают с `docs/03-architecture/overview.md` §6",

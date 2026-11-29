@@ -51,9 +51,11 @@ class Settings:
     notify_max_attempts: int = 3
     # M6.4 окно спора дня в календарных днях (time-accounting.md §спор)
     dispute_window_days: int = 3
-    # M7 юридический модуль: файл состояния (legal.enabled + гейты G-01…G-08).
+    # M7 юридический модуль: файл состояния (legal.enabled + гейты G-01…G-09).
     # Редактируется юристом; в git клиента НЕ попадает (legal-module.md §6).
     legal_file: str = "legal.yaml"
+    # Куда складывать сгенерированные PDF (не в git; входит в backup)
+    legal_docs_dir: str = "data/legal-docs"
     # M9.1 лицензирование закрытой подписки (ADR-0018). Ключ и секрет выдаются
     # при оформлении подписки; REQUIRED=1 для боевых установок (поставляется
     # в deploy/.env с REQUIRED=1). Пустой ключ при REQUIRED=0 — demo-режим.
@@ -99,6 +101,7 @@ class Settings:
             notify_max_attempts=int(os.getenv("PARTNER_NOTIFY_ATTEMPTS", "3")),
             dispute_window_days=int(os.getenv("PARTNER_DISPUTE_DAYS", "3")),
             legal_file=os.getenv("PARTNER_LEGAL_FILE", cls.legal_file),
+            legal_docs_dir=os.getenv("PARTNER_LEGAL_DOCS_DIR", cls.legal_docs_dir),
             license_key=os.getenv("PARTNER_LICENSE_KEY", ""),
             license_secret=os.getenv("PARTNER_LICENSE_SECRET", ""),
             license_required=os.getenv("PARTNER_LICENSE_REQUIRED", "0") == "1",

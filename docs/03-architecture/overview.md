@@ -21,7 +21,7 @@
 3. **Правила в репозитории клиента.** `policy.yaml` + `AGENTS.md` —
    источник правил; сервер читает и версионирует политику.
 4. **Deny by default.** Bearer-токен на всех данных, tenant-токены
-   `PARTNER_TENANT_TOKENS`, HMAC устройства и HMAC вебхуков; открыты
+   `PARTNER_TENANT_TOKENS`, Ed25519 устройства и HMAC вебхуков; открыты
    только `/healthz`, `/v1/healthz`, `/v1/license`; `/v1/metrics` —
    по Bearer `PARTNER_METRICS_TOKEN` (или `PARTNER_API_TOKEN`).
    Роли tenant-токенов (T-06): `director` — агрегаты и управление,
@@ -55,7 +55,7 @@
 | # | Откуда → куда | Что передается | Канал и защита |
 |---|---|---|---|
 | 1 | Директор → сервер | политика, версии ставки, решения по спорам, запросы сводок | HTTPS, Bearer |
-| 2 | Разработчик → agent-kit → сервер | сессии, интервалы heartbeat, сигналы активности | HTTPS, Bearer + HMAC устройства |
+| 2 | Разработчик → agent-kit → сервер | сессии, интервалы heartbeat, сигналы активности | HTTPS, Bearer + Ed25519 устройства |
 | 3 | ИИ-агент → MCP-сервер agent-kit | вызовы инструментов `partner_*`, подтверждение человека | stdio JSON-RPC |
 | 4 | Git-платформа → сервер | push, pull_request, issues: только метаданные | HTTPS, HMAC вебхука |
 | 5 | Сервер → каналы | дневной и месячный дайджест, уведомления о спорах | SMTP / webhook / `agent_chat` push + журнал |
@@ -85,7 +85,7 @@
 
 | Контейнер | Технология | Ответственность | Данные и связи |
 |---|---|---|---|
-| `partner-agent-kit` | Python CLI/daemon, MCP stdio, VS Code-обертка | сессии, heartbeat 30 с, классификация, офлайн-буфер, HMAC устройства | `~/.config/partner/agent.yaml`, `agent-buffer.jsonl`; HTTPS к серверу |
+| `partner-agent-kit` | Python CLI/daemon, MCP stdio, VS Code-обертка | сессии, heartbeat 30 с, классификация, офлайн-буфер, Ed25519 устройства | `~/.config/partner/agent.yaml`, `agent-buffer.jsonl`; HTTPS к серверу |
 | `partner-server` | Python, FastAPI, планировщик в процессе | API, прием событий, расчет и закрытие дня, дайджесты, споры, юрмодуль, вебхуки | PostgreSQL (prod), SQLite (demo), `legal.yaml`; SMTP/webhook |
 | PostgreSQL 16 | PostgreSQL | система записи: `tenants`, `projects`, `participants`, `sessions`, `heartbeats`, `intervals`, `day_records`, `adjustments`, `flags`, `disputes`, `snapshots`, `connector_events`, `repo_facts`, `audit_log` | только внутренняя сеть compose |
 | `partner-cli` | Python, Typer | мастер `init`, локальные `day`/`explain`/`snapshot`, серверные `digest`, `dispute*`, `policy set`, `snapshot-close`, `legal-*`, `export-legal` | SQLite прототипа для demo; HTTPS к серверу |
@@ -114,11 +114,11 @@ HTTP API: routes.py, connector_routes.py
 |---|---|---|
 | API и доступ | `routes.py`, `connector_routes.py` | Bearer-токен; `PARTNER_TENANT_TOKENS` привязывает токен к tenant; `X-Partner-Tenant` сужает область admin/demo; проект — из `project_id` или первый проект tenant. Ошибки — JSON `{code, detail}` |
 | Прием heartbeat | `service.ingest_heartbeat` | `event_id` — ключ идемпотентности; повтор → `duplicate` без записи; `(session_id, seq)` уникален; класс из белого списка; `end_utc > start_utc`; интервал append-only |
-| Сборка дня | `service.day_intervals`, `local_pieces` | окно дня по поясу проекта; разрез по локальной полуночи (T-05); сессия без `task_ref` → `idle` + `no_task_link`; сессия без агента → `manual_track_only`; heartbeat присоединяется по `interval_id` |
+| Сборка дня | `service.day_intervals`, `local_pieces` | окно дня по поясу проекта; разрез по локальной полуночи (S-05); сессия без `task_ref` → `idle` + `no_task_link`; сессия без агента оплачивается по единой ставке; heartbeat присоединяется по `interval_id` |
 | Антифрод | `antifraud.py` | флаги `night_autonomous_spike`, `synthetic_input`, `idle_no_signal`, `clock_skew`, `late_rejected`; флаги не блокируют выплату; `late_rejected` исключает событие из расчета, `idle` не оплачивается |
-| Policy engine и golden-калькулятор | `service.load_policy`, `partner_cli.calc` | версии политики, ставки и оценки; union пересечений (T-04); разрез по полуночи; капы дня и автономного времени; коэффициенты классов; числа совпадают с T-01…T-12 |
+| Policy engine и golden-калькулятор | `service.load_policy`, `partner_cli.calc`, `partner_cli.equity` | версии политики, ставки и оценки; union пересечений (S-04); разрез по полуночи; дневной кап 16 ч; единая ставка; доля проекта, Vmax, порог и лимит 100%; числа совпадают с S-01…S-12 и P-01…P-08 |
 | Закрытие дня | `dayclose.py`, `service.close_day` | планировщик в 00:00 пояса проекта + догоняющий прогон при старте; запись `day_record` неизменяема; повтор с тем же расчетом → `duplicate`; изменившийся расчет → `adjustment` (ADR-0021); лицензия `invalid/expired` → 402, чтение данных остается доступным |
-| Дайджесты и уведомления | `digest.py`, `notify.py` | только закрытые дни; числа из `day_records` + `adjustments`; текст детерминирован; месячный остаток пула — по проекту; каналы с повтором (`PARTNER_NOTIFY_ATTEMPTS`) и статусами `pending/sent/failed` |
+| Дайджесты и уведомления | `digest.py`, `notify.py` | только закрытые дни; числа из `day_records` + `adjustments`; текст детерминирован; месячная сводка проекта — доля разработчиков, доля основателя, pending и cap_unmet; каналы с повтором (`PARTNER_NOTIFY_ATTEMPTS`) и статусами `pending/sent/failed` |
 | Споры | `disputes.py` | спор только по закрытому дню; один открытый спор на день; окно `PARTNER_DISPUTE_DAYS` (3 суток); `approved` → `adjustment`, `rejected`/`expired` — без изменения суммы; всё в аудите |
 | Коннекторы | `connectors.py`, `connector_routes.py`, `partner_connectors` | HMAC вебхука, дедупликация доставки, факты только из метаданных; заполнение пустых `task_ref`/`branch` сессий; `no_output` по фактам и `tool_calls`; backfill через API |
 | Юридический модуль | `legal.py` | по умолчанию выключен; гейты G-01…G-08; снапшот месяца иммутабелен: sha256 + git-якорь; пакет юристу без персональных данных. Документ `legal-module.md` ожидает ревью юриста (D7) |
@@ -133,7 +133,7 @@ HTTP API: routes.py, connector_routes.py
    идемпотентен.
 2. Каждые 30 секунд агент отправляет `POST /v1/heartbeats` с `event_id`,
    монотонным `seq`, классом, интервалом `[start_utc, end_utc)` и сигналами.
-3. Сервер проверяет токен, tenant, при необходимости HMAC устройства, и
+3. Сервер проверяет токен, tenant, при необходимости Ed25519 устройства, и
    отклоняет replay (`event_id`) и повтор `seq`.
 4. Heartbeat и интервал пишутся в БД; на этом шаге деньги не считаются.
 5. При офлайне события лежат в буфере и отправляются в порядке `seq`;
@@ -195,7 +195,7 @@ HTTP API: routes.py, connector_routes.py
 1. Дневной дайджест строится только по закрытому дню; часы по классам
    пересобираются из интервалов БД через golden-калькулятор.
 2. Месячный дайджест суммирует закрытые дни проекта, корректировки,
-   остаток пула и pending-пункты (открытые споры, незакрытые дни).
+   доля основателя, pending/cap_unmet и пункты внимания (открытые споры, незакрытые дни).
 3. Текст рендерится детерминированно и попадает в уведомление и CLI.
 4. Недоставленные уведомления повторяются при закрытии дня и старте
    сервера; статусы видны в `GET /v1/notifications`.
