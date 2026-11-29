@@ -13,16 +13,19 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md LICENSE alembic.ini ./
+COPY pyproject.toml constraints.txt README.md LICENSE alembic.ini ./
 COPY apps ./apps
 COPY migrations ./migrations
-RUN pip install --no-deps . && pip install ".[server]"
+RUN pip install --constraint constraints.txt --no-deps . \
+    && pip install --constraint constraints.txt ".[server]"
 
 # policy.yaml клиента и legal.yaml монтируются томами (legal.yaml не в git —
 # legal-module.md §6). Миграции: сервис migrate (`alembic upgrade head`).
 EXPOSE 8080
 
+# /v1/healthz проверяет БД (SELECT 1); статический /healthz отвечал ok
+# даже при недоступной PostgreSQL — контейнер считался здоровым.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -fsS http://localhost:8080/healthz || exit 1
+  CMD curl -fsS http://localhost:8080/v1/healthz || exit 1
 
 CMD ["uvicorn", "partner_server.main:app", "--host", "0.0.0.0", "--port", "8080"]

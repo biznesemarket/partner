@@ -23,6 +23,8 @@ def urllib_api_transport(url: str, headers: dict[str, str], timeout: float) -> A
             return json.loads(response.read() or b"null")
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as err:
         raise ConnectorAPIError(str(err)) from err
+    except ValueError as err:  # JSONDecodeError/UnicodeDecodeError
+        raise ConnectorAPIError(f"платформа вернула не JSON: {err}") from err
 
 
 class ForgeConnector:

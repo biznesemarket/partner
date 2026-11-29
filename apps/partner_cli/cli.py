@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import pathlib
+import urllib.parse
 import zoneinfo
 from decimal import Decimal
 
@@ -36,13 +37,9 @@ def _load_policy(path: pathlib.Path) -> dict:
 
 def _policy_to_calc(pol: dict) -> calc.Policy:
     return calc.Policy(
-        rate_rub_per_hour=int(pol["economics"]["rate_rub_per_hour"]),
+        rate_cents_per_hour=int(pol["economics"]["rate_rub_per_hour"]) * 100,
         valuation_rub=int(pol["economics"]["valuation_rub"]),
         daily_cap_hours=float(pol["time"]["daily_cap_hours"]),
-        autonomous_paid_cap_hours=float(pol["time"]["autonomous_paid_cap_hours"]),
-        k_supervised=float(pol["time"]["k_supervised"]),
-        k_autonomous=float(pol["time"]["k_autonomous"]),
-        manual_only_policy=pol["time"].get("manual_only_policy", "track_only"),
         cash_share_pct=float(pol["economics"].get("cash_share_pct", 0)),
     )
 
@@ -81,8 +78,6 @@ def init(
             rate_rub_per_hour=int(values["rate_rub_per_hour"]),
             timezone=str(values["timezone"]),
             daily_cap_hours=float(values["daily_cap_hours"]),
-            k_autonomous=float(values["k_autonomous"]),
-            pool_pct=int(values["pool_pct"]),
             approved_by=str(values["approved_by"]),
             entity_name=str(values.get("entity_name") or "") or None,
             jurisdiction=str(values.get("jurisdiction") or "") or None,
@@ -107,8 +102,6 @@ def init(
         ("Ставка часа с ИИ", f"{answers.rate_rub_per_hour} {answers.currency}/ч"),
         ("Часовой пояс закрытия дня", answers.timezone),
         ("Дневной кап", f"{answers.daily_cap_hours} ч"),
-        ("Коэффициент автономного времени", str(answers.k_autonomous)),
-        ("Пул участников / пол основателя", f"{answers.pool_pct}% / {100 - answers.pool_pct}%"),
         ("Утверждающий дни", answers.approved_by),
         ("Юрлицо / юрисдикция", f"{answers.entity_name or '— (позже)'} / {answers.jurisdiction or '— (позже)'}"),
         ("legal.enabled", str(policy["legal"]["enabled"])),
@@ -170,7 +163,9 @@ def day(
         rate_version=int(pol["meta"]["policy_version"]),
         valuation_version=int(pol["meta"]["policy_version"]),
         policy_version=int(pol["meta"]["policy_version"]),
-        cash_share_pct=calc_pol.cash_share_pct,  # аудит-фикс F2b (R8)
+        cash_share_pct=calc_pol.cash_share_pct,
+        valuation_rub=calc_pol.valuation_rub,
+        rate_cents=calc_pol.rate_cents_per_hour,
     )
     console.print(f"[dim]Записано в {db} · sha256 дня: {sha[:16]}…[/dim]")
 
@@ -179,18 +174,18 @@ def _print_day(date: str, calc_pol: calc.Policy, result: calc.DayResult) -> None
     console.print(f"[bold]День {date}[/bold]")
     for cls, hours_str in result.breakdown.items():
         console.print(f"  {cls}: {hours_str} ч")
-    rub = result.amount_cents / 100
+    rub = Decimal(result.amount_cents) / 100
+    share = rub / Decimal(calc_pol.valuation_rub) if calc_pol.valuation_rub else Decimal(0)
     console.print(
-        f"Оплачено: {result.paid_hours} ч → {rub} {calc_pol.rate_rub_per_hour and 'RUB'} → "
-        f"{result.share_pct}% проекта"
+        f"Оплачено: {result.paid_hours} ч → {rub} RUB → "
+        f"{(share * 100).quantize(Decimal('0.0001'))}% проекта"
     )
     if result.flags:
         console.print(f"Флаги: {', '.join(result.flags)}")
-    pool_budget = Decimal(calc_pol.valuation_rub) * Decimal(30) / 100
-    day_rub = Decimal(result.amount_cents) / 100
     console.print(
-        f"[dim]Пул (30%): {pool_budget:,} ₽ · использовано этим днем: "
-        f"{day_rub / pool_budget * 100:.4f}%[/dim]".replace(",", " ")
+        f"[dim]Оценка: {calc_pol.valuation_rub:,} ₽ · ставка: "
+        f"{calc_pol.rate_cents_per_hour / 100} ₽/ч · дневной кап: "
+        f"{calc_pol.daily_cap_hours} ч[/dim]".replace(",", " ")
     )
 
 
@@ -212,8 +207,9 @@ def explain(
     table.add_column("Значение")
     for key in (
         "participant_id", "paid_seconds", "amount_cents", "cash_cents",
-        "equity_cents", "share_bp", "rate_version", "valuation_version",
-        "policy_version", "sha256_input",
+        "equity_cents", "rate_cents", "valuation_rub", "share", "vmax_rub",
+        "pending_share", "cap_unmet", "share_bp", "rate_version",
+        "valuation_version", "policy_version", "sha256_input",
     ):
         table.add_row(key, str(row[key]))
     console.print(table)
@@ -269,7 +265,7 @@ def policy_set(
             "value": value,
             "reason": reason,
             "approved_by": pol["meta"]["approved_by"],
-            **({"adr_ref": "ADR-0016"} if kind == "valuation" else {}),
+            **({"adr_ref": "ADR-0027"} if kind == "valuation" else {}),
         }
     )
     if kind == "rate":
@@ -290,9 +286,17 @@ def policy_set(
 
 
 def _server_request(
-    method: str, path: str, body: dict | None = None, server_url: str | None = None
+    method: str,
+    path: str,
+    body: dict | None = None,
+    server_url: str | None = None,
+    project_id: str | None = None,
 ) -> dict:
-    """Вызов HTTP API сервера «Партнер» (M6). Ошибки домена — человекочитаемо."""
+    """Вызов HTTP API сервера «Партнер» (M6). Ошибки домена — человекочитаемо.
+
+    project_id обязателен для мультипроектных tenant: сервер иначе берет
+    лексикографически первый проект (options --project раньше игнорировались).
+    """
     import json
     import os
     import urllib.error
@@ -305,6 +309,9 @@ def _server_request(
             "через сервер: PARTNER_SERVER_URL=http://localhost:8000 partner dispute …[/red]"
         )
         raise typer.Exit(1)
+    if project_id and "project_id=" not in path:
+        sep = "&" if "?" in path else "?"
+        path += sep + urllib.parse.urlencode({"project_id": project_id})
     url = base.rstrip("/") + "/v1" + path
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -322,6 +329,83 @@ def _server_request(
     except urllib.error.URLError as err:
         console.print(f"[red]сервер недоступен ({base}): {err.reason}[/red]")
         raise typer.Exit(1)
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        console.print(f"[red]сервер вернул не JSON ({base}): {err}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command()
+def equity(
+    project: str = typer.Option(..., "--project", help="ID проекта"),
+    as_of: str = typer.Option("", "--as-of", help="Дата YYYY-MM-DD (по умолчанию сегодня)"),
+) -> None:
+    """Проектная сводка долей: рубли, Vmax, pending, cap_unmet, доля основателя."""
+    path = f"/equity/{project}"
+    if as_of:
+        path += f"?as_of={as_of}"
+    view = _server_request("GET", path)
+    table = Table(title=f"Доли проекта {project} на {view.get('as_of')}")
+    table.add_column("Участник")
+    table.add_column("Доля, %", justify="right")
+    table.add_column("Рубли", justify="right")
+    table.add_column("Pending, %", justify="right")
+    table.add_column("cap_unmet, %", justify="right")
+    for p in view.get("participants", []):
+        table.add_row(
+            p["participant_id"], p["current_pct"],
+            f"{Decimal(p['current_rub']):.2f}", p["pending_pct"], p["cap_unmet_pct"],
+        )
+    console.print(table)
+    console.print(
+        f"Оценка: {view['valuation_rub']} ₽ · разработчики: {view['developer_pct']} % · "
+        f"основатель: {view['founder_pct']} % · cap_unmet: {view['cap_unmet_pct']} % · "
+        f"pending: {view['pending_pct']} %"
+    )
+
+
+@app.command()
+def valuation(
+    value_rub: int = typer.Argument(..., help="Новая оценка проекта, ₽"),
+    effective: str = typer.Option(..., "--effective", help="Дата YYYY-MM-DD"),
+    reason: str = typer.Option(..., "--reason", help="Обоснование (≥5 символов)"),
+    by: str = typer.Option(..., "--by", help="Кто утвердил"),
+    project: str = typer.Option(..., "--project", help="ID проекта"),
+) -> None:
+    """Новая версия оценки проекта (переоценка). Задним числом запрещена."""
+    result = _server_request(
+        "POST", "/project-valuations",
+        {
+            "project_id": project, "effective_from": effective,
+            "value_rub": value_rub, "reason": reason,
+            "approved_by": by, "adr_ref": "ADR-0027",
+        },
+    )
+    console.print(
+        f"[green]Оценка: {result.get('status')} ({effective})[/green] "
+        f"cap_unmet={result.get('cap_unmet', '0')}"
+    )
+
+
+@app.command()
+def rate(
+    value_rub_per_hour: int = typer.Argument(..., help="Ставка, ₽/ч"),
+    effective: str = typer.Option(..., "--effective", help="Дата YYYY-MM-DD"),
+    reason: str = typer.Option(..., "--reason", help="Обоснование (≥5 символов)"),
+    by: str = typer.Option(..., "--by", help="Кто утвердил"),
+    project: str = typer.Option(..., "--project", help="ID проекта"),
+    participant: str = typer.Option("", "--participant", help="ID участника для индивидуальной ставки"),
+) -> None:
+    """Ставка проекта или индивидуальная ставка участника (коп./ч на сервере)."""
+    body = {
+        "project_id": project, "effective_from": effective,
+        "value_cents": value_rub_per_hour * 100, "reason": reason,
+        "approved_by": by,
+    }
+    path = "/participant-rates" if participant else "/project-rates"
+    if participant:
+        body["participant_id"] = participant
+    result = _server_request("POST", path, body)
+    console.print(f"[green]Ставка: {result.get('status')} ({effective})[/green]")
 
 
 @app.command()
@@ -342,6 +426,7 @@ def dispute(
             "reason": reason,
             "interval_ids": list(interval),
         },
+        project_id=project_id,
     )
     console.print(
         f"[green]Спор {result['dispute_id']} открыт по дню {date}. "
@@ -384,10 +469,15 @@ def digest(
     project_id: str = typer.Option("partner", "--project"),
 ) -> None:
     """Дайджест дня/месяца: числа воспроизводимы из БД сервера."""
+    query = urllib.parse.urlencode({"participant_id": participant_id})
     if what == "day":
-        result = _server_request("GET", f"/digest/day/{key}?participant_id={participant_id}")
+        result = _server_request(
+            "GET", f"/digest/day/{key}?{query}", project_id=project_id
+        )
     elif what == "month":
-        result = _server_request("GET", f"/digest/month/{key}?participant_id={participant_id}")
+        result = _server_request(
+            "GET", f"/digest/month/{key}?{query}", project_id=project_id
+        )
     else:
         console.print("[red]what должен быть day или month[/red]")
         raise typer.Exit(1)
@@ -444,6 +534,73 @@ def legal_enable(by: str = typer.Option(..., "--by", help="Кто включае
         console.print(f"[green]legal.enabled: true ({result['enabled_at']}).[/green]")
 
 
+@app.command("legal-approve")
+def legal_approve(
+    version: str = typer.Option(..., "--version", help="Версия утвержденных шаблонов"),
+    by: str = typer.Option(..., "--by", help="Юрист, утвердивший шаблоны"),
+    evidence: str = typer.Option("", "--evidence", help="Ссылка на заключение юриста"),
+    pdf_enabled: bool = typer.Option(True, "--pdf/--no-pdf", help="Разрешить генерацию PDF"),
+) -> None:
+    """Утвердить версию шаблонов (без этого PDF/email отключены)."""
+    result = _server_request(
+        "POST", "/legal/templates/approve",
+        {"version": version, "actor": by, "pdf_enabled": pdf_enabled,
+         "evidence": evidence},
+    )
+    console.print(
+        f"[green]Шаблоны v{result['template_version']} утверждены; "
+        f"генерация: {'разрешена' if result['generation_allowed'] else 'запрещена'}.[/green]"
+    )
+
+
+@app.command("legal-document")
+def legal_document(
+    kind: str = typer.Argument(..., help="contract|weekly|revaluation|amendment|option|loan|newco"),
+    project: str = typer.Option(..., "--project", help="ID проекта"),
+    to: str = typer.Option(..., "--to", help="Email/получатель"),
+    by: str = typer.Option(..., "--by", help="Кто сформировал"),
+    data: str = typer.Option("{}", "--data", help="JSON с полями шаблона"),
+) -> None:
+    """Сгенерировать PDF по утвержденному шаблону и отправить письмом."""
+    import json as _json
+
+    try:
+        fields = _json.loads(data)
+    except _json.JSONDecodeError as err:
+        console.print(f"[red]--data не JSON: {err}[/red]")
+        raise typer.Exit(2)
+    result = _server_request(
+        "POST", "/legal/documents",
+        {"project_id": project, "kind": kind, "recipient": to,
+         "data": fields, "actor": by},
+    )
+    console.print(
+        f"[green]Документ {result['document_id']} сформирован: {result['pdf_path']}[/green]\n"
+        f"sha256 {result['sha256'][:16]}… · email: "
+        f"{'доставлен' if result['email_delivered'] else 'в очереди (SMTP не настроен)'}"
+    )
+
+
+@app.command("legal-documents")
+def legal_documents(
+    project: str = typer.Option(..., "--project", help="ID проекта"),
+    limit: int = typer.Option(100, "--limit", min=1, max=500),
+) -> None:
+    """Журнал сгенерированных юридических документов проекта."""
+    result = _server_request(
+        "GET", f"/legal/documents?project_id={urllib.parse.quote(project)}&limit={limit}"
+    )
+    table = Table(title=f"Юридические документы {project}")
+    for column in ("document_id", "kind", "template_version", "recipient", "created_at"):
+        table.add_column(column)
+    for row in result.get("documents", []):
+        table.add_row(
+            row["document_id"], row["kind"], row["template_version"],
+            row["recipient"], row["created_at"],
+        )
+    console.print(table)
+
+
 @app.command("snapshot-close")
 def snapshot_close(
     month: str = typer.Argument(..., help="Месяц YYYY-MM"),
@@ -451,7 +608,9 @@ def snapshot_close(
     project_id: str = typer.Option("partner", "--project"),
 ) -> None:
     """Месячный снапшот долей (M7.1): sha256 + git-якорь, иммутабелен."""
-    result = _server_request("POST", f"/snapshots/{month}", {"actor": by})
+    result = _server_request(
+        "POST", f"/snapshots/{month}", {"actor": by}, project_id=project_id
+    )
     if result["status"] == "duplicate":
         console.print(
             f"[yellow]Снапшот {month} уже закреплен: sha256 {result['sha256'][:16]}…[/yellow]"
@@ -529,7 +688,9 @@ def export_legal(
     project_id: str = typer.Option("partner", "--project"),
 ) -> None:
     """Пакет юристу (legal-module.md §7): политика, снапшоты, гейты, шаблоны."""
-    bundle = _server_request("POST", "/legal/export", {"actor": by})
+    bundle = _server_request(
+        "POST", "/legal/export", {"actor": by}, project_id=project_id
+    )
     files = _write_export_bundle(bundle, to)
     console.print(
         f"[green]Пакет юристу собран: {to} ({len(files)} файлов).[/green]\n"

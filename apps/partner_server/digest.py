@@ -1,16 +1,14 @@
-"""Дайджесты (M6.1 дневной, M6.2 месячный): числа только из БД.
+"""Дайджесты (дневной и месячный): числа только из БД.
 
-DoD итерации: «дайджест дня содержит только числа, воспроизводимые из БД».
 - суммы — из day_records (закрытый день, append-only) и adjustments;
-- часы по классам — пересборка из интервалов БД через partner_cli.calc
-  (golden-калькулятор T-01..T-12) — детерминированно по записям БД;
+- доля дня — зафиксированная `share` + компенсации `delta_share`;
+- текущая доля проекта — из service.project_equity (Vmax, порог, лимит 100%);
 - флаги — из таблицы flags; спорные интервалы — из открытых споров дня.
-Текст дайджеста рендерится детерминированно (render_*_digest) — тот же
-текст попадает в уведомление (notify.py) и в CLI.
+Текст дайджеста рендерится детерминированно и попадает в уведомление/CLI.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -21,18 +19,29 @@ from partner_cli import calc
 
 from . import models, service
 
-DEFAULT_POOL_PCT = 30.0  # динамический пул долей (equity-model.md)
-
 
 class DigestError(service.DomainError):
     """Ошибка дайджеста — тот же контракт, что у сервисных ошибок."""
 
 
-# ---------- дневной дайджест (M6.1) ----------
+def _day_share(rec: models.DayRecord) -> Decimal:
+    raw = getattr(rec, "share", None)
+    if raw not in (None, "", "0"):
+        try:
+            return Decimal(str(raw))
+        except ArithmeticError:
+            pass
+    try:
+        return Decimal(str(rec.share_bp or "0")) / 10000
+    except ArithmeticError:
+        return Decimal(0)
+
+
+# ---------- дневной дайджест ----------
 
 
 def day_digest(sess: Session, project: models.Project, participant_id: str, date_iso: str) -> dict:
-    """Дайджест закрытого дня: часы по классам, ₽, доля %, флаги, споры."""
+    """Дайджест закрытого дня: часы по классам, ₽, доля, pending, флаги."""
     rec = service.find_day_record(sess, project, participant_id, date_iso)
     if rec is None or not rec.closed:
         raise DigestError(
@@ -57,6 +66,7 @@ def day_digest(sess: Session, project: models.Project, participant_id: str, date
         {
             "adjustment_id": a.adjustment_id,
             "delta_cents": a.delta_cents,
+            "delta_share": a.delta_share,
             "reason": a.reason,
             "approved_by": a.approved_by,
             "created_at": a.created_at,
@@ -64,6 +74,7 @@ def day_digest(sess: Session, project: models.Project, participant_id: str, date
         for a in adj_rows
     ]
     delta_cents = sum(a.delta_cents for a in adj_rows)
+    delta_share = sum((Decimal(str(a.delta_share or "0")) for a in adj_rows), Decimal(0))
 
     disputes = [
         {"dispute_id": d.dispute_id, "status": d.status, "opened_by": d.opened_by,
@@ -76,15 +87,9 @@ def day_digest(sess: Session, project: models.Project, participant_id: str, date
     ]
     disputed_intervals = sorted({i for d in disputes for i in d["interval_refs"]})
 
-    # Часы по классам: пересборка из БД (детерминированно) через golden-калькулятор.
-    # ADR-0021: после закрытия поздние события дают adjustment, а не перезапись.
-    # Сумма пересчета обязана совпадать с эффективной суммой; расхождение часов
-    # допустимо только при наличии компенсации.
+    # Часы по классам: пересборка из БД через тот же калькулятор.
     computed = service.compute_day(sess, project, participant_id, date_iso)
     effective_cents = rec.amount_cents + delta_cents
-    # Сумма пересчета может совпадать либо с исходной записью (спор/ручная
-    # корректировка не меняет расчет), либо с эффективной суммой (поздние
-    # события уже компенсированы). Иначе — порча БД.
     if computed["amount_cents"] not in (rec.amount_cents, effective_cents):
         raise DigestError(
             "day_mismatch",
@@ -100,6 +105,9 @@ def day_digest(sess: Session, project: models.Project, participant_id: str, date
         )
     recomputed = computed["paid_seconds"] != rec.paid_seconds
 
+    share = _day_share(rec) + delta_share
+    valuation_rub = rec.valuation_rub or computed.get("valuation_rub") or 0
+    vmax_rub = rec.vmax_rub or valuation_rub
     amount_cents = effective_cents
     return {
         "kind": "day_digest",
@@ -116,23 +124,35 @@ def day_digest(sess: Session, project: models.Project, participant_id: str, date
         "amount_rub": str(Decimal(rec.amount_cents) / 100),
         "adjustments": adjustments,
         "adjustments_delta_cents": delta_cents,
+        "adjustments_delta_share": str(delta_share),
         "effective_amount_cents": amount_cents,
         "effective_amount_rub": str(Decimal(amount_cents) / 100),
         "cash_cents": rec.cash_cents,
         "equity_cents": rec.equity_cents,
-        "share_bp": rec.share_bp,
-        "share_pct": str(Decimal(rec.share_bp) / 100),
+        "rate_cents": rec.rate_cents,
+        "rate_rub": str(Decimal(rec.rate_cents or 0) / 100),
+        "valuation_rub": valuation_rub,
+        "vmax_rub": vmax_rub,
+        "share": str(share),
+        "share_pct": str((share * 100).quantize(Decimal("0.0001"))),
+        "share_bp": str((share * 10000).quantize(Decimal("0.0001"))),
+        "pending_share": rec.pending_share or "0",
+        "pending_pct": str(
+            (Decimal(rec.pending_share or "0") * 100).quantize(Decimal("0.0001"))
+        ),
+        "cap_unmet": rec.cap_unmet or "0",
         "flags": flags,
         "disputes": disputes,
         "disputed_intervals": disputed_intervals,
         "rate_version": rec.rate_version,
+        "valuation_version": rec.valuation_version,
         "policy_version": rec.policy_version,
         "sha256": rec.sha256_input,
     }
 
 
 def render_day_digest(d: dict) -> str:
-    """Детерминированный текст дайджеста дня (утвержденный формат — D6)."""
+    """Детерминированный текст дайджеста дня."""
     cls_names = {
         calc.CLASS_ACTIVE: "человек",
         calc.CLASS_SUPERVISED: "агент под наблюдением",
@@ -144,8 +164,20 @@ def render_day_digest(d: dict) -> str:
     ]
     for cls in calc.PAID_CLASSES:
         lines.append(f"  {cls_names[cls]} ({cls}): {d['hours_by_class'].get(cls, '0')} ч")
-    lines.append(f"Начислено: {d['amount_rub']} ₽ (cash {str(Decimal(d['cash_cents']) / 100)} ₽ / доли {str(Decimal(d['equity_cents']) / 100)} ₽)")
+    lines.append(
+        f"Начислено: {d['amount_rub']} ₽ "
+        f"(cash {str(Decimal(d['cash_cents']) / 100)} ₽ / доли {str(Decimal(d['equity_cents']) / 100)} ₽)"
+    )
+    lines.append(
+        f"Ставка: {d['rate_rub']} ₽/ч · оценка: {d['valuation_rub']} ₽ · Vmax: {d['vmax_rub']} ₽"
+    )
     lines.append(f"Доля дня: {d['share_pct']} % ({d['share_bp']} бп)")
+    if Decimal(d.get("pending_share", "0")) > 0:
+        lines.append(
+            f"Лимит 100%: {d['pending_pct']} % доли ожидает решения директора (pending)"
+        )
+    if Decimal(d.get("cap_unmet", "0")) > 0:
+        lines.append(f"Не начислено из-за лимита: {d['cap_unmet']} доли (cap_unmet)")
     if d["adjustments"]:
         lines.append(f"Корректировки: {d['adjustments_delta_cents'] / 100:+.2f} ₽ → итог {d['effective_amount_rub']} ₽")
     if d.get("recomputed_paid_seconds") is not None:
@@ -158,23 +190,32 @@ def render_day_digest(d: dict) -> str:
     if d["flags"]:
         lines.append(f"Флаги: {', '.join(d['flags'])}")
     if d["disputed_intervals"]:
-        lines.append(f"Спорные интервалы: {', '.join(d['disputed_intervals'])} (спор: {d['disputes'][0]['dispute_id'] if d['disputes'] else ''}, статус {d['disputes'][0]['status'] if d['disputes'] else ''})")
-    lines.append(f"Версии: ставка r{d['rate_version']}, политика v{d['policy_version']}; sha256 {d['sha256'][:12]}…")
+        lines.append(f"Спорные интервалы: {', '.join(d['disputed_intervals'])}")
+    lines.append(
+        f"Версии: ставка r{d['rate_version']}, оценка v{d['valuation_version']}, "
+        f"политика v{d['policy_version']}; sha256 {d['sha256'][:12]}…"
+    )
     return "\n".join(lines)
 
 
-# ---------- месячный дайджест (M6.2) ----------
+# ---------- месячный дайджест ----------
 
 
 def _month_unclosed_days(
     sess: Session, project: models.Project, participant_id: str, month: str, tz: ZoneInfo
 ) -> list[str]:
-    """Дни месяца с интервалами, но без закрытой записи (pending-статус)."""
+    """Дни месяца с интервалами, но без закрытой записи."""
+    month_start = datetime.fromisoformat(month + "-01T00:00:00").replace(tzinfo=tz)
+    next_month = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+    lower_iso = month_start.astimezone(timezone.utc).isoformat(timespec="seconds")
+    upper_iso = next_month.astimezone(timezone.utc).isoformat(timespec="seconds")
     rows = sess.execute(
         select(models.Interval.start_utc, models.Interval.end_utc)
         .join(models.Session, models.Interval.session_id == models.Session.session_id)
         .where(models.Session.participant_id == participant_id)
         .where(models.Session.project_id == project.project_id)
+        .where(models.Interval.end_utc > lower_iso)
+        .where(models.Interval.start_utc < upper_iso)
     ).all()
     dates = set()
     for start_s, end_s in rows:
@@ -199,9 +240,11 @@ def _month_unclosed_days(
 
 
 def month_digest(sess: Session, project: models.Project, participant_id: str, month: str) -> dict:
-    """Итог месяца: оплачиваемые часы, вклад ₽, доли, остаток пула, pending."""
-    if not (len(month) == 7 and month[4] == "-"):
-        raise DigestError("bad_month", f"ожидается формат YYYY-MM, получено {month!r}")
+    """Итог месяца: часы, вклад ₽, доли, pending, cap_unmet, проект."""
+    try:
+        service.parse_month(month)
+    except service.DomainError as err:
+        raise DigestError(err.code, err.message) from err
     rows = sess.scalars(
         select(models.DayRecord)
         .where(models.DayRecord.participant_id == participant_id)
@@ -220,13 +263,15 @@ def month_digest(sess: Session, project: models.Project, participant_id: str, mo
     amount_cents = sum(r.amount_cents for r in rows)
     cash_cents = sum(r.cash_cents for r in rows)
     equity_cents = sum(r.equity_cents for r in rows)
-    share_bp_month = sum(Decimal(r.share_bp) for r in rows).quantize(Decimal("0.0001"))
-
     day_ids = [r.day_id for r in rows]
     adj_rows = sess.scalars(
         select(models.Adjustment).where(models.Adjustment.day_id.in_(day_ids))
     ).all()
     delta_cents = sum(a.delta_cents for a in adj_rows)
+    delta_share = sum((Decimal(str(a.delta_share or "0")) for a in adj_rows), Decimal(0))
+    share_month = sum((_day_share(r) for r in rows), Decimal(0)) + delta_share
+    pending_month = sum((Decimal(str(r.pending_share or "0")) for r in rows), Decimal(0))
+    cap_unmet_month = sum((Decimal(str(r.cap_unmet or "0")) for r in rows), Decimal(0))
 
     open_disputes = sess.scalars(
         select(models.Dispute)
@@ -237,21 +282,6 @@ def month_digest(sess: Session, project: models.Project, participant_id: str, mo
         .where(models.DayRecord.date.like(f"{month}%"))
     ).all()
 
-    # Остаток пула: пул долей (по умолчанию 30% оценки = 3000 бп) минус
-    # начисленные всем участникам бп этого месяца.
-    _, _, params = service.load_policy(sess, project.project_id)
-    pool_pct = Decimal(str(params.get("equity_pool_pct", DEFAULT_POOL_PCT)))
-    pool_bp = (pool_pct * Decimal(100)).quantize(Decimal("0.0001"))
-    accrued_all_bp = sum(
-        Decimal(r.share_bp or 0)
-        for r in sess.scalars(
-            select(models.DayRecord)
-            .where(models.DayRecord.project_id == project.project_id)
-            .where(models.DayRecord.date.like(f"{month}%"))
-        ).all()
-    ).quantize(Decimal("0.0001"))
-    remainder_bp = (pool_bp - accrued_all_bp).quantize(Decimal("0.0001"))
-
     tz_name = rows[-1].tz
     pending = {
         "open_disputes": [d.dispute_id for d in open_disputes],
@@ -259,6 +289,7 @@ def month_digest(sess: Session, project: models.Project, participant_id: str, mo
             sess, project, participant_id, month, ZoneInfo(tz_name)
         ),
     }
+    project_view = service.project_equity(sess, project)
 
     return {
         "kind": "month_digest",
@@ -274,22 +305,30 @@ def month_digest(sess: Session, project: models.Project, participant_id: str, mo
         "effective_amount_rub": str(Decimal(amount_cents + delta_cents) / 100),
         "cash_cents": cash_cents,
         "equity_cents": equity_cents,
-        "share_bp": str(share_bp_month),
-        "share_pct": str((share_bp_month / 100).quantize(Decimal("0.0001"))),
-        "pool_bp": str(pool_bp),
-        "accrued_bp_month": str(accrued_all_bp),
-        "pool_remainder_bp": str(remainder_bp),
+        "share": str(share_month),
+        "share_bp": str((share_month * 10000).quantize(Decimal("0.0001"))),
+        "share_pct": str((share_month * 100).quantize(Decimal("0.0001"))),
+        "pending_share": str(pending_month),
+        "pending_pct": str((pending_month * 100).quantize(Decimal("0.0001"))),
+        "cap_unmet": str(cap_unmet_month),
         "pending": pending,
+        "project": project_view,
         "days_detail": [
             {"date": r.date, "paid_seconds": r.paid_seconds,
-             "amount_cents": r.amount_cents, "share_bp": r.share_bp}
+             "amount_cents": r.amount_cents,
+             "rate_cents": r.rate_cents,
+             "valuation_rub": r.valuation_rub,
+             "share": r.share,
+             "pending_share": r.pending_share,
+             "cap_unmet": r.cap_unmet}
             for r in rows
         ],
     }
 
 
 def render_month_digest(m: dict) -> str:
-    """Детерминированный текст месячного дайджеста (формат D6)."""
+    """Детерминированный текст месячного дайджеста."""
+    p = m["project"]
     lines = [
         f"Итог месяца {m['month']} — {m['participant_id']} (проект {m['project_id']})",
         f"Закрыто дней: {m['days']}; оплачиваемое время: {m['paid_hours']} ч",
@@ -298,8 +337,10 @@ def render_month_digest(m: dict) -> str:
             if m["adjustments_delta_cents"]
             else ""
         ),
-        f"Начисленные доли: {m['share_pct']} % ({m['share_bp']} бп)",
-        f"Пул долей: {m['pool_bp']} бп, начислено за месяц всем: {m['accrued_bp_month']} бп, остаток: {m['pool_remainder_bp']} бп",
+        f"Доля за месяц: {m['share_pct']} % ({m['share_bp']} бп)",
+        f"Оценка проекта: {p['valuation_rub']} ₽; доля разработчиков: {p['developer_pct']} %; "
+        f"доля основателя: {p['founder_pct']} %; свободно: {p['free_base_pct']} %",
+        f"Pending: {m['pending_pct']} %; cap_unmet: {p['cap_unmet_pct']} %",
         f"Ожидают: споры {len(m['pending']['open_disputes'])}, незакрытых дней {len(m['pending']['unclosed_days'])}",
     ]
     if m["pending"]["open_disputes"]:

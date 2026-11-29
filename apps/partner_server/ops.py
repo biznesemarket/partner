@@ -19,8 +19,10 @@ Bearer-токена (для скрейпа Prometheus), но содержит т
 - partner_digest_failed             — недоставленных после N попыток (алерт!)
 - partner_disputes_open             — открытых споров дня
 
-Сравнения времени — только через parse ISO и datetime, никогда по строке:
-в received_at/end_utc хранятся ISO со смещением пояса источника.
+Сравнения времени — только через канонический UTC или parse ISO, никогда по
+строке: в received_at/end_utc хранятся ISO со смещением пояса источника,
+а received_at_utc (индекс) — нормализованный UTC; legacy NULL разбирается
+в Python.
 """
 from __future__ import annotations
 
@@ -53,14 +55,27 @@ def collect(sess: OrmSession) -> dict[str, float]:
         select(func.count()).select_from(models.Heartbeat)
     ) or 0
 
-    # ≈ heartbeats/min: за последний час, фильтр в Python (offset-безопасно).
+    # ≈ heartbeats/min: за последний час по индексированному каноническому UTC.
+    # Legacy-строки (received_at_utc IS NULL) разбираются в Python: их немного
+    # после миграции 0009, и offset из старого received_at не сравнивается строкой.
     hour_ago = now_utc - timedelta(hours=1)
-    received = sess.scalars(select(models.Heartbeat.received_at)).all()
-    metrics["partner_heartbeats_last_hour"] = sum(
+    hour_ago_iso = hour_ago.astimezone(timezone.utc).isoformat(timespec="seconds")
+    last_hour = sess.scalar(
+        select(func.count())
+        .select_from(models.Heartbeat)
+        .where(models.Heartbeat.received_at_utc >= hour_ago_iso)
+    ) or 0
+    legacy = sess.scalars(
+        select(models.Heartbeat.received_at).where(
+            models.Heartbeat.received_at_utc.is_(None)
+        )
+    ).all()
+    last_hour += sum(
         1
-        for raw in received
+        for raw in legacy
         if (dt := _parse_iso(raw)) is not None and dt >= hour_ago
     )
+    metrics["partner_heartbeats_last_hour"] = last_hour
 
     metrics["partner_intervals_total"] = sess.scalar(
         select(func.count()).select_from(models.Interval)
@@ -152,6 +167,15 @@ def collect(sess: OrmSession) -> dict[str, float]:
     return metrics
 
 
+def _format_value(value: float) -> str:
+    """Без экспоненты: некоторые парсеры/тесты читают метрику как decimal."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, float):
+        return f"{value:.10f}".rstrip("0").rstrip(".")
+    return str(value)
+
+
 def render(metrics: dict[str, float]) -> str:
     """Prometheus text format: HELP/TYPE для алертящих gauge + значения."""
     gauges = {
@@ -167,5 +191,5 @@ def render(metrics: dict[str, float]) -> str:
     for name in sorted(metrics):
         kind = "gauge" if name in gauges else "counter"
         lines.append(f"# TYPE {name} {kind}")
-        lines.append(f"{name} {metrics[name]:g}")
+        lines.append(f"{name} {_format_value(metrics[name])}")
     return "\n".join(lines) + "\n"

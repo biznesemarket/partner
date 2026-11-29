@@ -126,7 +126,11 @@ class AgentSession:
     ):
         config.validate()
         self.config = config
-        self.client = client or PartnerClient(config.server_url, config.api_token)
+        self.client = client or PartnerClient(
+            config.server_url, config.api_token, project_id=config.project_id
+        )
+        if client is not None and not client.project_id:
+            client.project_id = config.project_id
         self.buffer = buffer or OfflineBuffer(config.resolved_buffer_path())
         self.clock = clock or utc_now
         self.state_path = pathlib.Path(str(self.buffer.path) + ".state")
@@ -149,14 +153,33 @@ class AgentSession:
             return
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            if not isinstance(state, dict):
+                raise ValueError("state не JSON-объект")
+            if not state.get("session_id") or state.get("stopped"):
+                return
+            session_id = str(state["session_id"])
+            seq = int(state.get("seq", 0))
+            started_at = parse_iso(state["started_at_utc"])
+            last_end = parse_iso(state["last_end_utc"])
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            # Поврежденный/недописанный state не должен навсегда блокировать
+            # агент: откладываем файл для диагностики и начинаем без сессии.
+            # Офлайн-буфер при этом сохраняется и отправится отдельно.
+            self.session_id = None
+            self.seq = 0
+            self.started_at = None
+            self.last_end = None
+            try:
+                os.replace(self.state_path, self.state_path.with_name(
+                    self.state_path.name + ".corrupt"
+                ))
+            except OSError:
+                pass
             return
-        if not state.get("session_id") or state.get("stopped"):
-            return
-        self.session_id = state["session_id"]
-        self.seq = int(state.get("seq", 0))
-        self.started_at = parse_iso(state["started_at_utc"])
-        self.last_end = parse_iso(state["last_end_utc"])
+        self.session_id = session_id
+        self.seq = seq
+        self.started_at = started_at
+        self.last_end = last_end
         self.task_ref = state.get("task_ref")
         self.branch = state.get("branch")
         self.agent_attached = bool(state.get("agent_attached", True))
@@ -210,8 +233,8 @@ class AgentSession:
         if self.session_id:
             self.flush()
             return self.session_id
-        self.task_ref = task_ref if task_ref is not None else self.config.task_ref
-        self.branch = branch if branch is not None else self.config.branch
+        self.task_ref = (task_ref if task_ref is not None else self.config.task_ref) or None
+        self.branch = (branch if branch is not None else self.config.branch) or None
         self.agent_attached = agent_attached
         self.started_at = as_utc(started_at or self.clock())
         self.last_end = self.started_at
@@ -333,7 +356,7 @@ class AgentSession:
         return self.client.send_heartbeat(
             payload,
             device_id=self.config.device_id,
-            device_secret=self.config.device_secret,
+            device_private_key=self.config.device_private_key,
         )
 
     def flush(self) -> dict:

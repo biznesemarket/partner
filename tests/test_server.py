@@ -14,7 +14,6 @@ import sys
 import pathlib
 
 from conftest import moscow_local  # helper из conftest (pytest добавляет tests/ в path)
-from partner_server import models
 
 DATE = "2026-11-12"
 DATE_NEXT = "2026-11-13"
@@ -51,26 +50,30 @@ def test_t01_mixed_day_via_api(client):
     client.post("/v1/heartbeats", json=hb("e4", "idle", 19, 20, 3))
 
     day = client.get("/v1/days/2026-11-12", params={"participant_id": "dev1"}).json()
-    # T-01: 4+2+0.6 = 6,6 ч → 3 300 ₽ → 0,0330 %
-    assert day["amount_cents"] == 330_000
-    assert day["paid_hours"] == "6.6"
-    assert day["share_bp"] == "3.3000"
+    # S-01: 4+2+3 = 9 ч → 4 500 ₽ → 0,045 %
+    assert day["amount_cents"] == 450_000
+    assert day["paid_hours"] == "9"
+    assert day["share_bp"] == "4.5000"
+    assert day["share"] == "0.000450000000000000"
+    assert day["valuation_rub"] == 10_000_000
+    assert day["vmax_rub"] == 10_000_000
+    assert day["rate_cents"] == 50_000
     assert day["closed"] is False  # preview: закрытие — только через close
 
     closed = client.post(
         "/v1/days/2026-11-12/close", params={"participant_id": "dev1"}
     ).json()
     assert closed["closed"] is True
-    assert closed["amount_cents"] == 330_000
+    assert closed["amount_cents"] == 450_000
     assert closed["sha256"]
 
 
 def test_t02_night_autonomous_via_api(client):
-    """T-02: ночь 8 ч автономной работы (00:00–08:00 MSK) → 800 ₽, не 4 000 ₽."""
+    """S-02: ночь 8 ч автономной работы → 4 000 ₽, без капа автономии."""
     client.post("/v1/heartbeats", json=hb("n1", "autonomous_agent", 0, 8, 0))
     day = client.get("/v1/days/2026-11-12", params={"participant_id": "dev1"}).json()
-    assert day["amount_cents"] == 80_000  # 1,6 оплач. ч × 500 ₽
-    assert day["paid_hours"] == "1.6"
+    assert day["amount_cents"] == 400_000
+    assert day["paid_hours"] == "8"
     assert "autonomous_cap_applied" not in day["flags"]
 
 
@@ -206,13 +209,8 @@ def test_no_task_link_not_paid(client):
     assert "no_task_link" in day["flags"]
 
 
-def test_manual_bill_policy_is_rejected_with_422(client, factory):
-    """T-05: manual_only_policy=bill без агента — 422, а не 500."""
-    with factory() as s:
-        policy = s.get(models.Policy, "p1")
-        policy.params_json = {**policy.params_json, "manual_only_policy": "bill"}
-        s.commit()
-
+def test_manual_work_is_paid(client):
+    """ADR-0027: работа без агента оплачивается по той же ставке."""
     client.post(
         "/v1/sessions",
         json={
@@ -231,14 +229,11 @@ def test_manual_bill_policy_is_rejected_with_422(client, factory):
         },
     )
 
-    for method, path in (
-        ("get", "/v1/days/2026-11-12"),
-        ("get", "/v1/days/2026-11-12/explain"),
-        ("post", "/v1/days/2026-11-12/close"),
-    ):
-        response = getattr(client, method)(path, params={"participant_id": "dev1"})
-        assert response.status_code == 422, response.text
-        assert response.json()["detail"]["code"] == "manual_only_policy_not_supported"
+    day = client.get(
+        "/v1/days/2026-11-12", params={"participant_id": "dev1"}
+    ).json()
+    assert day["paid_hours"] == "4"
+    assert day["amount_cents"] == 200_000
 
 
 def test_domain_error_handler_uses_structured_envelope():
@@ -246,11 +241,9 @@ def test_domain_error_handler_uses_structured_envelope():
     from partner_server import service
     from partner_server.main import _domain_error_body
 
-    body = _domain_error_body(
-        service.DomainError("manual_only_policy_not_supported", "x")
-    )
+    body = _domain_error_body(service.DomainError("bad_date", "x"))
     assert body == {
-        "detail": {"code": "manual_only_policy_not_supported", "detail": "x"}
+        "detail": {"code": "bad_date", "detail": "x"}
     }
 
 

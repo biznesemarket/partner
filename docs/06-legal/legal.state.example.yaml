@@ -1,4 +1,4 @@
-# Состояние юридического модуля (M7, legal-module.md §4)
+# Состояние юридического модуля (M7, legal-module.md §5)
 #
 # Файл редактируется юристом (команды partner legal-gate / legal-enable
 # или правкой вручную). Персональные данные и подписанные договоры —
@@ -7,9 +7,13 @@
 # Статус гейта: open | done. done требует evidence — документ, дата,
 # подписант (≥5 символов).
 legal:
-  enabled: false        # включение возможно только при снятых G-01…G-08
+  enabled: false        # включение возможно только при снятых G-01…G-09
   enabled_at: null
   enabled_by: null
+  template_version: null        # версия шаблонов, утвержденная юристом
+  approved_by_lawyer: false     # без true PDF/email не генерируются
+  approved_at: null
+  pdf_enabled: false
 
 gates:
   G-01:                 # денежная часть вознаграждения (cash_share_pct), P0
@@ -48,6 +52,11 @@ gates:
     actor: null
     updated_at: null
   G-08:                 # пакет фиксации (создание ООО по снапшоту), P2
+    status: open
+    evidence: ""
+    actor: null
+    updated_at: null
+  G-09:                 # шаблоны писем/дополнений: версия и утверждение, P1
     status: open
     evidence: ""
     actor: null

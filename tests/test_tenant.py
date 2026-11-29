@@ -85,10 +85,8 @@ def other_tenant(factory):
                 params_json={
                     "rate_rub_per_hour": 500,
                     "valuation_rub": 10_000_000,
-                    "daily_cap_hours": 12.0,
-                    "autonomous_paid_cap_hours": 2.0,
-                    "k_supervised": 1.0,
-                    "k_autonomous": 0.2,
+                    "daily_cap_hours": 16.0,
+                    "cash_share_pct": 0.0,
                 },
             )
         )
@@ -381,7 +379,7 @@ def test_legacy_day_record_is_readable_but_not_mixed(client, factory):
                 policy_version=1,
                 sha256="2" * 64,
                 created_at="2026-11-01T00:00:00+00:00",
-                params_json={"rate_rub_per_hour": 500, "valuation_rub": 10_000_000},
+                params_json={"rate_rub_per_hour": 500, "valuation_rub": 10_000_000, "daily_cap_hours": 16.0},
             )
         )
         s.commit()

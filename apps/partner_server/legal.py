@@ -11,19 +11,22 @@ sha256 (canonical JSON) + git-якорь. Снапшот append-only: повто
 M7.2 экспорт юристу: один bundle — политика без персональных данных,
 снапшоты, гейты, вопросы юристу, шаблоны документов (M7.4, редакционные,
 без логики).
-M7.3 гейты G-01…G-08: включение legal.enabled: true возможно только при
+M7.3 гейты G-01…G-09: включение legal.enabled: true возможно только при
 всех снятых гейтах; иначе отказ с перечнем незакрытых.
 """
 from __future__ import annotations
 
+import calendar
 import contextlib
 import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -32,11 +35,10 @@ import yaml
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import models, service
+from . import models, notify, pdf, service
+from .config import settings
 
-DEFAULT_POOL_PCT = 30.0  # динамический пул долей (equity-model.md)
-
-# ---------- M7.3: гейты G-01…G-08 (legal-module.md §4) ----------
+# ---------- M7.3: гейты G-01…G-09 (legal-module.md §5) ----------
 
 GATES: dict[str, dict] = {
     "G-01": {"subject": "Денежная часть вознаграждения (cash_share_pct)", "priority": "P0"},
@@ -47,6 +49,7 @@ GATES: dict[str, dict] = {
     "G-06": {"subject": "Налоги (НДФЛ, взносы, УСН-ограничения)", "priority": "P0"},
     "G-07": {"subject": "Персональные данные и трансграничная передача", "priority": "P0"},
     "G-08": {"subject": "Пакет фиксации (создание нового ООО по снапшоту)", "priority": "P2"},
+    "G-09": {"subject": "Шаблоны писем и дополнений: версия и утверждение юристом", "priority": "P1"},
 }
 
 # Вопросы юристу — постоянный список пакета экспорта (legal-module.md §7)
@@ -145,7 +148,16 @@ def _now_iso() -> str:
 def default_state() -> dict:
     """Свежее состояние: модуль выключен, все гейты открыты."""
     return {
-        "legal": {"enabled": False, "enabled_at": None, "enabled_by": None},
+        "legal": {
+            "enabled": False,
+            "enabled_at": None,
+            "enabled_by": None,
+            # Шаблоны документов: без утверждения юристом PDF не генерируется.
+            "template_version": None,
+            "approved_by_lawyer": False,
+            "approved_at": None,
+            "pdf_enabled": False,
+        },
         "gates": {
             gid: {"status": "open", "evidence": "", "actor": None, "updated_at": None}
             for gid in GATES
@@ -176,7 +188,18 @@ def load_state(path: pathlib.Path) -> dict:
     state = default_state()
     legal = data.get("legal") or {}
     state["legal"].update(
-        {k: legal.get(k) for k in ("enabled", "enabled_at", "enabled_by")}
+        {
+            k: legal.get(k)
+            for k in (
+                "enabled",
+                "enabled_at",
+                "enabled_by",
+                "template_version",
+                "approved_by_lawyer",
+                "approved_at",
+                "pdf_enabled",
+            )
+        }
     )
     gates_in = data.get("gates") or {}
     for gid, entry in state["gates"].items():
@@ -232,6 +255,23 @@ def unclosed_gates(state: dict) -> list[str]:
     return sorted(gid for gid in GATES if state["gates"].get(gid, {}).get("status") != "done")
 
 
+def template_status(state: dict) -> dict:
+    """Готовность шаблонов: PDF/email генерируются только после утверждения."""
+    legal = state.get("legal") or {}
+    approved = bool(legal.get("approved_by_lawyer"))
+    version = legal.get("template_version")
+    pdf_enabled = bool(legal.get("pdf_enabled"))
+    allowed = bool(approved and version and pdf_enabled)
+    return {
+        "approved_by_lawyer": approved,
+        "template_version": version,
+        "approved_at": legal.get("approved_at"),
+        "pdf_enabled": pdf_enabled,
+        "generation_allowed": allowed,
+        "reason": None if allowed else "template_not_approved",
+    }
+
+
 def set_gate(
     path: pathlib.Path,
     gate_id: str,
@@ -242,7 +282,7 @@ def set_gate(
 ) -> dict:
     """Юрист снимает (или возвращает) гейт. Статусы: open | done."""
     if gate_id not in GATES:
-        raise LegalError("unknown_gate", f"гейт {gate_id!r} неизвестен — ожидается G-01…G-08")
+        raise LegalError("unknown_gate", f"гейт {gate_id!r} неизвестен — ожидается G-01…G-09")
     if status not in ("open", "done"):
         raise LegalError("bad_gate_status", "status должен быть open или done")
     if status == "done" and len(evidence) < 5:
@@ -319,8 +359,10 @@ def build_month_snapshot(
     тот же sha — duplicate; изменившиеся числа — snapshot_conflict (снапшот
     иммутабелен; правки — только новый месяц).
     """
-    if not (len(month) == 7 and month[4] == "-" and month[5:].isdigit()):
-        raise LegalError("bad_month", f"ожидается формат YYYY-MM, получено {month!r}")
+    try:
+        service.parse_month(month)
+    except service.DomainError as err:
+        raise LegalError(err.code, err.message) from err
 
     rows = sess.execute(
         select(models.DayRecord)
@@ -347,7 +389,8 @@ def build_month_snapshot(
             r.participant_id,
             {"participant_id": r.participant_id, "days": 0, "paid_seconds": 0,
              "amount_cents": 0, "cash_cents": 0, "equity_cents": 0,
-             "adjustments_delta_cents": 0, "share_bp": Decimal(0)},
+             "adjustments_delta_cents": 0, "share": Decimal(0),
+             "pending_share": Decimal(0), "cap_unmet": Decimal(0)},
         )
         p["days"] += 1
         p["paid_seconds"] += r.paid_seconds
@@ -355,21 +398,32 @@ def build_month_snapshot(
         p["cash_cents"] += r.cash_cents
         p["equity_cents"] += r.equity_cents
         p["adjustments_delta_cents"] += adj_delta.get(r.day_id, 0)
-        p["share_bp"] += Decimal(r.share_bp or 0)
+        share = r.share
+        if share in (None, "", "0"):
+            share = Decimal(r.share_bp or 0) / 10000
+        p["share"] += Decimal(str(share))
+        p["pending_share"] += Decimal(str(r.pending_share or 0))
+        p["cap_unmet"] += Decimal(str(r.cap_unmet or 0))
     for p in participants.values():
-        p["share_bp"] = str(p["share_bp"].quantize(Decimal("0.0001")))
-        p["share_pct"] = str((Decimal(p["share_bp"]) / 100).quantize(Decimal("0.0001")))
+        p["share"] = str(p["share"].quantize(Decimal("0.000000000000000001")))
+        p["share_bp"] = str((Decimal(p["share"]) * 10000).quantize(Decimal("0.0001")))
+        p["share_pct"] = str((Decimal(p["share"]) * 100).quantize(Decimal("0.0001")))
+        p["pending_share"] = str(p["pending_share"])
+        p["cap_unmet"] = str(p["cap_unmet"])
         p["amount_rub"] = str(Decimal(p["amount_cents"]) / 100)
         p["effective_amount_cents"] = p["amount_cents"] + p["adjustments_delta_cents"]
 
     totals_paid = sum(r.paid_seconds for r in rows)
     totals_amount = sum(r.amount_cents for r in rows)
-    totals_share_bp = sum(Decimal(r.share_bp or 0) for r in rows).quantize(Decimal("0.0001"))
-
-    pol, _, params = service.load_policy(sess, project.project_id)
-    pool_pct = Decimal(str(params.get("equity_pool_pct", DEFAULT_POOL_PCT)))
-    pool_bp = (pool_pct * Decimal(100)).quantize(Decimal("0.0001"))
-    remainder_bp = (pool_bp - totals_share_bp).quantize(Decimal("0.0001"))
+    totals_share = sum(Decimal(p["share"]) for p in participants.values())
+    totals_share_bp = (totals_share * 10000).quantize(Decimal("0.0001"))
+    valuation_rub = max(
+        (r.valuation_rub or 0) for r in rows
+    )
+    year, month_no = (int(part) for part in month.split("-"))
+    month_end = f"{month}-{calendar.monthrange(year, month_no)[1]:02d}"
+    project_view = service.project_equity(sess, project, month_end)
+    pol, _, _ = service.load_policy(sess, project.project_id)
 
     payload = {
         "kind": "month_snapshot",
@@ -379,9 +433,12 @@ def build_month_snapshot(
         "tz": rows[-1].tz,
         "policy_version": pol.policy_version,
         "policy_sha256": pol.sha256,
-        "pool_bp": str(pool_bp),
+        "valuation_rub": valuation_rub,
+        "accrued_share_month": str(totals_share),
         "accrued_bp_month": str(totals_share_bp),
-        "pool_remainder_bp": str(remainder_bp),
+        "founder_share": project_view["founder_share"],
+        "cap_unmet": project_view["cap_unmet"],
+        "pending_share": project_view["pending_share"],
         "participants": [participants[k] for k in sorted(participants)],
         "totals": {
             "days": len(rows),
@@ -389,7 +446,9 @@ def build_month_snapshot(
             "paid_hours": str(Decimal(totals_paid) / 3600),
             "amount_cents": totals_amount,
             "amount_rub": str(Decimal(totals_amount) / 100),
+            "share": str(totals_share),
             "share_bp": str(totals_share_bp),
+            "share_pct": str((totals_share * 100).quantize(Decimal("0.0001"))),
         },
     }
     sha = hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
@@ -431,7 +490,9 @@ def render_month_snapshot(payload: dict, sha256: str, git_ref: str | None) -> st
     lines = [
         f"Снапшот долей {payload['month']} — проект {payload['project_id']} ({payload['tz']})",
         f"Политика: v{payload['policy_version']} (sha256 {payload['policy_sha256'][:12]}…)",
-        f"Пул долей: {payload['pool_bp']} бп · начислено за месяц: {payload['accrued_bp_month']} бп · остаток: {payload['pool_remainder_bp']} бп",
+        f"Оценка проекта: {payload['valuation_rub']} ₽",
+        f"Начислено за месяц: {payload['accrued_bp_month']} бп "
+        f"({payload['totals']['share_pct']} %); доля основателя: {payload['founder_share']}",
         "",
         f"{'Участник':<20} {'Дней':>5} {'Часы':>10} {'Вклад, ₽':>12} {'Доля, %':>10}",
     ]
@@ -443,10 +504,12 @@ def render_month_snapshot(payload: dict, sha256: str, git_ref: str | None) -> st
     t = payload["totals"]
     lines += [
         "",
-        f"Итого: {t['days']} дн., {t['paid_hours']} ч, {t['amount_rub']} ₽, доля {t['share_bp']} бп",
+        f"Итого: {t['days']} дн., {t['paid_hours']} ч, {t['amount_rub']} ₽, "
+        f"доля {t['share_pct']} % ({t['share_bp']} бп)",
+        f"Лимит 100%: pending {payload['pending_share']}, cap_unmet {payload['cap_unmet']}",
         "",
-        "Примечание: это расчетная доля (доля-баллы) динамического пула, а не доля в ООО; "
-        "фиксация — по процедуре legal-module.md §2.4 после снятия гейтов.",
+        "Примечание: это расчетная доля проекта (доля-баллы), а не доля в ООО; "
+        "фиксация — по процедуре legal-module.md §2 после снятия гейтов.",
         "",
         f"sha256 снапшота: {sha256}",
         f"git-якорь: {git_ref or '—'}",
@@ -470,40 +533,103 @@ def snapshot_markdown(payload: dict, sha256: str, git_ref: str | None) -> str:
 # Красная линия legal-module.md §5: до фиксации — только «расчетная доля /
 # доля-баллы»; обещание доли в ООО появляется в договоре после снятия гейтов.
 
-PARTICIPANT_AGREEMENT_MD = """# Договор участников (шаблон, редакционный — M7.4)
+PARTICIPANT_AGREEMENT_MD = """# Договор о вступлении в проект (шаблон, версия 2.0)
 
-> Шаблон без юридической силы. Заполняется юристом после снятия гейтов
-> G-01, G-02, G-05, G-06 (legal-module.md §4). Данные сторон — в закрытом
-> контуре, в репозиторий проекта не попадают (§6).
+> Шаблон без юридической силы до отметки «утверждён юристом».
+> Заполняется юристом после снятия гейтов G-01, G-02, G-05, G-06
+> (legal-module.md §5). Данные сторон — в закрытом контуре.
 
 Стороны: {{organization}} ({{legal_entity}}, {{jurisdiction}}) и участник {{participant}}.
 
 1. Предмет. Участник осуществляет вклад времени (и, при согласии, денежных
    средств) в проект {{project}}. Вклад времени измеряется системой учета
-   «Партнер»: активное время человека, время агента под наблюдением,
-   автономное время агента (с коэффициентами политики {{policy_ref}}).
+   «Партнер»: активное время человека, время агента под наблюдением и
+   автономного агента по единой ставке {{rate_rub_per_hour}} ₽/ч.
 2. Вознаграждение — денежная часть. {{cash_share_pct}} % суммы дня
    выплачивается деньгами {{payment_terms}}. Налоги удерживаются
    {{tax_terms}} (гейт G-06).
-3. Вознаграждение — доля-баллы. Остальная часть дня увеличивает
-   расчетную долю участника в динамическом пуле {{pool_pct}} % оценки
-   проекта. До фиксации расчетная доля не является долей в уставном
-   капитале и не дает корпоративных прав (гейт G-02).
-4. Фиксация. По месячному снапшоту (sha256 указан в снапшоте) стороны
+3. Вознаграждение — доля проекта. Остальная часть дня увеличивает
+   расчетную долю участника в проекте. Доля дня фиксируется как
+   `equity_day / valuation_day`; прошлые доли не переписываются.
+   При росте оценки рублёвая стоимость растет, доля остается. При падении
+   действует рублёвый порог по каждому дню; убыток принимает основатель.
+   До фиксации расчетная доля не является долей в уставном капитале и
+   не дает корпоративных прав (гейт G-02).
+4. Лимит 100%. Сумма долей участников проекта не превышает 100%.
+   Новые начисления сверх лимита получают статус pending; нехватка из-за
+   порога фиксируется как cap_unmet отдельной корректирующей записью.
+5. Фиксация. По месячному снапшоту (sha256 указан в снапшоте) стороны
    при создании юридического лица или ином событии фиксации оформляют:
    договор участников / корпоративный договор / опционные соглашения.
    Порядок и сроки — {{fixation_terms}}.
-5. Исключительные права. Результаты работ отчуждаются заказчику
+6. Исключительные права. Результаты работ отчуждаются заказчику
    (ст. 1296 ГК РФ); соглашение об отчуждении (CLA) подписано до первого
    принятого вклада (гейт G-05).
-6. Прочие условия: конфиденциальность, персональные данные (гейт G-07),
-   статус good/bad leaver и перерасчет пула — по приложению
-   {{appendix_ref}}.
+7. Вестинг. Если стороны согласовали вестинг, он оформляется отдельным
+   приложением {{appendix_ref}} и не меняет расчетную долю в системе.
+8. Прочие условия: конфиденциальность, персональные данные (гейт G-07),
+   статус good/bad leaver — по приложению {{appendix_ref}}.
 
 Подписи: ________________
 """
 
-OPTION_AGREEMENT_MD = """# Опционное соглашение (шаблон, редакционный — M7.4)
+WEEKLY_EQUITY_LETTER_MD = """# Еженедельное письмо о росте доли (шаблон, версия 2.0)
+
+> Шаблон без юридической силы до отметки «утверждён юристом».
+> Отправляется в {{weekly_email_day}} по поясу проекта.
+
+Участник: {{participant}}. Проект: {{project}}. Период: {{period}}.
+
+1. Оплачиваемое время за неделю: {{paid_hours}} ч.
+2. Начислено: {{amount_rub}} ₽; денежная часть: {{cash_rub}} ₽;
+   в долю: {{equity_rub}} ₽.
+3. Доля за неделю: {{share_pct}} %. Текущая доля в проекте: {{current_pct}} %.
+4. Оценка проекта: {{valuation_rub}} ₽. Vmax: {{vmax_rub}} ₽.
+5. Pending: {{pending_pct}} %; cap_unmet: {{cap_unmet_pct}} %.
+6. Прошлые начисления не переписываются. Расчетная доля — не доля в ООО
+   до юридической фиксации.
+
+Подписи: ________________
+"""
+
+REVALUATION_LETTER_MD = """# Письмо о переоценке проекта (шаблон, версия 2.0)
+
+> Шаблон без юридической силы до отметки «утверждён юристом».
+> Направляется участникам не позднее чем за {{notice_days}} дней.
+
+Проект: {{project}}. Дата переоценки: {{effective_from}}.
+
+1. Старая оценка: {{old_valuation_rub}} ₽. Новая оценка: {{new_valuation_rub}} ₽.
+2. Начисленные рубли: {{current_rub_before}} ₽ → {{current_rub_after}} ₽.
+3. Базовая доля: {{base_pct}} %. Текущая доля: {{current_pct}} %.
+4. Если новая оценка ниже Vmax, действует рублёвый порог: рублёвая
+   стоимость начислений сохраняется, текущий процент растет; убыток
+   принимает основатель. При восстановлении оценки процент возвращается
+   к базовому.
+5. Новые дни получают Vmax на дату старта и не наследуют прошлый максимум.
+6. Pending: {{pending_pct}} %; cap_unmet: {{cap_unmet_pct}} %.
+
+Подписи: ________________
+"""
+
+AMENDMENT_MD = """# Дополнение к договору (шаблон, версия 2.0)
+
+> Шаблон без юридической силы до отметки «утверждён юристом».
+> Оформляет смену ставки или процента; прошлые начисления не меняются.
+
+Стороны: {{organization}} и участник {{participant}}. Проект: {{project}}.
+
+1. С {{effective_from}} действует ставка {{rate_rub_per_hour}} ₽/ч
+   (индивидуальная / проектная).
+2. Доля, зафиксированная до этой даты, не переписывается.
+3. Новые дни считаются по новой ставке и оценке на дату закрытия.
+4. Оценка проекта на дату дополнения: {{valuation_rub}} ₽.
+5. Основание: {{reason}}. Утвердил: {{approved_by}}.
+
+Подписи: ________________
+"""
+
+OPTION_AGREEMENT_MD = """# Опционное соглашение (шаблон, версия 2.0)
 
 > Шаблон без юридической силы. Подключается юристом при событии фиксации
 > (создание ООО / раунд / выход) по снятию гейта G-08.
@@ -514,19 +640,18 @@ OPTION_AGREEMENT_MD = """# Опционное соглашение (шаблон
    долей/акций пропорционально расчетной доле на дату опорного снапшота
    {{snapshot_month}} (sha256 {{snapshot_sha256}}).
 2. Опорным значением считается расчетная доля участника из снапшота
-   динамического пула; переоценки после опорной даты — по
-   {{repricing_terms}}.
-3. Условия исполнения: {{exercise_terms}}. Порядок vesting: 48 мес.,
-   клифф 12 мес. (если стороны не согласовали иное).
+   проекта; переоценки после опорной даты — по {{repricing_terms}}.
+3. Условия исполнения: {{exercise_terms}}. Вестинг, если согласован,
+   оформляется отдельным приложением и не меняет расчетную долю системы.
 4. Налоговые последствия исполнения — {{tax_terms}} (гейт G-06).
 
 Подписи: ________________
 """
 
-LOAN_AGREEMENT_MD = """# Соглашение о займе (шаблон, редакционный — M7.4)
+LOAN_AGREEMENT_MD = """# Соглашение о займе (шаблон, версия 2.0)
 
 > Альтернативная конструкция фиксации денежного вклада партнера:
-> вклад оформляется займом организации (legal-module.md §2.1), доля-баллы
+> вклад оформляется займом организации (legal-module.md §2), доля-баллы
 > не образуются. Шаблон без юридической силы; гейт G-01.
 
 Стороны: {{participant}} (займодавец) и {{legal_entity}} (заемщик).
@@ -535,26 +660,25 @@ LOAN_AGREEMENT_MD = """# Соглашение о займе (шаблон, ре�
 2. Проценты: {{interest_terms}}. Срок: {{loan_term}}.
 3. Погашение: денежными средствами; зачет встречных требований — только
    по письменному соглашению сторон.
-4. Займ не является вкладом в пул долей и не увеличивает расчетную долю,
-   если стороны прямо не указали иное в приложении {{appendix_ref}}.
+4. Займ не является вкладом в долю проекта и не увеличивает расчетную
+   долю, если стороны прямо не указали иное в приложении {{appendix_ref}}.
 
 Подписи: ________________
 """
 
-NEWCO_FIXATION_MD = """# Пакет фиксации по снапшоту (чек-лист, редакционный — M7.4)
+NEWCO_FIXATION_MD = """# Пакет фиксации по снапшоту (чек-лист, версия 2.0)
 
-> Создание нового ООО по месячному снапшоту (legal-module.md §2.4, C6).
+> Создание нового ООО по месячному снапшоту (legal-module.md §2, C6).
 > Заполняется юристом; гейт G-08 (P2). Шаблон без юридической силы.
 
 Опорный снапшот: {{snapshot_month}}, sha256 {{snapshot_sha256}},
 git-якорь {{snapshot_git_ref}}.
 
 1. [ ] Снапшот подписан директором и участниками (листы экспорта).
-2. [ ] Гейты G-01…G-07 сняты (гейт-отчет в пакете юристу), G-08 — в работе.
+2. [ ] Гейты G-01…G-08 сняты, G-09 (шаблоны писем) — в работе.
 3. [ ] Создано юридическое лицо: {{legal_entity}}, {{jurisdiction}}.
 4. [ ] Договор участников / корпоративный договор — распределение долей
-       по опорному снапшоту; пол основателя {{founder_floor_pct}} %
-       сохранен.
+       по опорному снапшоту; доля основателя — остаток до 100%.
 5. [ ] Опционные соглашения для участников, чья фиксация отложена.
 6. [ ] Перечисление долей не нарушает требования закона к обществам
        в юрисдикции {{jurisdiction}}.
@@ -564,6 +688,9 @@ git-якорь {{snapshot_git_ref}}.
 
 LEGAL_TEMPLATES: dict[str, str] = {
     "templates/participant-agreement.md": PARTICIPANT_AGREEMENT_MD,
+    "templates/weekly-equity-letter.md": WEEKLY_EQUITY_LETTER_MD,
+    "templates/revaluation-letter.md": REVALUATION_LETTER_MD,
+    "templates/amendment.md": AMENDMENT_MD,
     "templates/option-agreement.md": OPTION_AGREEMENT_MD,
     "templates/loan-agreement.md": LOAN_AGREEMENT_MD,
     "templates/newco-fixation-checklist.md": NEWCO_FIXATION_MD,
@@ -627,6 +754,7 @@ def build_export_bundle(
     manifest_sha = hashlib.sha256(_canonical(bundle_core).encode("utf-8")).hexdigest()
     return {
         **bundle_core,
+        "template_status": template_status(state),
         "questions_to_lawyer": QUESTIONS_TO_LAWYER,
         "templates": dict(LEGAL_TEMPLATES),
         "manifest": {
@@ -643,3 +771,200 @@ def build_export_bundle(
         },
     }
 
+
+
+# ---------- PDF/email: утверждение шаблонов и генерация ----------
+
+DOCUMENT_TEMPLATES: dict[str, str] = {
+    "contract": "templates/participant-agreement.md",
+    "weekly": "templates/weekly-equity-letter.md",
+    "revaluation": "templates/revaluation-letter.md",
+    "amendment": "templates/amendment.md",
+    "option": "templates/option-agreement.md",
+    "loan": "templates/loan-agreement.md",
+    "newco": "templates/newco-fixation-checklist.md",
+}
+
+DOCUMENT_TITLES = {
+    "contract": "Договор о вступлении в проект",
+    "weekly": "Еженедельное письмо о росте доли",
+    "revaluation": "Письмо о переоценке проекта",
+    "amendment": "Дополнение к договору",
+    "option": "Опционное соглашение",
+    "loan": "Соглашение о займе",
+    "newco": "Пакет фиксации по снапшоту",
+}
+
+
+def approve_templates(
+    path: pathlib.Path,
+    *,
+    version: str,
+    actor: str,
+    pdf_enabled: bool = True,
+    evidence: str = "",
+) -> dict:
+    """Юрист утверждает версию шаблонов; без этого PDF не генерируется.
+
+    Утверждение фиксирует G-09 (шаблоны писем/дополнений) как done.
+    """
+    if not version or not actor:
+        raise LegalError("bad_template_approval", "нужны version и actor")
+    with _state_lock(path):
+        state = load_state(path)
+        now = _now_iso()
+        state["legal"].update(
+            {
+                "template_version": version,
+                "approved_by_lawyer": True,
+                "approved_at": now,
+                "pdf_enabled": bool(pdf_enabled),
+            }
+        )
+        state["gates"]["G-09"] = {
+            "status": "done",
+            "evidence": evidence
+            or f"шаблоны v{version} утверждены юристом {actor} ({now})",
+            "actor": actor,
+            "updated_at": now,
+        }
+        save_state(path, state)
+    return template_status(state)
+
+
+_TEMPLATE_FIELD = re.compile(r"{{\s*([A-Za-z0-9_]+)\s*}}")
+
+
+def render_template(template: str, data: dict) -> str:
+    """Подставить {{поля}}; отсутствующее поле — управляемая ошибка."""
+    required = sorted(set(_TEMPLATE_FIELD.findall(template)))
+    missing = [name for name in required if name not in data]
+    if missing:
+        raise LegalError(
+            "missing_template_field",
+            "шаблону не хватает полей: " + ", ".join(missing),
+        )
+
+    def replace(match: re.Match) -> str:
+        value = data[match.group(1)]
+        return "—" if value is None or value == "" else str(value)
+
+    return _TEMPLATE_FIELD.sub(replace, template)
+
+
+def generate_document(
+    sess: Session,
+    project: models.Project,
+    *,
+    kind: str,
+    recipient: str,
+    data: dict,
+    actor: str,
+) -> dict:
+    """Сгенерировать PDF по утвержденному шаблону и поставить письмо в очередь."""
+    state = load_state(pathlib.Path(settings.legal_file))
+    status = template_status(state)
+    if not status["generation_allowed"]:
+        raise LegalError(
+            "template_not_approved",
+            "PDF/email отключены: юрист должен утвердить версию шаблонов "
+            "(approved_by_lawyer=true, template_version, pdf_enabled=true)",
+        )
+    if kind not in DOCUMENT_TEMPLATES:
+        raise LegalError(
+            "unknown_document_kind",
+            f"неизвестный документ {kind!r}; доступны: "
+            + ", ".join(sorted(DOCUMENT_TEMPLATES)),
+        )
+    template = LEGAL_TEMPLATES[DOCUMENT_TEMPLATES[kind]]
+    rendered = render_template(template, data)
+    document_id = f"doc-{uuid.uuid4().hex[:12]}"
+    docs_dir = pathlib.Path(settings.legal_docs_dir).expanduser()
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = docs_dir / f"{document_id}-{kind}.pdf"
+    try:
+        pdf.render_markdown_pdf(
+            rendered, pdf_path, title=f"{DOCUMENT_TITLES.get(kind, kind)} — {project.name}"
+        )
+    except pdf.PdfError as err:
+        raise LegalError(err.code, err.message) from err
+    pdf_bytes = pdf_path.read_bytes()
+    digest = hashlib.sha256(pdf_bytes).hexdigest()
+    cover = (
+        f"Документ «{DOCUMENT_TITLES.get(kind, kind)}» по проекту "
+        f"{project.name} ({project.project_id}) сформирован. PDF во вложении; "
+        f"sha256 {digest[:16]}…; версия шаблона {status['template_version']}. "
+        "Подписание — вне системы."
+    )
+    notification_id = notify.queue(
+        sess,
+        kind="legal_document",
+        recipient=recipient,
+        payload={
+            "document_id": document_id,
+            "kind": kind,
+            "template_version": status["template_version"],
+            "sha256": digest,
+            "pdf_path": str(pdf_path),
+        },
+        text=cover,
+        tenant_id=project.tenant_id,
+        project_id=project.project_id,
+        attachment_path=str(pdf_path),
+        attachment_name=f"{kind}-{project.project_id}.pdf",
+    )
+    sess.add(
+        models.LegalDocument(
+            document_id=document_id,
+            tenant_id=project.tenant_id,
+            project_id=project.project_id,
+            kind=kind,
+            template_version=str(status["template_version"]),
+            recipient=recipient,
+            data_json=data,
+            pdf_path=str(pdf_path),
+            sha256=digest,
+            notification_id=notification_id,
+            created_at=_now_iso(),
+        )
+    )
+    sess.commit()
+    delivered = notify.deliver(
+        sess, sess.get(models.Notification, notification_id), channels=("email",)
+    )
+    return {
+        "status": "generated",
+        "document_id": document_id,
+        "kind": kind,
+        "template_version": status["template_version"],
+        "pdf_path": str(pdf_path),
+        "attachment_name": f"{kind}-{project.project_id}.pdf",
+        "sha256": digest,
+        "notification_id": notification_id,
+        "email_delivered": delivered,
+        "recipient": recipient,
+        "actor": actor,
+    }
+
+
+def list_documents(
+    sess: Session, project: models.Project, limit: int = 100
+) -> list[dict]:
+    rows = sess.scalars(
+        select(models.LegalDocument)
+        .where(models.LegalDocument.project_id == project.project_id)
+        .order_by(models.LegalDocument.created_at.desc())
+        .limit(limit)
+    ).all()
+    return [
+        {
+            "document_id": row.document_id,
+            "kind": row.kind,
+            "template_version": row.template_version,
+            "recipient": row.recipient,
+            "sha256": row.sha256,
+            "notification_id": row.notification_id,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]

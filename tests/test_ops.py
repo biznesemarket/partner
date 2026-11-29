@@ -11,8 +11,8 @@
         после закрытия дня → 0
 - O-06  digest_pending/failed и disputes_open видны в метриках
 - O-07  dayclose_cli: незакрытый день закрывается разовой джобой
-- O-08  /v1/metrics доступен без Bearer-токена даже при заданном токене
-        (скрейп Prometheus) и содержит только агрегаты
+- O-08  /v1/metrics при заданном токене требует Bearer (метрики или API)
+        и содержит только агрегаты
 """
 from __future__ import annotations
 
@@ -58,19 +58,42 @@ def test_metrics_empty_db(client):
 # --- O-02 ----------------------------------------------------------------
 
 def test_metrics_count_heartbeats_with_tz_offset(client, factory):
-    # received_at в MSK (+03:00) — должно считаться, а не сравниваться строкой
+    # legacy-строка: received_at в MSK (+03:00), нормализованного поля нет —
+    # ops должен разобрать offset, а не сравнивать строку
     now = datetime.now(timezone.utc)
     rec = (now - timedelta(minutes=10)).astimezone().isoformat(timespec="seconds")
     r = _hb(client, "s1", 0, "active_human", moscow_local(0), moscow_local(2))
     assert r.status_code == 200
-    # перезапишем received_at на свежий с явным offset
     with factory() as s:
         hb = s.get(models.Heartbeat, "e0")
         hb.received_at = rec
+        hb.received_at_utc = None
         s.commit()
     body = client.get("/v1/metrics").text
     assert "partner_heartbeats_total 1" in body
     assert "partner_heartbeats_last_hour 1" in body
+
+
+def test_metrics_use_normalized_received_at(client, factory):
+    """Новое поле канонического UTC работает даже при старом received_at."""
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(minutes=5)).isoformat(timespec="seconds")
+    r = _hb(client, "s1", 0, "active_human", moscow_local(0), moscow_local(2))
+    assert r.status_code == 200
+    with factory() as s:
+        hb = s.get(models.Heartbeat, "e0")
+        hb.received_at = "2000-01-01T00:00:00+03:00"
+        hb.received_at_utc = recent
+        s.commit()
+    body = client.get("/v1/metrics").text
+    assert "partner_heartbeats_last_hour 1" in body
+
+
+def test_metrics_render_avoids_scientific_notation():
+    """Большая задержка не должна превращаться в 1.2e+06 в Prometheus text."""
+    text = ops.render({"partner_day_close_delay_seconds": 1_200_916.0})
+    assert "partner_day_close_delay_seconds 1200916" in text
+    assert "e+" not in text
 
 
 # --- O-03 ----------------------------------------------------------------
@@ -80,10 +103,10 @@ def test_close_day_records_closed_at_and_delay(client):
     r = client.post("/v1/days/2026-11-12/close", params={"participant_id": "dev1"})
     assert r.status_code == 200
     body = client.get("/v1/metrics").text
-    m = re.search(r"partner_day_close_delay_seconds ([\d.]+)", body)
+    m = re.search(r"partner_day_close_delay_seconds ([\d.eE+]+)", body)
     assert m, "метрика задержки закрытия должна присутствовать"
     delay = float(m.group(1))
-    # день 2026-11-12 закрыт сейчас (2026-11-13 UTC) → задержка порядка часов
+    # день 2026-11-12 закрыт сейчас (текущая дата позже) → задержка порядка дней
     assert delay >= 0
     # полуночь 2026-11-13 MSK = 21:00 2026-11-12 UTC; закрытие — после этого
     midnight = BASE_DAY.replace(hour=21)  # 2026-11-12T21:00 UTC == 00:00 MSK 11-13
@@ -168,8 +191,8 @@ def test_dayclose_cli_closes_open_day(client, factory, tmp_path):
 
 # --- O-08 ----------------------------------------------------------------
 
-def test_metrics_open_with_token_configured(client, factory):
-    """Скрейп Prometheus без Bearer: /v1/metrics открыт, но не раскрывает дни."""
+def test_metrics_require_token_when_configured(client, factory):
+    """При заданном токене /v1/metrics без Bearer → 401; с токеном — 200."""
     from partner_server.config import settings
 
     prev = settings.api_token
@@ -181,7 +204,10 @@ def test_metrics_open_with_token_configured(client, factory):
                   "cls": "idle", "start_utc": moscow_local(0),
                   "end_utc": moscow_local(1)},
         ).status_code == 401
-        r = client.get("/v1/metrics")
+        assert client.get("/v1/metrics").status_code == 401
+        r = client.get(
+            "/v1/metrics", headers={"Authorization": "Bearer sekret-token"}
+        )
         assert r.status_code == 200
         assert "dev1" not in r.text and "fonii" not in r.text
     finally:

@@ -71,6 +71,7 @@ def test_agent_chat_posts_to_adapter_with_token():
         assert body["payload"] == {"date": "2026-11-12"}
         assert body["tenant_id"] == "tenant-1"
         assert body["project_id"] == "partner"
+        assert urlopen.call_args.kwargs["timeout"] == settings.notify_timeout
     finally:
         object.__setattr__(settings, "agent_chat_url", old_url)
         object.__setattr__(settings, "agent_chat_token", old_token)
@@ -86,3 +87,89 @@ def test_agent_chat_adapter_error_is_attempt_failure():
                 notify._send_agent_chat(None, _notification())
     finally:
         object.__setattr__(settings, "agent_chat_url", old)
+
+
+class _FakeSMTP:
+    instances: list["_FakeSMTP"] = []
+
+    def __init__(self, host: str, port: int, timeout: float):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.started_tls = False
+        self.credentials: tuple[str, str] | None = None
+        self.message = None
+        _FakeSMTP.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def starttls(self):
+        self.started_tls = True
+
+    def login(self, user: str, password: str):
+        self.credentials = (user, password)
+
+    def send_message(self, message):
+        self.message = message
+
+
+def _smtp_settings(monkeypatch) -> dict:
+    keys = (
+        "smtp_host", "smtp_port", "smtp_from", "smtp_to",
+        "smtp_user", "smtp_password", "smtp_starttls", "notify_timeout",
+    )
+    old = {key: getattr(settings, key) for key in keys}
+    object.__setattr__(settings, "smtp_host", "smtp.example")
+    object.__setattr__(settings, "smtp_port", 2525)
+    object.__setattr__(settings, "smtp_from", "partner@example")
+    object.__setattr__(settings, "smtp_to", "ops@example")
+    object.__setattr__(settings, "smtp_user", "user")
+    object.__setattr__(settings, "smtp_password", "pass")
+    object.__setattr__(settings, "smtp_starttls", True)
+    object.__setattr__(settings, "notify_timeout", 3.5)
+    monkeypatch.setattr(notify.smtplib, "SMTP", _FakeSMTP)
+    _FakeSMTP.instances.clear()
+    return old
+
+
+def _restore_smtp_settings(old: dict) -> None:
+    for key, value in old.items():
+        object.__setattr__(settings, key, value)
+
+
+def test_smtp_auth_starttls_and_timeout(monkeypatch):
+    """SMTP AUTH: логин/пароль, STARTTLS и настраиваемый таймаут."""
+    old = _smtp_settings(monkeypatch)
+    try:
+        notify._send_email(None, _notification())
+        smtp = _FakeSMTP.instances[-1]
+        assert smtp.host == "smtp.example"
+        assert smtp.port == 2525
+        assert smtp.timeout == 3.5
+        assert smtp.started_tls is True
+        assert smtp.credentials == ("user", "pass")
+        assert smtp.message["To"] == "ops@example"
+        assert smtp.message["From"] == "partner@example"
+    finally:
+        _restore_smtp_settings(old)
+
+
+def test_smtp_without_auth_skips_login_and_starttls(monkeypatch):
+    """Локальный relay без AUTH/STARTTLS: только send_message."""
+    old = _smtp_settings(monkeypatch)
+    object.__setattr__(settings, "smtp_user", "")
+    object.__setattr__(settings, "smtp_password", "")
+    object.__setattr__(settings, "smtp_starttls", False)
+    object.__setattr__(settings, "smtp_to", "")
+    try:
+        notify._send_email(None, _notification())
+        smtp = _FakeSMTP.instances[-1]
+        assert smtp.started_tls is False
+        assert smtp.credentials is None
+        assert smtp.message["To"] == "dev1"
+    finally:
+        _restore_smtp_settings(old)

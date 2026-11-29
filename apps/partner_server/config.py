@@ -13,10 +13,18 @@ class Settings:
     db_url: str = "sqlite:///./data/partner_server.db"
     # Пустой токен = demo-режим без авторизации (только для local); в prod задавать обязательно
     api_token: str = ""
+    # Отдельный Bearer-токен для /v1/metrics (least privilege для Prometheus).
+    # Пусто — принимается PARTNER_API_TOKEN; если заданы только tenant-токены,
+    # метрики закрыты до настройки PARTNER_METRICS_TOKEN.
+    metrics_token: str = ""
     # Планировщик закрытия дня 00:00 (ADR-0017): 1 — включен при старте uvicorn
     scheduler_enabled: bool = False
     # Грейс приема опоздавших событий в часах (time-accounting.md §7, T-08/T-09)
     grace_hours: float = 24.0
+    # Только для тестовых стендов: доверять received_at_utc из запроса.
+    # В production время приема — серверное (time-accounting §3, threat-model T-4):
+    # иначе клиент подставляет «свежее» время и обходит late_rejected.
+    trust_client_received_at: bool = False
     # Часовой пояс закрытия дня по умолчанию (переопределяется политикой проекта)
     close_tz: str = "Europe/Moscow"
     # M6.3 каналы доставки дайджестов. Порядок: агент-чат (основной),
@@ -32,13 +40,22 @@ class Settings:
     smtp_port: int = 587
     smtp_from: str = "partner@example.local"
     smtp_to: str = ""
+    # SMTP AUTH и STARTTLS: user/password пусты — сервер без аутентификации
+    # (только для локального relay); в production задавайте оба.
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_starttls: bool = True
+    # Таймаут HTTP/SMTP-доставки, секунд: не блокировать close_day дольше
+    notify_timeout: float = 10.0
     # Число попыток доставки до перевода в failed
     notify_max_attempts: int = 3
     # M6.4 окно спора дня в календарных днях (time-accounting.md §спор)
     dispute_window_days: int = 3
-    # M7 юридический модуль: файл состояния (legal.enabled + гейты G-01…G-08).
+    # M7 юридический модуль: файл состояния (legal.enabled + гейты G-01…G-09).
     # Редактируется юристом; в git клиента НЕ попадает (legal-module.md §6).
     legal_file: str = "legal.yaml"
+    # Куда складывать сгенерированные PDF (не в git; входит в backup)
+    legal_docs_dir: str = "data/legal-docs"
     # M9.1 лицензирование закрытой подписки (ADR-0018). Ключ и секрет выдаются
     # при оформлении подписки; REQUIRED=1 для боевых установок (поставляется
     # в deploy/.env с REQUIRED=1). Пустой ключ при REQUIRED=0 — demo-режим.
@@ -64,8 +81,11 @@ class Settings:
         return cls(
             db_url=os.getenv("PARTNER_DB_URL", cls.db_url),
             api_token=os.getenv("PARTNER_API_TOKEN", ""),
+            metrics_token=os.getenv("PARTNER_METRICS_TOKEN", ""),
             scheduler_enabled=os.getenv("PARTNER_SCHEDULER", "0") == "1",
             grace_hours=float(os.getenv("PARTNER_GRACE_HOURS", "24")),
+            trust_client_received_at=os.getenv("PARTNER_TRUST_CLIENT_RECEIVED_AT", "0")
+            == "1",
             close_tz=os.getenv("PARTNER_CLOSE_TZ", cls.close_tz),
             agent_chat_url=os.getenv("PARTNER_AGENT_CHAT_URL", ""),
             agent_chat_token=os.getenv("PARTNER_AGENT_CHAT_TOKEN", ""),
@@ -74,9 +94,14 @@ class Settings:
             smtp_port=int(os.getenv("PARTNER_SMTP_PORT", "587")),
             smtp_from=os.getenv("PARTNER_SMTP_FROM", cls.smtp_from),
             smtp_to=os.getenv("PARTNER_SMTP_TO", ""),
+            smtp_user=os.getenv("PARTNER_SMTP_USER", ""),
+            smtp_password=os.getenv("PARTNER_SMTP_PASSWORD", ""),
+            smtp_starttls=os.getenv("PARTNER_SMTP_STARTTLS", "1") == "1",
+            notify_timeout=float(os.getenv("PARTNER_NOTIFY_TIMEOUT", "10")),
             notify_max_attempts=int(os.getenv("PARTNER_NOTIFY_ATTEMPTS", "3")),
             dispute_window_days=int(os.getenv("PARTNER_DISPUTE_DAYS", "3")),
             legal_file=os.getenv("PARTNER_LEGAL_FILE", cls.legal_file),
+            legal_docs_dir=os.getenv("PARTNER_LEGAL_DOCS_DIR", cls.legal_docs_dir),
             license_key=os.getenv("PARTNER_LICENSE_KEY", ""),
             license_secret=os.getenv("PARTNER_LICENSE_SECRET", ""),
             license_required=os.getenv("PARTNER_LICENSE_REQUIRED", "0") == "1",

@@ -30,6 +30,11 @@ async def lifespan(app: FastAPI):
     lic = licensing.current_state(settings)
     log = logging.getLogger("partner.license")
     log.info("лицензия: %s%s", lic.state, f" (tenant {lic.tenant_id}, до {lic.expires_at})" if lic.tenant_id else "")
+    if not settings.api_token and not settings.tenant_tokens_json:
+        logging.getLogger("partner.config").warning(
+            "demo-режим без авторизации: PARTNER_API_TOKEN и "
+            "PARTNER_TENANT_TOKENS пусты — не используйте так в production"
+        )
     # SQLite (demo/embedded): схема создается автоматически.
     # PostgreSQL (prod): схема накатывается миграциями `alembic upgrade head`.
     if settings.db_url.startswith("sqlite"):
@@ -101,6 +106,19 @@ async def _domain_error_handler(request: Request, exc: service.DomainError):
 
 app.include_router(router)
 app.include_router(connector_router)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Базовая защита ответов без ломки inline-дашборда (CSP — отдельно)."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+    )
+    return response
 
 
 @app.get("/")

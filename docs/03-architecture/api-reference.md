@@ -10,9 +10,12 @@
 ## 1. Аутентификация
 
 - `Authorization: Bearer <PARTNER_API_TOKEN>` — глобальный административный токен;
+- `Authorization: Bearer <PARTNER_METRICS_TOKEN>` — отдельный токен для `/v1/metrics`
+  (если не задан, принимается `PARTNER_API_TOKEN`; при tenant-токенах без
+  metrics-токена маршрут закрыт);
 - tenant-токены из `PARTNER_TENANT_TOKENS` — роли `director`, `participant`, `lawyer`;
 - вебхуки коннекторов аутентифицируются HMAC-подписью платформы, а не Bearer;
-- без токена открыты `/healthz`, `/v1/healthz`, `/v1/metrics`, `/v1/license`.
+- без токена открыты `/healthz`, `/v1/healthz`, `/v1/license`.
 
 `/dashboard` — статическая страница; данные она запрашивает у `/v1`
 с токеном из `sessionStorage`.
@@ -38,8 +41,8 @@
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| GET | `/v1/devices` | Список устройств участника — без секретов (они не хранятся в открытом виде для витрины). |
-| POST | `/v1/devices` | Регистрация устройства агента: секрет выдается ОДИН раз (не читается повторно). |
+| GET | `/v1/devices` | Список устройств участника: публичные метаданные, без приватных ключей. |
+| POST | `/v1/devices` | Регистрация устройства: сервер получает только публичный ключ Ed25519. |
 | POST | `/v1/devices/{device_id}/revoke` | Отозвать устройство участника; последующие подписанные heartbeat отклоняются. |
 
 ### Дни
@@ -54,6 +57,7 @@
 
 | Метод | Путь | Назначение |
 |---|---|---|
+| GET | `/v1/equity/{project_id}` | Проектная сводка долей: базовая/текущая доля, рубли, pending, cap_unmet. |
 | GET | `/v1/flags` | Флаги закрытых дней для дашборда директора (tenant/project-scoped). |
 | GET | `/v1/status/summary` | Сводка директора: суммы по участникам за месяц (по умолчанию текущий). |
 | GET | `/v1/status/{participant_id}` | Месячный статус участника: закрытые дни, суммы, доля и флаги. |
@@ -78,7 +82,10 @@
 
 | Метод | Путь | Назначение |
 |---|---|---|
+| POST | `/v1/participant-rates` | Индивидуальная ставка участника: приоритетнее ставки проекта. |
 | POST | `/v1/policies` | Новая версия политики: иммутабельна, действует с даты (R-4, threat-model §3). |
+| POST | `/v1/project-rates` | Ставка проекта по умолчанию с датой (коп./ч). |
+| POST | `/v1/project-valuations` | Новая оценка проекта (ADR-0027): версия с датой, переоценка и cap_unmet. |
 | POST | `/v1/rate-versions` | Новая версия ставки. Заднее число запрещено (V-04, R-2). |
 
 ### Аудит
@@ -91,10 +98,13 @@
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| GET | `/v1/legal` | Статус юридического модуля и гейты G-01…G-08 (legal-module.md §4). |
-| POST | `/v1/legal/enable` | Включение legal.enabled: true — только при снятых G-01…G-08 (M7.3). |
+| GET | `/v1/legal` | Статус юридического модуля, гейты G-01…G-09 и готовность шаблонов. |
+| GET | `/v1/legal/documents` | Журнал сгенерированных юридических документов проекта. |
+| POST | `/v1/legal/documents` | Сгенерировать PDF по утвержденному шаблону и поставить email в очередь. |
+| POST | `/v1/legal/enable` | Включение legal.enabled: true — только при снятых G-01…G-09 (M7.3). |
 | POST | `/v1/legal/export` | Пакет юристу (M7.2): политика, снапшоты, гейты, вопросы, шаблоны M7.4. |
 | POST | `/v1/legal/gates/{gate_id}` | Юрист снимает (done) или возвращает (open) гейт; done требует evidence. |
+| POST | `/v1/legal/templates/approve` | Утвердить версию шаблонов; без этого PDF/email не генерируются. |
 | GET | `/v1/snapshots` | Список месячных снапшотов (директор/юрист) в рамках tenant/project. |
 | POST | `/v1/snapshots/{month}` | Месячный снапшот долей (M7.1): вклад ₽ и доли участников, sha256 + git-якорь. |
 | GET | `/v1/snapshots/{snapshot_id}` | Снапшот с payload и подписываемым листом (render). |
@@ -119,22 +129,27 @@
 | Схема | Обязательные поля | Все поля |
 |---|---|---|
 | `ActorIn` | `actor` | `actor` |
-| `DeviceIn` | `participant_id` | `participant_id`, `label` |
+| `DeviceIn` | `participant_id`, `public_key` | `participant_id`, `public_key`, `label` |
 | `DisputeIn` | `participant_id`, `opened_by`, `reason` | `participant_id`, `opened_by`, `reason`, `interval_ids` |
 | `DisputeResolveIn` | `decided_by`, `decision` | `decided_by`, `decision`, `delta_cents`, `resolution` |
 | `GateIn` | `status`, `actor` | `status`, `evidence`, `actor` |
 | `HeartbeatIn` | `event_id`, `session_id`, `seq`, `cls`, `start_utc`, `end_utc` | `event_id`, `session_id`, `seq`, `cls`, `start_utc`, `end_utc`, `signals`, `received_at_utc` |
 | `ImportIn` | `project_id`, `repo` | `project_id`, `repo`, `forge`, `source`, `delivery_id`, `items` |
+| `LegalDocumentIn` | `project_id`, `kind`, `recipient`, `actor` | `project_id`, `kind`, `recipient`, `data`, `actor` |
+| `ParticipantRateIn` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by`, `participant_id` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by`, `participant_id` |
 | `PolicyIn` | `project_id`, `params_json`, `approved_by` | `project_id`, `params_json`, `approved_by`, `reason` |
+| `ProjectRateIn` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by` |
+| `ProjectValuationIn` | `project_id`, `effective_from`, `value_rub`, `reason`, `approved_by` | `project_id`, `effective_from`, `value_rub`, `reason`, `approved_by`, `adr_ref` |
 | `RateVersionIn` | `policy_id`, `effective_from`, `value_cents`, `reason`, `approved_by` | `policy_id`, `effective_from`, `value_cents`, `reason`, `approved_by` |
 | `SessionIn` | `session_id`, `participant_id`, `project_id`, `started_at_utc` | `session_id`, `participant_id`, `project_id`, `task_ref`, `branch`, `agent_attached`, `started_at_utc` |
+| `TemplateApprovalIn` | `version`, `actor` | `version`, `actor`, `pdf_enabled`, `evidence` |
 
 ## 4. Ошибки
 
 Ошибки возвращаются как `{ "detail": { "code": "...", "detail": "..." } }`.
 Основные коды: `no_session`, `no_policy`, `day_other_project`,
 `cross_tenant_denied`, `participant_scope_denied`, `day_project_conflict`,
-`legal_state_busy`, `manual_only_policy_not_supported`, `version_backdated`,
+`legal_state_busy`, `version_backdated`, `cap_pending`,
 `device_signature_required`, `license_invalid`, `license_expired`.
 
 Коды и HTTP-статусы совпадают с `docs/03-architecture/overview.md` §6

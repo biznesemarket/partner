@@ -142,7 +142,11 @@ class MCPServer:
         clock: Clock | None = None,
     ):
         self.config = config
-        self.client = client or PartnerClient(config.server_url, config.api_token)
+        self.client = client or PartnerClient(
+            config.server_url, config.api_token, project_id=config.project_id
+        )
+        if client is not None and not client.project_id:
+            client.project_id = config.project_id
         self.session = session or AgentSession(
             config, client=self.client, clock=clock or utc_now
         )
@@ -170,9 +174,17 @@ class MCPServer:
         if method == "tools/list":
             return _ok(request_id, {"tools": TOOLS})
         if method == "tools/call":
-            params = message.get("params") or {}
+            params = message.get("params")
+            if not isinstance(params, dict):
+                return _error(request_id, -32602, "params must be an object")
             name = params.get("name")
-            arguments = params.get("arguments") or {}
+            if not isinstance(name, str):
+                return _error(request_id, -32602, "tool name must be a string")
+            arguments = params.get("arguments")
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                return _error(request_id, -32602, "arguments must be an object")
             tool = next((t for t in TOOLS if t["name"] == name), None)
             if tool is None:
                 return _error(request_id, -32602, f"unknown tool: {name}")
@@ -196,22 +208,38 @@ class MCPServer:
     def _call_tool(self, name: str, arguments: dict) -> dict:
         if name == "partner_start_session":
             self._require_confirm(arguments, "старт сессии")
+            for key in ("task_ref", "branch"):
+                value = arguments.get(key)
+                if value is not None and not isinstance(value, str):
+                    raise MCPToolError(f"{key} должен быть строкой")
+            agent_attached = arguments.get("agent_attached", True)
+            if not isinstance(agent_attached, bool):
+                raise MCPToolError("agent_attached должен быть boolean")
             session_id = self.session.start(
                 task_ref=arguments.get("task_ref"),
                 branch=arguments.get("branch"),
-                agent_attached=bool(arguments.get("agent_attached", True)),
+                agent_attached=agent_attached,
             )
             return self.session.status() | {"session_id": session_id}
 
         if name == "partner_heartbeat":
             if not self.session.session_id:
                 raise MCPToolError("сессия не начата: вызовите partner_start_session")
+            signals = arguments.get("signals") or {}
+            if not isinstance(signals, dict):
+                raise MCPToolError("signals должен быть объектом")
+            idle_sec = arguments.get("idle_sec")
+            if idle_sec is not None:
+                if isinstance(idle_sec, bool) or not isinstance(idle_sec, (int, float)):
+                    raise MCPToolError("idle_sec должен быть числом")
+                if idle_sec < 0:
+                    raise MCPToolError("idle_sec не может быть отрицательным")
             now = self.clock()
             if self._last_heartbeat is not None and now - self._last_heartbeat < MIN_HEARTBEAT_GAP:
                 raise MCPToolError("heartbeat не чаще одного раза в 30 секунд")
             events = self.session.heartbeat(
-                arguments.get("signals") or {},
-                idle_sec=arguments.get("idle_sec"),
+                signals,
+                idle_sec=idle_sec,
                 end_at=now,
             )
             if not events:
@@ -220,9 +248,10 @@ class MCPServer:
             return {"events": events, "pending": len(self.session.buffer)}
 
         if name == "partner_status":
-            data = self.client.get_status(
-                self.config.participant_id, arguments.get("month")
-            )
+            month = arguments.get("month")
+            if month is not None and not isinstance(month, str):
+                raise MCPToolError("month должен быть строкой YYYY-MM")
+            data = self.client.get_status(self.config.participant_id, month)
             return data | {"local": self.session.status()}
 
         if name == "partner_day":
@@ -243,12 +272,17 @@ class MCPServer:
             reason = str(arguments.get("reason") or "")
             if not date or len(reason) < 3:
                 raise MCPToolError("date и reason (>=3 символов) обязательны")
+            interval_ids = arguments.get("interval_ids") or []
+            if not isinstance(interval_ids, list) or not all(
+                isinstance(item, str) for item in interval_ids
+            ):
+                raise MCPToolError("interval_ids должен быть массивом строк")
             return self.client.open_dispute(
                 date,
                 participant_id=self.config.participant_id,
                 opened_by=self.config.participant_id,
                 reason=reason,
-                interval_ids=list(arguments.get("interval_ids") or []),
+                interval_ids=interval_ids,
             )
 
         if name == "partner_inbox":

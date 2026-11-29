@@ -1,10 +1,10 @@
-"""Валидация policy.yaml (POLICY-SCHEMA 1.0) — модуль пакета partner_cli.
+"""Валидация policy.yaml (POLICY-SCHEMA 2.0) — модуль пакета partner_cli.
 
 Используется из репозитория продукта (tools/policy_lint.py) и из
 репозиториев клиентов (repo-pack/workflows/partner-policy-check.yml):
 python -m partner_cli.policy_lint policy.yaml
 
-Проверки: JSON Schema + кросс-полевые (X-01..X-09) + версионные (V-01..V-08).
+Проверки: JSON Schema + кросс-полевые (X-01..X-05) + версионные (V-01..V-08).
 Запуск: python -m partner_cli.policy_lint path/to/policy.yaml [--as-of YYYY-MM-DD]
 """
 import sys
@@ -44,51 +44,69 @@ def parse_dt(s):
         return None
 
 
+def _section(pol: dict, key: str) -> dict:
+    value = pol.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value, default=0.0):
+    """Число для кросс-проверок; битый тип не должен ронять линтер."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def lint(path: str, as_of_arg: str | None = None) -> list[str]:
-    pol = yaml.safe_load(pathlib.Path(path).read_text(encoding="utf-8"))
     errors: list[str] = []
+    try:
+        pol = yaml.safe_load(pathlib.Path(path).read_text(encoding="utf-8"))
+    except OSError as err:
+        return [f"[yaml] не удалось прочитать {path}: {err}"]
+    except yaml.YAMLError as err:
+        return [f"[yaml] {path}: {err}"]
+    if not isinstance(pol, dict):
+        return [f"[schema] (root): ожидается YAML-объект политики, получено {type(pol).__name__}"]
+
     for e in sorted(Draft202012Validator(_load_schema()).iter_errors(pol), key=lambda x: list(x.path)):
         loc = "/".join(map(str, e.path)) or "(root)"
         errors.append(f"[schema] {loc}: {e.message}")
 
-    eco = pol.get("economics", {})
-    tm = pol.get("time", {})
-    vest = pol.get("vesting", {})
-    legal = pol.get("legal", {})
+    tm = _section(pol, "time")
+    legal = _section(pol, "legal")
 
-    if eco.get("pool_pct", 0) + eco.get("founder_floor_pct", 0) > 100:
-        errors.append("[X-01] pool_pct + founder_floor_pct > 100")
-    if tm.get("autonomous_paid_cap_hours", 0) > tm.get("daily_cap_hours", 24):
-        errors.append("[X-02] автономный кап больше дневного")
-    if tm.get("presence_window_sec", 0) <= tm.get("active_window_sec", 0):
-        errors.append("[X-03] presence_window должен быть больше active_window")
-    if tm.get("idle_timeout_sec", 0) < tm.get("active_window_sec", 0):
-        errors.append("[X-04] idle_timeout не может быть меньше active_window")
-    if vest.get("cliff_months", 0) > vest.get("months", 48):
-        errors.append("[X-05] cliff_months > months")
-    mode, rule = tm.get("mode"), vest.get("active_month_rule")
-    if mode == "time_based" and rule not in (None, "paid_hours"):
-        errors.append("[X-06] time_based требует active_month_rule=paid_hours")
-    if mode == "fixed_price" and rule not in (None, "amount"):
-        errors.append("[X-07] fixed_price требует active_month_rule=amount")
+    daily_cap = _number(tm.get("daily_cap_hours"), 16)
+    if daily_cap <= 0 or daily_cap > 16:
+        errors.append("[X-01] daily_cap_hours должен быть в диапазоне (0, 16]")
+    if _number(tm.get("presence_window_sec")) <= _number(tm.get("active_window_sec")):
+        errors.append("[X-02] presence_window должен быть больше active_window")
+    if _number(tm.get("idle_timeout_sec")) < _number(tm.get("active_window_sec")):
+        errors.append("[X-03] idle_timeout не может быть меньше active_window")
     if legal.get("enabled") and not (legal.get("jurisdiction") and legal.get("entity_name")):
-        errors.append("[X-08] legal.enabled требует jurisdiction и entity_name")
-    if eco.get("pool_info_pct", 80) >= eco.get("pool_warn_pct", 90):
-        errors.append("[X-09] pool_info_pct должен быть меньше pool_warn_pct")
+        errors.append("[X-04] legal.enabled требует jurisdiction и entity_name")
+    if legal.get("pdf_enabled") and not legal.get("approved_by_lawyer"):
+        errors.append("[X-05] pdf_enabled требует approved_by_lawyer=true")
 
     as_of = (parse_dt(as_of_arg) if as_of_arg else datetime.now(MSK)) or datetime.now(MSK)
     if as_of.tzinfo is None:
         as_of = as_of.replace(tzinfo=MSK)
     day_start = as_of.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    for kind, current in (("rate", eco.get("rate_rub_per_hour")),
-                          ("valuation", eco.get("valuation_rub"))):
-        entries = pol.get("versions", {}).get(kind, [])
+    versions = _section(pol, "versions")
+    for kind, current in (("rate", _section(pol, "economics").get("rate_rub_per_hour")),
+                          ("valuation", _section(pol, "economics").get("valuation_rub"))):
+        entries = versions.get(kind) or []
+        if not isinstance(entries, list):
+            errors.append(f"[V-01] versions.{kind} должен быть списком")
+            continue
         if not entries:
             errors.append(f"[V-01] versions.{kind} пуст")
             continue
         prev, active = None, None
         for i, en in enumerate(entries):
+            if not isinstance(en, dict):
+                errors.append(f"[V-06] versions.{kind}[{i}]: ожидается объект")
+                continue
             dt = parse_dt(en.get("effective_from"))
             if not dt:
                 errors.append(f"[V-06] versions.{kind}[{i}]: effective_from не разобран")
@@ -98,7 +116,7 @@ def lint(path: str, as_of_arg: str | None = None) -> list[str]:
             if prev and dt <= prev:
                 errors.append(f"[V-02] versions.{kind}[{i}]: effective_from не возрастает")
             prev = dt
-            if en.get("value", 0) <= 0:
+            if _number(en.get("value")) <= 0:
                 errors.append(f"[V-03] versions.{kind}[{i}]: value <= 0")
             if len(str(en.get("reason", ""))) < 5:
                 errors.append(f"[V-06] versions.{kind}[{i}]: reason короче 5 символов")
@@ -110,7 +128,13 @@ def lint(path: str, as_of_arg: str | None = None) -> list[str]:
                 errors.append(f"[V-04] versions.{kind}[{i}]: дата в прошлом — заднее число запрещено")
             if dt <= as_of:
                 active = en
-        if active and current is not None and abs(float(active["value"]) - float(current)) > 0.001:
+        active_value = _number(active.get("value"), None) if active else None
+        current_value = _number(current, None)
+        if (
+            active_value is not None
+            and current_value is not None
+            and abs(active_value - current_value) > 0.001
+        ):
             code = "V-07" if kind == "rate" else "V-08"
             errors.append(f"[{code}] economics.{kind} ({current}) != активная версия ({active['value']})")
     return errors

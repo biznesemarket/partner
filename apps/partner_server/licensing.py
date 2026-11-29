@@ -104,6 +104,13 @@ def current_state(settings: Settings, today: date | None = None) -> LicenseState
                 detail="PARTNER_LICENSE_REQUIRED=1, но ключ не задан",
             )
         return LicenseState(state="demo", detail="ключ не задан — demo-режим")
+    if not settings.license_secret:
+        # HMAC с пустым секретом может подделать любой, кто знает формат
+        # ключа; это ошибка конфигурации, а не действующая лицензия.
+        return LicenseState(
+            state="invalid",
+            detail="PARTNER_LICENSE_SECRET не задан при заданном ключе",
+        )
     try:
         parsed = _parse(settings.license_key, settings.license_secret)
     except LicenseError as err:

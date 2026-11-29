@@ -74,13 +74,14 @@ init → session.start → heartbeat (30 c) → session.pause/stop → flush →
 
 ```text
 X-Partner-Device: dev-...
-X-Partner-Sign: HMAC-SHA256(secret, event_id|session_id|seq|start_utc|end_utc)
+X-Partner-Sign: Ed25519(private_key, event_id|session_id|seq|start_utc|end_utc)
 ```
 
 Каноническая строка подписи задана один раз в
 `apps/partner_cli/signing.py::canonical_heartbeat_line` и используется
-и сервером, и китом. Секрет устройства выдается один раз при регистрации
-(`POST /v1/devices`) и не попадает в git.
+и сервером, и китом. Устройство генерирует пару Ed25519: приватный ключ
+остается у агента (файл 0600), сервер получает только публичный ключ
+(`POST /v1/devices`). HMAC-секрет в БД не хранится.
 
 ## 5. MCP-инструменты
 
@@ -100,8 +101,8 @@ MCP-сервер не получает доступ к коду клиента �
 ## 6. Приватность и безопасность
 
 - В git и на сервер не уходят фрагменты кода, промпты и содержимое файлов.
-- Токен API и секрет устройства хранятся в защищенном хранилище ОС
-  (keyring) или файле с правами 0600; в репозиторий не попадают.
+- Токен API хранится в защищенном хранилище ОС (keyring) или файле 0600.
+  Приватный ключ устройства — отдельный файл 0600; в репозиторий не попадает.
 - Ротация устройства: новое устройство + отзыв старого
   (`POST /v1/devices/{id}/revoke`).
 - При `PARTNER_REQUIRE_DEVICE_SIGN=1` неподписанный heartbeat отклоняется.
@@ -116,10 +117,10 @@ MCP-сервер не получает доступ к коду клиента �
 - [x] Офлайн-буфер отправляет события в порядке `seq` после восстановления
   (`test_offline_buffer_replays_in_seq_order`).
 - [x] Подпись устройства: валидная принята, поддельная → 403 + аудит
-  (`test_wrong_device_secret_rejected` + серверные `tests/test_devices.py`).
+  (`test_wrong_device_key_rejected` + серверные `tests/test_devices.py`).
 - [x] Параллельные сессии одного участника не суммируются (union на сервере,
   T-04).
-- [x] Автономный ночной прогон упирается в кап 2,0 оплач. ч (T-02).
+- [x] Автономный ночной прогон оплачивается по единой ставке и помечается\n  флагом `night_autonomous_spike` (S-02).
 - [x] Кит не отправляет код, промпты и персональные данные
   (`test_classification_and_signal_whitelist`: белый список сигналов).
 
@@ -134,7 +135,7 @@ partner-agent stop | flush | status | day 2026-11-12
 partner-agent mcp                 # MCP stdio для ИИ-агента
 ```
 
-- Конфиг: `~/.config/partner/agent.yaml` (0600); секрет устройства — там же.
+- Конфиг: `~/.config/partner/agent.yaml` (0600); приватный ключ —\n  `~/.config/partner/device_ed25519.key` (0600), не в YAML.
 - Офлайн-буфер: `agent-buffer.jsonl` рядом с конфигом; состояние сессии —
   `agent-buffer.jsonl.state`. События не удаляются до успешной отправки;
   ретенция — до ручной очистки, длительный офлайн упирается в `grace_hours`

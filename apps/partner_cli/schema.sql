@@ -97,6 +97,12 @@ CREATE TABLE IF NOT EXISTS day_records (
     amount_cents      INTEGER NOT NULL,
     cash_cents        INTEGER NOT NULL DEFAULT 0,
     equity_cents      INTEGER NOT NULL DEFAULT 0,
+    rate_cents        INTEGER NOT NULL DEFAULT 0,  -- ставка дня, коп./ч
+    valuation_rub     INTEGER NOT NULL DEFAULT 0,  -- оценка на дату закрытия
+    share             TEXT NOT NULL DEFAULT '0',   -- доля дня (доля единицы)
+    vmax_rub          INTEGER NOT NULL DEFAULT 0,  -- максимум оценки с даты дня
+    pending_share     TEXT NOT NULL DEFAULT '0',   -- не поместилось в 100%
+    cap_unmet         TEXT NOT NULL DEFAULT '0',   -- нехватка из-за порога
     share_bp          TEXT NOT NULL,        -- Decimal как TEXT (никаких float)
     rate_version      INTEGER NOT NULL,
     valuation_version INTEGER NOT NULL,
@@ -109,6 +115,7 @@ CREATE TABLE IF NOT EXISTS adjustments (
     adjustment_id TEXT PRIMARY KEY,
     day_id        TEXT NOT NULL REFERENCES day_records(day_id),
     delta_cents   INTEGER NOT NULL,
+    delta_share   TEXT NOT NULL DEFAULT '0',
     reason        TEXT NOT NULL,
     approved_by   TEXT NOT NULL,
     created_at    TEXT NOT NULL
@@ -128,4 +135,50 @@ CREATE TABLE IF NOT EXISTS snapshots (
     sha256      TEXT NOT NULL,               -- SHA-256 входных дневных записей
     git_ref     TEXT,                        -- якорь в git (commit/tag)
     created_at  TEXT NOT NULL
+);
+
+-- ADR-0027: проектные ставки и оценки, доля дня и лимит 100%.
+CREATE TABLE IF NOT EXISTS project_rates (
+    project_id     TEXT NOT NULL REFERENCES projects(project_id),
+    effective_from TEXT NOT NULL,
+    value_cents    INTEGER NOT NULL CHECK (value_cents > 0),
+    reason         TEXT NOT NULL,
+    approved_by    TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY (project_id, effective_from)
+);
+
+CREATE TABLE IF NOT EXISTS participant_rates (
+    project_id     TEXT NOT NULL REFERENCES projects(project_id),
+    participant_id TEXT NOT NULL REFERENCES participants(participant_id),
+    effective_from TEXT NOT NULL,
+    value_cents    INTEGER NOT NULL CHECK (value_cents > 0),
+    reason         TEXT NOT NULL,
+    approved_by    TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY (project_id, participant_id, effective_from)
+);
+
+CREATE TABLE IF NOT EXISTS project_valuations (
+    project_id     TEXT NOT NULL REFERENCES projects(project_id),
+    effective_from TEXT NOT NULL,
+    value_rub      INTEGER NOT NULL CHECK (value_rub > 0),
+    reason         TEXT NOT NULL,
+    approved_by    TEXT NOT NULL,
+    adr_ref        TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY (project_id, effective_from)
+);
+
+CREATE TABLE IF NOT EXISTS equity_adjustments (
+    adjustment_id   TEXT PRIMARY KEY,
+    project_id      TEXT NOT NULL REFERENCES projects(project_id),
+    participant_id  TEXT NOT NULL REFERENCES participants(participant_id),
+    date            TEXT NOT NULL,
+    valuation_rub   INTEGER NOT NULL,
+    requested_share TEXT NOT NULL,
+    allocated_share TEXT NOT NULL,
+    unmet_share     TEXT NOT NULL,
+    reason          TEXT NOT NULL,
+    created_at      TEXT NOT NULL
 );

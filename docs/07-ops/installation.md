@@ -39,6 +39,10 @@ docker compose -f deploy/docker-compose.yml ps   # migrate = Exit 0, server = he
 вебхуки возвращают 503. URL вебхука: `https://<host>/v1/connectors/github/webhook`
 (аналогично `forgejo`/`gitea`).
 
+Время приема heartbeat всегда серверное. `PARTNER_TRUST_CLIENT_RECEIVED_AT=1`
+разрешает доверять клиентскому `received_at_utc` — только для тестовых
+стендов; в production оставляйте `0`, иначе обходится `late_rejected`.
+
 Мультитенантность v1.2: `PARTNER_TENANT_TOKENS` — JSON-карта
 `{"<token>": "<tenant_id>"}` (или `{"<token>": {"tenant_id": "...",
 "role": "director", "participant_id": "..."}}`). Токен из карты видит только
@@ -57,7 +61,8 @@ docker compose -f deploy/docker-compose.yml ps   # migrate = Exit 0, server = he
 
 ```bash
 curl -fsS http://localhost:8080/healthz     # {"status":"ok"}
-curl -fsS http://localhost:8080/v1/metrics  # метрики (§6)
+curl -fsS -H "Authorization: Bearer $PARTNER_METRICS_TOKEN" \
+  http://localhost:8080/v1/metrics            # метрики (§6)
 docker compose logs server | grep dayclose  # планировщик закрытия дня
 ```
 
@@ -90,7 +95,10 @@ Participant-токен видит только свои данные и не о�
    --version latest --download dist-release` (токен не нужен). Для
    приватного зеркала с API URL asset задайте `--token`/`GH_TOKEN`
    (fine-grained PAT, Contents: Read-only).
-3. **Локальная разработка продукта**: `pip install -e ".[dev,server]"`.
+3. **Локальная разработка продукта**:
+   `pip install --constraint constraints.txt -e ".[dev,server]"`.
+   `constraints.txt` фиксирует версии runtime/test/audit-зависимостей
+   (Python 3.11, как в CI); Dockerfile использует тот же файл.
 
 ```bash
 partner init                  # мастер настройки (docs/00-start/quickstart.md)
@@ -139,12 +147,22 @@ CI клиента (`repo-pack/workflows/partner-policy-check.yml`) берет п
 |---|---|---|
 | PostgreSQL | сервис `backup`: pg_dump -Fc + проверка дампа | ежедневно, `PARTNER_BACKUP_AT` (02:00) |
 | policy.yaml и AGENTS.md | сам репозиторий проекта | при каждом коммите |
-| legal.yaml (состояние юрмодуля) | администратор (не в git, legal-module.md §6) | при изменении |
+| legal.yaml (состояние юрмодуля) | сервис `backup`: gzip-копия `partner_<stamp>.legal.yaml.gz` + проверка | ежедневно вместе с дампом |
+| PDF юрмодуля (`PARTNER_LEGAL_DOCS_DIR`) | файловый backup каталога (rsync/S3) | ежедневно, если модуль включен |
 | git-якоря (ledger/) | сам git | при каждом якоре |
 | Ключи и лицензия | менеджер секретов клиента | при изменении |
 
 Хранение: `PARTNER_BACKUP_KEEP_DAYS` дней (дефолт 14); каждый дамп
-проверяется сразу после снятия (`gzip -t` + `pg_restore --list`).
+проверяется сразу после снятия (`gzip -t` + `pg_restore --list`), копия
+`legal.yaml` — `gzip -t`. Если юридический модуль не активирован, файла
+нет и шаг пропускается с записью в `backup.log`.
+
+Юридические PDF: `PARTNER_LEGAL_DOCS_DIR` (дефолт `data/legal-docs`),
+шрифт — `PARTNER_PDF_FONT`/`PARTNER_PDF_FONT_BOLD` (иначе DejaVu/Arial/
+Liberation). Email: `PARTNER_SMTP_HOST`, `PARTNER_SMTP_PORT`,
+`PARTNER_SMTP_FROM`, `PARTNER_SMTP_USER/PASSWORD`, `PARTNER_SMTP_STARTTLS=1`.
+Без SMTP документ создается, письмо остается `pending` и уходит при
+следующем `retry_pending`.
 
 **Офсайт-копия обязательна** (замена ADR-0013, ADR-0020 §3): минимум одна
 копия дампов вне сервера. Способ фиксирует клиент (S3-совместимое
@@ -158,12 +176,21 @@ docker compose exec backup /srv/scripts/restore_check.sh  # репетиция (
 ```
 
 Репетиция восстановления выполняется после установки, ежеквартально и
-входит в upgrade.sh перед каждой миграцией.
+входит в upgrade.sh перед каждой миграцией. Восстановление `legal.yaml`
+из архива (на хосте, до запуска сервера):
+
+```bash
+gunzip -c deploy/backups/partner_<stamp>.legal.yaml.gz > deploy/legal/legal.yaml
+```
 
 ## 6. Мониторинг (M8.4)
 
 Метрики отдаются на `GET /v1/metrics` (формат Prometheus text, без
-персональных данных — только агрегаты; скрейп каждые 60 с без токена).
+персональных данных — только агрегаты; скрейп каждые 60 с). Доступ —
+по Bearer-токену `PARTNER_METRICS_TOKEN` (least privilege; если не задан,
+принимается `PARTNER_API_TOKEN`). Если настроены только tenant-токены и
+`PARTNER_METRICS_TOKEN` пуст, метрики закрыты (503): глобальные агрегаты
+не должны быть видны tenant. В demo-режиме без токенов маршрут открыт.
 
 | Метрика | Норма | Алерт (runbook §3) |
 |---|---|---|

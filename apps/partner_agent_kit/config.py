@@ -47,7 +47,8 @@ class AgentConfig:
     task_ref: str | None = None
     branch: str | None = None
     device_id: str | None = None
-    device_secret: str | None = field(default=None, repr=False)
+    device_private_key: str | None = field(default=None, repr=False)
+    device_private_key_path: str | None = None
     buffer_path: str | None = None
     signals_path: str | None = None
 
@@ -58,6 +59,11 @@ class AgentConfig:
     def resolved_signals_path(self) -> pathlib.Path:
         path = pathlib.Path(self.signals_path) if self.signals_path else default_signals_path()
         return path.expanduser()
+
+    def resolved_private_key_path(self) -> pathlib.Path:
+        if self.device_private_key_path:
+            return pathlib.Path(self.device_private_key_path).expanduser()
+        return default_private_key_path()
 
     def validate(self) -> None:
         if not self.server_url:
@@ -73,8 +79,8 @@ class AgentConfig:
         data = asdict(self)
         if data.get("api_token"):
             data["api_token"] = "***"
-        if data.get("device_secret"):
-            data["device_secret"] = "***"
+        if data.get("device_private_key"):
+            data["device_private_key"] = "***"
         return data
 
 
@@ -108,6 +114,7 @@ def load_config(path: pathlib.Path | None = None) -> AgentConfig:
         if isinstance(loaded, dict):
             raw = loaded
     device = raw.get("device") if isinstance(raw.get("device"), dict) else {}
+    key_path = device.get("private_key_path") or None
     cfg = AgentConfig(
         server_url=str(raw.get("server_url") or AgentConfig.server_url),
         api_token=str(raw.get("api_token") or ""),
@@ -119,7 +126,7 @@ def load_config(path: pathlib.Path | None = None) -> AgentConfig:
         task_ref=raw.get("task_ref") or None,
         branch=raw.get("branch") or None,
         device_id=device.get("device_id") or None,
-        device_secret=device.get("secret") or None,
+        device_private_key_path=key_path,
         buffer_path=raw.get("buffer_path") or None,
         signals_path=raw.get("signals_path") or None,
     )
@@ -133,9 +140,15 @@ def load_config(path: pathlib.Path | None = None) -> AgentConfig:
     cfg.task_ref = _env_opt("PARTNER_AGENT_TASK", cfg.task_ref)
     cfg.branch = _env_opt("PARTNER_AGENT_BRANCH", cfg.branch)
     cfg.device_id = _env_opt("PARTNER_AGENT_DEVICE_ID", cfg.device_id)
-    cfg.device_secret = _env_opt("PARTNER_AGENT_DEVICE_SECRET", cfg.device_secret)
+    cfg.device_private_key_path = _env_opt(
+        "PARTNER_AGENT_DEVICE_KEY", cfg.device_private_key_path
+    )
     cfg.buffer_path = _env_opt("PARTNER_AGENT_BUFFER", cfg.buffer_path)
     cfg.signals_path = _env_opt("PARTNER_AGENT_SIGNALS", cfg.signals_path)
+    # Приватный ключ читается из файла 0600, а не из YAML.
+    from partner_cli.signing import read_private_key
+
+    cfg.device_private_key = read_private_key(cfg.resolved_private_key_path())
     return cfg
 
 
@@ -145,6 +158,11 @@ def save_config(cfg: AgentConfig, path: pathlib.Path | None = None) -> pathlib.P
 
     target = (path or default_config_path()).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
+    key_path = cfg.resolved_private_key_path()
+    if cfg.device_private_key:
+        from partner_cli.signing import write_private_key
+
+        write_private_key(key_path, cfg.device_private_key)
     payload = {
         "server_url": cfg.server_url,
         "api_token": cfg.api_token,
@@ -159,7 +177,7 @@ def save_config(cfg: AgentConfig, path: pathlib.Path | None = None) -> pathlib.P
         "signals_path": cfg.signals_path,
         "device": {
             "device_id": cfg.device_id,
-            "secret": cfg.device_secret,
+            "private_key_path": str(key_path),
         },
     }
     text = yaml.safe_dump(payload, allow_unicode=True, sort_keys=True)
@@ -175,3 +193,8 @@ def save_config(cfg: AgentConfig, path: pathlib.Path | None = None) -> pathlib.P
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
     return target
+
+
+def default_private_key_path() -> pathlib.Path:
+    env = os.getenv("PARTNER_AGENT_DEVICE_KEY")
+    return pathlib.Path(env) if env else _home_config_dir() / "device_ed25519.key"

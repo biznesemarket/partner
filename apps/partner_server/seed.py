@@ -17,10 +17,8 @@ from .db import Base, make_engine, make_sessionmaker
 DEFAULT_POLICY = {
     "rate_rub_per_hour": 500,
     "valuation_rub": 10_000_000,
-    "daily_cap_hours": 12.0,
-    "autonomous_paid_cap_hours": 2.0,
-    "k_supervised": 1.0,
-    "k_autonomous": 0.2,
+    "daily_cap_hours": 16.0,
+    "cash_share_pct": 0.0,
 }
 
 
@@ -74,6 +72,29 @@ def seed(
                 value_cents=50_000,
                 reason="seed",
                 approved_by="director",
+            )
+        )
+    if sess.get(models.ProjectRate, (project_id, "2026-10-01")) is None:
+        sess.add(
+            models.ProjectRate(
+                project_id=project_id,
+                effective_from="2026-10-01",
+                value_cents=50_000,
+                reason="seed",
+                approved_by="director",
+                created_at="2026-10-01T00:00:00+00:00",
+            )
+        )
+    if sess.get(models.ProjectValuation, (project_id, "2026-10-01")) is None:
+        sess.add(
+            models.ProjectValuation(
+                project_id=project_id,
+                effective_from="2026-10-01",
+                value_rub=10_000_000,
+                reason="seed",
+                approved_by="director",
+                adr_ref="ADR-0027",
+                created_at="2026-10-01T00:00:00+00:00",
             )
         )
     if sess.get(models.Session, session_id) is None:

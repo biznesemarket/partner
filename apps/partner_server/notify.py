@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import pathlib
 import smtplib
 import urllib.request
 import uuid
@@ -50,6 +51,8 @@ def queue(
     text: str | None = None,
     tenant_id: str | None = None,
     project_id: str | None = None,
+    attachment_path: str | None = None,
+    attachment_name: str | None = None,
 ) -> str:
     """Поставить уведомление в очередь (status=pending). Возвращает id."""
     notification_id = f"ntf-{uuid.uuid4().hex[:12]}"
@@ -63,6 +66,8 @@ def queue(
             status=PENDING,
             payload_json=payload,
             text=text,
+            attachment_path=attachment_path,
+            attachment_name=attachment_name,
             created_at=_now(),
         )
     )
@@ -104,7 +109,7 @@ def _send_agent_chat(sess: Session, n: models.Notification) -> None:
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=settings.notify_timeout) as resp:
         if resp.status >= 300:
             raise RuntimeError(f"agent_chat вернул {resp.status}")
 
@@ -117,8 +122,22 @@ def _send_email(sess: Session, n: models.Notification) -> None:
     msg["To"] = settings.smtp_to or n.recipient
     msg["Subject"] = f"Партнер: {n.kind} для {n.recipient}"
     msg.set_content(n.text or json.dumps(n.payload_json, ensure_ascii=False))
-    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as smtp:
-        smtp.starttls()
+    if n.attachment_path:
+        try:
+            data = pathlib.Path(n.attachment_path).read_bytes()
+        except OSError as err:
+            raise RuntimeError(f"вложение недоступно: {err}") from err
+        name = n.attachment_name or pathlib.Path(n.attachment_path).name
+        msg.add_attachment(
+            data, maintype="application", subtype="pdf", filename=name
+        )
+    with smtplib.SMTP(
+        settings.smtp_host, settings.smtp_port, timeout=settings.notify_timeout
+    ) as smtp:
+        if settings.smtp_starttls:
+            smtp.starttls()
+        if settings.smtp_user:
+            smtp.login(settings.smtp_user, settings.smtp_password)
         smtp.send_message(msg)
 
 
@@ -140,7 +159,7 @@ def _send_webhook(sess: Session, n: models.Notification) -> None:
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=settings.notify_timeout) as resp:
         if resp.status >= 300:
             raise RuntimeError(f"webhook вернул {resp.status}")
 
@@ -162,15 +181,22 @@ def _channel_configured(channel: str) -> bool:
     return False
 
 
-def deliver(sess: Session, n: models.Notification) -> bool:
+def deliver(
+    sess: Session,
+    n: models.Notification,
+    *,
+    channels: tuple[str, ...] | None = None,
+) -> bool:
     """Одна попытка доставки по цепочке каналов. True — доставлено.
 
     Не настроенный канал пропускается; ошибка активного канала учитывается
     в attempts/last_error. Исчерпание попыток → failed.
+    `channels` позволяет принудительно выбрать канал (например, email
+    для юридического PDF, минуя agent_chat).
     """
     n.attempts = (n.attempts or 0) + 1
     error: str | None = None
-    for channel in settings.notify_channels:
+    for channel in channels or settings.notify_channels:
         if not _channel_configured(channel):
             continue
         try:
@@ -191,13 +217,24 @@ def deliver(sess: Session, n: models.Notification) -> bool:
     return False
 
 
-def retry_pending(sess: Session) -> dict:
-    """Повтор недоставленных уведомлений (вызывается планировщиком и при старте)."""
-    rows = sess.scalars(
-        select(models.Notification)
-        .where(models.Notification.status == PENDING)
-        .order_by(models.Notification.created_at)
-    ).all()
+def retry_pending(
+    sess: Session,
+    *,
+    tenant_id: str | None = None,
+    project_id: str | None = None,
+) -> dict:
+    """Повтор недоставленных уведомлений (вызывается планировщиком и при старте).
+
+    tenant_id/project_id сужают область: планировщик вызывает функцию для
+    каждого проекта, и без фильтра одно и то же уведомление получало бы
+    notify_max_attempts неудачных попыток за один цикл по всем проектам.
+    """
+    stmt = select(models.Notification).where(models.Notification.status == PENDING)
+    if tenant_id:
+        stmt = stmt.where(models.Notification.tenant_id == tenant_id)
+    if project_id:
+        stmt = stmt.where(models.Notification.project_id == project_id)
+    rows = sess.scalars(stmt.order_by(models.Notification.created_at)).all()
     sent = 0
     for n in rows:
         if deliver(sess, n):
@@ -207,15 +244,14 @@ def retry_pending(sess: Session) -> dict:
 
 def on_day_closed(
     sess: Session, project: models.Project, participant_id: str, date_iso: str, text: str, payload: dict
-) -> str | None:
-    """Хук после закрытия дня: дайджест дня в очередь (M6.1).
+) -> str:
+    """Хук после закрытия дня: дайджест дня только в очередь (M6.1).
 
-    Импортируется локально из service.close_day — здесь цикла нет.
-    Доставка выполняется сразу; при недоставке уведомление остается в
-    очереди и подхватывается retry_pending.
+    SMTP/webhook не вызываются в пути закрытия дня: сетевой канал не должен
+    задерживать фиксацию начисления. Доставку выполняет retry_pending —
+    фоновой задачей API, планировщиком или при старте сервера.
     """
-
-    notification_id = queue(
+    return queue(
         sess,
         kind="day_digest",
         recipient=participant_id,
@@ -224,9 +260,6 @@ def on_day_closed(
         tenant_id=project.tenant_id,
         project_id=project.project_id,
     )
-    n = sess.get(models.Notification, notification_id)
-    deliver(sess, n)
-    return notification_id
 
 
 def dispatch_monthly(sess: Session, project: models.Project, month: str) -> list[str]:
@@ -245,7 +278,19 @@ def dispatch_monthly(sess: Session, project: models.Project, month: str) -> list
             )
         }
     )
+    existing = {
+        (n.recipient, (n.payload_json or {}).get("month"))
+        for n in sess.scalars(
+            select(models.Notification)
+            .where(models.Notification.kind == "month_digest")
+            .where(models.Notification.project_id == project.project_id)
+        ).all()
+    }
     for pid in participant_ids:
+        # Планировщик может проснуться несколько раз 1-го числа (несколько
+        # проектов/поясов, рестарт): месячный дайджест за месяц — один раз.
+        if (pid, month) in existing:
+            continue
         try:
             md = digest.month_digest(sess, project, pid, month)
         except digest.DigestError:

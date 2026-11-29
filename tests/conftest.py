@@ -61,11 +61,23 @@ def factory(tmp_path):
                 params_json={
                     "rate_rub_per_hour": 500,
                     "valuation_rub": 10_000_000,
-                    "daily_cap_hours": 12.0,
-                    "autonomous_paid_cap_hours": 2.0,
-                    "k_supervised": 1.0,
-                    "k_autonomous": 0.2,
+                    "daily_cap_hours": 16.0,
+                    "cash_share_pct": 0.0,
                 },
+            )
+        )
+        s.add(
+            models.ProjectRate(
+                project_id="partner", effective_from="2026-10-01",
+                value_cents=50_000, reason="старт", approved_by="директор",
+                created_at="2026-10-01T00:00:00+00:00",
+            )
+        )
+        s.add(
+            models.ProjectValuation(
+                project_id="partner", effective_from="2026-10-01",
+                value_rub=10_000_000, reason="старт", approved_by="директор",
+                adr_ref="ADR-0027", created_at="2026-10-01T00:00:00+00:00",
             )
         )
         s.add(
@@ -79,7 +91,7 @@ def factory(tmp_path):
 
 
 @pytest.fixture()
-def client(factory):
+def client(factory, tmp_path):
     from partner_server.config import settings
 
     def override_get_db():
@@ -93,10 +105,18 @@ def client(factory):
     # Lifespan (catch-up/retry) не должен трогать локальную data/*.db:
     # направляем его на тестовую БД той же фикстуры.
     old_db_url = settings.db_url
+    old_trust = settings.trust_client_received_at
+    old_legal_docs = settings.legal_docs_dir
     object.__setattr__(settings, "db_url", str(factory.kw["bind"].url))
+    # Тесты управляют временем приема через received_at_utc (детерминированные
+    # даты 2026-11-12); production по умолчанию это поле игнорирует.
+    object.__setattr__(settings, "trust_client_received_at", True)
+    object.__setattr__(settings, "legal_docs_dir", str(tmp_path / "legal-docs"))
     try:
         with TestClient(app) as test_client:  # lifespan: catch-up
             yield test_client
     finally:
         object.__setattr__(settings, "db_url", old_db_url)
+        object.__setattr__(settings, "trust_client_received_at", old_trust)
+        object.__setattr__(settings, "legal_docs_dir", old_legal_docs)
         app.dependency_overrides.pop(get_db, None)

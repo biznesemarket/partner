@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from partner_cli.branching import task_key, task_ref_from_branch
@@ -478,7 +479,15 @@ def ingest_event(
         )
         created += 1
     linked = link_sessions(db, project, facts)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Параллельная доставка того же delivery_id: победитель уже записал
+        # событие, повтор отвечает duplicate (коннекторы требуют идемпотентности).
+        db.rollback()
+        if db.get(models.ConnectorEvent, delivery_id) is None:
+            raise
+        return {"status": "duplicate", "delivery_id": delivery_id}
     audit.record(
         db,
         actor=f"connector:{forge}",

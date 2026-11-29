@@ -75,13 +75,13 @@ def test_duplicate_seq_logs_incident(client):
 
 
 def test_night_autonomous_spike_flagged_but_capped(client):
-    """Утро 00–06 (6 ч) + вечер 22–24 (2 ч) = 8 ч автономии за ночь → флаг; ≤ 1 000 ₽."""
+    """Утро 00–06 (6 ч) + вечер 22–24 (2 ч) = 8 ч автономии за ночь → флаг; 4 000 ₽."""
     client.post("/v1/heartbeats", json=_hb("ns1a", "autonomous_agent", 0, 6, 0))
     client.post("/v1/heartbeats", json=_hb("ns1b", "autonomous_agent", 22, 24, 1))
     day = client.get("/v1/days/2026-11-12", params={"participant_id": "dev1"}).json()
     assert "night_autonomous_spike" in day["flags"]
-    # k_autonomous 0,2: 8 ч → 1,6 оплач. ч × 500 ₽ = 800 ₽ (ночь не может дать больше)
-    assert day["amount_cents"] == 80_000
+    # ADR-0027: автономный агент оплачивается полностью, флаг не меняет сумму.
+    assert day["amount_cents"] == 400_000
 
 
 def test_no_night_flag_under_threshold(client):
@@ -89,7 +89,7 @@ def test_no_night_flag_under_threshold(client):
     client.post("/v1/heartbeats", json=_hb("ns2", "autonomous_agent", 0, 6, 0))
     day = client.get("/v1/days/2026-11-12", params={"participant_id": "dev1"}).json()
     assert "night_autonomous_spike" not in day["flags"]
-    assert day["amount_cents"] == 60_000  # 1,2 оплач. ч × 500 ₽
+    assert day["amount_cents"] == 300_000  # 6 ч × 500 ₽
 
 
 # ---------- T-2: синтетический ввод ----------
@@ -286,10 +286,11 @@ def test_policy_version_bump_recorded_in_audit(client):
     assert entries[0]["actor"] == "директор"
     assert entries[0]["meta"]["version"] == 2
 
-    # новая политика действует для расчета: ставка 600 → T-01-день стал бы 3 960 ₽
+    # Ставка проекта задается отдельной версией project_rates (ADR-0027),
+    # поэтому новая политика не меняет уже заданную ставку проекта.
     client.post("/v1/heartbeats", json=_hb("np1", "active_human", 10, 12, 0))
     day = client.get("/v1/days/2026-11-12", params={"participant_id": "dev1"}).json()
-    assert day["amount_cents"] == 120_000  # 2 ч × 600 ₽
+    assert day["amount_cents"] == 100_000  # 2 ч × 500 ₽
     assert day["policy_version"] == 2
 
 

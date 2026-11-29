@@ -27,7 +27,7 @@ Runbook — инструкции для человека на дежурстве
 | Проверка | Команда / источник | Норма |
 |---|---|---|
 | Живость сервера | `curl http://…/healthz` | `{"status":"ok"}` |
-| Метрики | `curl http://…/v1/metrics` | см. §3 |
+| Метрики | `curl -H "Authorization: Bearer $PARTNER_METRICS_TOKEN" http://…/v1/metrics` | см. §3 |
 | Планировщик | `docker compose logs server | grep dayclose` | закрытие после 00:00 пояса |
 | Очередь доставки | метрика `partner_digest_pending` | 0 к 10:00 пояса |
 | Свежесть бэкапа | `ls -lt deploy/backups/` | дамп младше 26 ч |
@@ -43,7 +43,19 @@ Runbook — инструкции для человека на дежурстве
 | `partner_digest_pending` | очередь доставки | > 0 после digest_hour+15м | §4.3 |
 | `partner_disputes_open` | открытые споры | информационная | директору |
 
-Скрейп Prometheus: job `partner`, интервал 60 s; алерты — по таблице выше
+Скрейп Prometheus: job `partner`, интервал 60 s, Bearer
+`PARTNER_METRICS_TOKEN` (если отдельный токен не задан — `PARTNER_API_TOKEN`);
+алерты — по таблице выше
+
+```yaml
+scrape_configs:
+  - job_name: partner
+    scrape_interval: 60s
+    authorization:
+      credentials: <PARTNER_METRICS_TOKEN>
+    static_configs:
+      - targets: ["partner.example:8080"]
+```
 (пример rules — в §6.2).
 
 ## 4. Типовые сбои и действия
@@ -74,10 +86,16 @@ Runbook — инструкции для человека на дежурстве
    `PARTNER_AGENT_CHAT_URL`/`PARTNER_AGENT_CHAT_TOKEN` (адаптер чата агента).
    Агент может забрать очередь через MCP `partner_inbox`.
 3. Webhook: проверить `PARTNER_WEBHOOK_URL` доступность (curl с хоста).
-   SMTP: `PARTNER_SMTP_HOST/PORT/FROM/TO`, попытки — 3 (attempts),
+   SMTP: `PARTNER_SMTP_HOST/PORT/FROM/TO` + AUTH
+   `PARTNER_SMTP_USER/PASSWORD` (оба обязательны в production) и
+   `PARTNER_SMTP_STARTTLS` (0 — только local relay). Попытки — 3 (attempts),
    после чего `failed`; повтор — `docker compose restart server`
-   (retry_pending выполняется при старте).
+   (retry_pending выполняется при старте). Таймаут доставки —
+   `PARTNER_NOTIFY_TIMEOUT` (10 с).
 4. Доставка не влияет на расчеты: дайджест — витрина (ADR-0018).
+   При закрытии дня уведомление только ставится в очередь; API доставляет
+   его фоновой задачей после ответа, планировщик/старт — через
+   `retry_pending`. Закрытие дня не ждет SMTP/webhook.
 
 ### 4.4 Спор о дне
 
@@ -98,12 +116,15 @@ disputes.expire_overdue) — в дайджесте дня он был помеч
 2. Поднять инфраструктуру на чистой VM по installation.md §2.
 3. Взять последний дамп: локальный (`deploy/backups/`) и офсайт-копию
    (ADR-0020 §3) — взять **самый свежий из двух площадок**.
-4. Восстановить: `gunzip -c <дамп> | docker compose exec -T db pg_restore -d partner --no-owner --exit-on-error`.
-5. Проверить: `docker compose exec backup /srv/scripts/restore_check.sh <дамп>`.
-6. `docker compose up -d server` — догоняющее закрытие восстановит дни
+4. Восстановить БД: `gunzip -c <дамп> | docker compose exec -T db pg_restore -d partner --no-owner --exit-on-error`.
+5. Восстановить состояние юрмодуля из `partner_<stamp>.legal.yaml.gz`
+   (если архив есть): `gunzip -c <архив> > deploy/legal/legal.yaml`.
+6. Проверить: `docker compose exec backup /srv/scripts/restore_check.sh <дамп>`
+   (проверяет также читаемость `legal.yaml`).
+7. `docker compose up -d server` — догоняющее закрытие восстановит дни
    из heartbeats, попавших в дамп; дни после дампа — из повторной
    отправки агентами (grace_hours).
-7. Сверить месячные снапшоты M7 с git-якорями и пакетом юристу
+8. Сверить месячные снапшоты M7 с git-якорями и пакетом юристу
    (`GET /v1/legal`, `partner export-legal`).
 
 Ориентир: RPO ≤ 24 ч, RTO ≤ 30 мин (ADR-0020).
@@ -130,9 +151,10 @@ healthz). Прямой `docker compose pull && up -d` без бэкапа зап
 docker compose exec backup /srv/scripts/restore_check.sh
 ```
 
-Ожидание: «РЕПЕТИЦИЯ ВОССТАНОВЛЕНИЯ ПРОЙДЕНА». Иначе — §4.6 и разбор
-(`backup.log`). Отметка о репетиции — в журнал эксплуатации клиента
-( release-чеклист v1.0: «восстановление отрепетировано», M8.3 DoD).
+Ожидание: «РЕПЕТИЦИЯ ВОССТАНОВЛЕНИЯ ПРОЙДЕНА»; если есть архив
+`legal.yaml`, дополнительно «ok: legal.yaml восстановим». Иначе — §4.6
+и разбор (`backup.log`). Отметка о репетиции — в журнал эксплуатации
+клиента (release-чеклист v1.0: «восстановление отрепетировано», M8.3 DoD).
 
 ### 5.2 Откат обновления
 
@@ -186,3 +208,4 @@ groups:
 | Версия | Дата | Изменение |
 |---|---|---|
 | 1.0 | 2026-11-13 | Runbook M8.5: метрики, алерты, сбои, процедуры восстановления |
+| 1.1 | 2026-11-29 | Репетиция restore на PostgreSQL 16 пройдена (restore-drill-2026-11-29.md) |

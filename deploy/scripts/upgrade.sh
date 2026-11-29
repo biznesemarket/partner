@@ -27,9 +27,9 @@ docker compose run --rm migrate || {
 echo "4/5 перезапуск сервера"
 docker compose up -d server
 
-echo "5/5 ожидание /healthz"
+echo "5/5 ожидание /v1/healthz (проверяет БД)"
 for i in $(seq 1 30); do
-    if curl -fsS "http://${PARTNER_BIND:-127.0.0.1:8080}/healthz" > /dev/null 2>&1; then
+    if curl -fsS "http://${PARTNER_BIND:-127.0.0.1:8080}/v1/healthz" > /dev/null 2>&1; then
         echo "обновление до partner:$VERSION завершено"
         exit 0
     fi
