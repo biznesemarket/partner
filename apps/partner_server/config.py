@@ -75,6 +75,26 @@ class Settings:
     # {"tenant_id": ..., "role": ...}. Пусто — legacy-режим одного
     # PARTNER_API_TOKEN (глобальный admin).
     tenant_tokens_json: str = ""
+    # Ролевые кабинеты (Фаза 1): cookie-сессии, CSRF, приглашения.
+    # TTL сессии — 30 дней; Secure=1 обязателен за HTTPS (production).
+    session_ttl_hours: int = 720
+    cookie_secure: bool = False
+    # Доверять X-Forwarded-For: включать только за доверенным reverse-proxy.
+    trust_proxy_headers: bool = False
+    # Публичный адрес для ссылок в письмах/уведомлениях (сброс пароля).
+    # Пусто — ссылка в уведомлении относительная (/app/password/reset?...).
+    public_base_url: str = ""
+    invitation_ttl_days: int = 7
+    reset_ttl_minutes: int = 60
+    auth_password_min_length: int = 8
+    # Лимит неудачных входов: после N попыток за окно — 429 до истечения окна.
+    auth_login_attempts: int = 10
+    auth_login_window_seconds: int = 300
+    # Первый суперадмин: создается при старте, если пользователя еще нет.
+    # Пустые значения — bootstrap выключен (обычный режим).
+    bootstrap_email: str = ""
+    bootstrap_password: str = ""
+    bootstrap_name: str = "Владелец"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -110,6 +130,22 @@ class Settings:
             connector_secret=os.getenv("PARTNER_CONNECTOR_SECRET", ""),
             connector_secrets_json=os.getenv("PARTNER_CONNECTOR_SECRETS", ""),
             tenant_tokens_json=os.getenv("PARTNER_TENANT_TOKENS", ""),
+            session_ttl_hours=int(os.getenv("PARTNER_SESSION_TTL_HOURS", "720")),
+            cookie_secure=os.getenv("PARTNER_COOKIE_SECURE", "0") == "1",
+            trust_proxy_headers=os.getenv("PARTNER_TRUST_PROXY", "0") == "1",
+            public_base_url=os.getenv("PARTNER_PUBLIC_BASE_URL", ""),
+            invitation_ttl_days=int(os.getenv("PARTNER_INVITATION_TTL_DAYS", "7")),
+            reset_ttl_minutes=int(os.getenv("PARTNER_RESET_TTL_MINUTES", "60")),
+            auth_password_min_length=int(
+                os.getenv("PARTNER_AUTH_PASSWORD_MIN_LENGTH", "8")
+            ),
+            auth_login_attempts=int(os.getenv("PARTNER_AUTH_LOGIN_ATTEMPTS", "10")),
+            auth_login_window_seconds=int(
+                os.getenv("PARTNER_AUTH_LOGIN_WINDOW_SECONDS", "300")
+            ),
+            bootstrap_email=os.getenv("PARTNER_BOOTSTRAP_EMAIL", ""),
+            bootstrap_password=os.getenv("PARTNER_BOOTSTRAP_PASSWORD", ""),
+            bootstrap_name=os.getenv("PARTNER_BOOTSTRAP_NAME", "Владелец"),
         )
 
 

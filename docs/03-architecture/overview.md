@@ -2,11 +2,11 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 2.0 |
-| Дата | 2026-11-14 |
-| Назначение | Полное описание архитектуры v1.2 по модели C4: контекст, контейнеры, компоненты, ключевые потоки, API |
+| Версия | 3.2 |
+| Дата | 2026-12-01 |
+| Назначение | Полное описание архитектуры по модели C4: контекст, контейнеры, компоненты, ключевые потоки, API |
 | Аудитория | разработчик клиента и продукта |
-| Статус | approved — C4 L1–L3 сверен с кодом v1.2 |
+| Статус | approved — C4 L1–L3 сверен с кодом; добавлены Фаза 1 (кабинеты) и Фаза 2 (проекты и люди) |
 | Связанные | data-model.md, connectors.md, agent-kit.md, time-accounting.md, ADR-0016, ADR-0017, ADR-0021, installation.md |
 | Заменяет | overview.md 1.0 (сокращенный обзор) |
 
@@ -32,6 +32,12 @@
    компенсирующими записями (ADR-0021).
 6. **Минимум сервисов в MVP.** Витрина — дайджест + CLI (ADR-0018);
    дашборд не строим до спроса.
+7. **Роли Фазы 2.** Компания и проекты управляются ролями
+   `company_admin`/`director`; `developer` видит только свои проекты и
+   состав команды, без денег и настроек; `lawyer`/`accountant` получают
+   проектные разделы позже. `superadmin` — платформенный флаг без членства.
+   Чужие ID в tenant-контексте дают 404, а не 403 (не раскрываем
+   существование), с записью в аудит.
 
 ## 2. C4 L1 — контекст системы
 
@@ -124,6 +130,8 @@ HTTP API: routes.py, connector_routes.py
 | Юридический модуль | `legal.py` | по умолчанию выключен; гейты G-01…G-08; снапшот месяца иммутабелен: sha256 + git-якорь; пакет юристу без персональных данных. Документ `legal-module.md` ожидает ревью юриста (D7) |
 | Аудит, метрики, лицензия | `audit.py`, `ops.py`, `licensing.py` | append-only журнал действий и инцидентов; `/v1/metrics`; состояния лицензии `demo/active/grace/invalid/expired` |
 | Витрина директора | `dashboard.html` | `/dashboard` — самодостаточная HTML-страница без данных; сводка/флаги/споры/снапшоты/экспорт через `/v1` с Bearer-токеном; токен только в `sessionStorage` |
+| Кабинеты ролей | `auth.py`, `web.py`, `auth_routes.py`, `app_routes.py`, `templates/` | `/app` — Jinja2 + HTMX + Alpine; cookie-сессия httpOnly (в БД sha256), CSRF, роли company_admin/director/developer/lawyer/accountant и флаг superadmin; `/auth/*` — вход, выход, приглашения, сброс; Bearer `/v1` не меняется |
+| Проекты и люди | `projects.py`, `people.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/projects*` и `/v1/people*` — cookie-сессия + CSRF; создание проекта одной транзакцией (политика v1, ставка, оценка, директор); команда `project_members`; приглашения; страницы `/app/projects*`, `/app/people` |
 
 ## 5. Ключевые потоки
 
@@ -212,6 +220,44 @@ HTTP API: routes.py, connector_routes.py
 5. Экспорт CSV/JSON формируется в браузере из уже загруженных ответов;
    сервер не хранит файлы экспорта.
 
+### 5.8 Вход в кабинет и роли
+
+1. `GET /app/login` выставляет CSRF-cookie и показывает форму; `POST /auth/login`
+   проверяет лимит попыток, пароль (scrypt) и создает `user_sessions`.
+2. Cookie `partner_session` — httpOnly/SameSite=Lax; в БД только sha256 токена.
+   Активная компания хранится в сессии и проверяется по членству при каждом
+   запросе; чужая компания → 403 + аудит.
+3. `/app` и разделы строятся серверно по роли; `superadmin` — платформенный
+   флаг без членства. Приглашения и сброс пароля — одноразовые токены,
+   в БД только sha256.
+4. Старый `/dashboard` с Bearer-токеном остается параллельным входом.
+
+### 5.9 Создание проекта, команда и приглашение (Фаза 2)
+
+1. Директор (`company_admin`/`director`) открывает `/app/projects/new` и
+   создает проект: название, часовой пояс, ставка, оценка, дата старта
+   (опционально описание, валюта, репозиторий). `POST /v1/projects` (или
+   форма `/app/projects/new`) пишет проект, политику v1, ставку, оценку и
+   участие директора одной транзакцией; дубликат имени без учета регистра →
+   409 `project_name_conflict`, частичных записей нет.
+2. После создания карточка проекта показывает политику v1, ставку и оценку.
+   Директор добавляет в команду существующих людей (`participants`) через
+   `POST /v1/projects/{id}/members`; роль в проекте — `director`,
+   `developer`, `lawyer`, `accountant`. Последнего директора нельзя
+   понизить/удалить (`last_director`), удаление — soft-remove.
+3. Человека без аккаунта заводят карточкой (`POST /v1/people`) или
+   приглашают по почте (`POST /v1/people/invite`). Приглашение — одноразовый
+   токен (в БД sha256), ссылка показывается один раз; почта ставится в
+   очередь `notify` и уходит в фоне. Ошибка email не отменяет приглашение.
+4. Принятие приглашения (`/auth/invitations/accept`) создает/находит
+   `users`, членство `tenant_memberships` и `participants`
+   (`ensure_participant_for_user`). После этого человек виден в «Людях» и
+   может быть добавлен в проект.
+5. `developer` видит только проекты, где он в команде, и состав команды —
+   без денег, почт и настроек; чужие проекты/люди недоступны (404 + аудит).
+   Архив (`POST /v1/projects/{id}/archive`) скрывает проект из списка по
+   умолчанию; прямой просмотр и аудит работают, мутации запрещены.
+
 ## 6. API v1.3
 
 Краткая выжимка для клиента — [`api-reference.md`](api-reference.md)
@@ -233,9 +279,16 @@ HTTP API: routes.py, connector_routes.py
 | Юрмодуль | `GET /v1/legal`, `POST /v1/legal/gates/{gate_id}`, `POST /v1/legal/enable`, `POST /v1/legal/export` |
 | Снапшоты | `POST /v1/snapshots/{month}`, `GET /v1/snapshots`, `GET /v1/snapshots/{snapshot_id}` |
 | Коннекторы | `POST /v1/connectors/{forge}/webhook`, `POST /v1/connectors/{forge}/import`, `GET /v1/connectors/facts`, `GET /v1/connectors/events` |
+| Проекты | `GET/POST /v1/projects`, `GET/PATCH /v1/projects/{id}`, `POST /v1/projects/{id}/archive`, `GET/POST /v1/projects/{id}/members`, `PATCH/DELETE /v1/projects/{id}/members/{ref}` |
+| Люди | `GET/POST /v1/people`, `POST /v1/people/invite` |
 
-Все данные-эндпоинты требуют Bearer, кроме перечисленных открытых;
+Все данные-эндпоинты требуют Bearer, кроме перечисленных открытых и
+ролевых cookie-эндпоинтов `/v1/projects*` / `/v1/people*` (см. ниже);
 вебхук коннектора аутентифицируется HMAC-подписью платформы, а не Bearer.
+`/auth/*` и страницы `/app/*` используют cookie-сессию кабинета и CSRF;
+ролевые JSON-эндпоинты `/v1/projects*` и `/v1/people*` также используют
+cookie-сессию и требуют `X-CSRF-Token` на мутациях; остальной `/v1`
+продолжает требовать Bearer и не принимает cookie.
 Статическая страница `/dashboard` не содержит данных: она запрашивает их
 у `/v1` с токеном из `sessionStorage`.
 `project_id` в query сужает запрос до проекта tenant; без него берется
@@ -280,3 +333,5 @@ HTTP API: routes.py, connector_routes.py
 | 1.1 | 2026-11-14 | Коннекторы GitHub/Forgejo/Gitea реализованы (вебхуки, факты) |
 | 2.0 | 2026-11-14 | Полный C4 L1–L3 по коду v1.2: контейнеры, компоненты, потоки, фактический API, deployment |
 | 3.0 | 2026-11-14 | v1.3: дашборд `/dashboard`, `/v1/flags`, RBAC-роли, agent_chat push, legal lock |
+| 3.1 | 2026-12-01 | Фаза 1 кабинетов: `/app`, `/auth`, cookie-сессии, CSRF, приглашения, роли company_admin/developer/accountant, superadmin |
+| 3.2 | 2026-12-01 | Фаза 2: проекты и люди (`/v1/projects*`, `/v1/people*`, `/app/projects*`, `/app/people`), команда проекта, приглашение → принятие → participant |

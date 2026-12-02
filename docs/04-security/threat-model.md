@@ -2,8 +2,8 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 2.1 |
-| Дата | 2026-11-13 |
+| Версия | 2.4 |
+| Дата | 2026-12-01 |
 | Адаптирует | D7-threat-model прежней версии |
 | Связанные | time-accounting §9, data-model, ADR-0016, apps/partner_server/antifraud.py (реализация M5) |
 | Статус | Детекты M5 реализованы и покрыты красными тестами tests/test_antifraud.py (16 шт.); подпись устройств реализована в M9 (таблица devices, HMAC по heartbeat, PARTNER_REQUIRE_DEVICE_SIGN) |
@@ -59,6 +59,35 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
   unsigned heartbeat-батчи при PARTNER_REQUIRE_DEVICE_SIGN=1
   отбрасываться там же. До M8 канал между agent-kit и сервером считается
   внутренним (VPN/loopback).
+- Кабинеты `/app` (Фаза 1): пароль — scrypt (salt 16 байт, n=2^14);
+  cookie-сессия httpOnly/SameSite=Lax, в БД только sha256 токена; CSRF —
+  double-submit + токен сессии; лимит неудачных входов по ip и ip|email;
+  приглашения и сброс — одноразовые токены с TTL, в БД только sha256;
+  сброс пароля отзывает сессии, а после попытки доставки письма сырой токен
+  удаляется из очереди уведомлений; вход, отказ и смена компании пишутся
+  в аудит (`login.success`, `login.failed`, `access.denied`).
+- Ролевые JSON-эндпоинты `/v1/projects*` и `/v1/people*` (Фаза 2)
+  используют ту же httpOnly cookie-сессию кабинета; все мутации требуют
+  заголовок `X-CSRF-Token` (иначе 403 `csrf_missing`), роль проверяется
+  серверно (`role_denied`, отказ в аудите).
+- Tenant isolation Фазы 2: чужой `project_id`/`participant_id`/`member_ref`
+  неотличим от несуществующего — 404 (`project_not_found`,
+  `participant_not_found`, `member_not_found`) вместо 403, инцидент
+  `cross_tenant_denied` или `access.denied` в аудите. Так не раскрывается
+  существование чужих объектов. Разработчик видит только свои проекты и
+  состав команды, без денег и почт.
+- Приглашения (Фаза 2): одноразовый токен, в БД только sha256; ссылка
+  показывается один раз при создании; повторная выдача отзывает прежнее
+  pending; принятие помечает `accepted` и создает `participants`. Ошибка
+  отправки email не отменяет приглашение — оно остается `pending`, письмо
+  `failed`, ссылку можно передать вручную.
+- XSS: названия и описания проектов, имена людей и роли выводятся в
+  Jinja2-шаблонах с autoescape (по умолчанию), поэтому HTML в названии
+  экранируется; JSON API отдает значения как данные, а не как разметку.
+- Целостность управления: последнего директора проекта нельзя понизить или
+  удалить (`last_director`, 409); проект не удаляется, а архивируется
+  (`archived_at`), мутации архивного проекта запрещены, прямой просмотр и
+  аудит сохраняются.
 - Аудит (M5.4): append-only журнал audit_logs — кто, когда, старое/новое
   значение; инциденты (replay, duplicate_seq, cross_tenant_denied,
   rate_backdated) пишутся тем же механизмом; просмотр — GET /v1/audit.
@@ -76,6 +105,10 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
 | unsigned heartbeat | батч отброшен, инцидент unsigned_heartbeat в аудите | реализовано M9 (PARTNER_REQUIRE_DEVICE_SIGN=1) |
 | V-04 ретро-версия | валидатор падает | ★ policy_lint V-04 + test_rate_version_backdated_rejected |
 | Кросс-тенантный запрос | 403, инцидент | ★ test_cross_tenant_read_denied_403_and_incident |
+| Чужой проект/человек в Фазе 2 | 404 + аудит (не 403) | ★ test_project_api_tenant_isolation |
+| Мутация `/v1/projects` без CSRF | 403 `csrf_missing` | ★ test_create_project_api_duplicate_csrf_and_validation |
+| Последний директор проекта | 409 `last_director` | ★ test_project_members_and_last_director_guard |
+| Вывод имени проекта | HTML экранируется | ★ test_project_name_is_escaped |
 
 ## 6. Остаточные риски (приняты)
 
@@ -99,3 +132,4 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
 | 2.3 | 2026-11-28 | ADR-0027: Ed25519 вместо HMAC-секрета, приватный ключ у агента, публичный на сервере |
 | 1.0 | 2026-11-13 | Адаптация D7: + атаки на время, красные тесты MVP |
 | 2.2 | 2026-11-14 | v1.2 tenant/RBAC: PARTNER_TENANT_TOKENS, project-scoped day records, фильтры списков (issue #4) |
+| 2.4 | 2026-12-01 | Фаза 2: cookie+CSRF для `/v1/projects*` и `/v1/people*`, 404 вместо 403 для чужих ID, приглашения, XSS autoescape, последний директор и архив |

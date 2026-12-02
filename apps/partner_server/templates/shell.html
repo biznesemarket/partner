@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block body_class %}app-body{% endblock %}
+{% block content %}
+<div class="shell" x-data="{ menu: false }">
+  <aside class="sidebar" :class="menu ? 'sidebar--open' : ''">
+    <a class="brand" href="/app" aria-label="Партнер — кабинеты">
+      <span class="brand__mark" aria-hidden="true">П</span>
+      <span class="brand__text"><strong>Партнер</strong><small>кабинеты</small></span>
+    </a>
+    <nav class="nav" aria-label="Разделы кабинета">
+      {% for item in nav %}
+      <a class="nav__item{% if active_section == item.key %} nav__item--active{% endif %}"
+         href="{{ item.path }}"
+         {% if active_section == item.key %}aria-current="page"{% endif %}>{{ item.label }}</a>
+      {% endfor %}
+    </nav>
+    <div class="sidebar__foot">
+      <div class="user-chip">
+        <span class="avatar" aria-hidden="true">{{ user.name|initial }}</span>
+        <span class="user-chip__text"><strong>{{ user.name }}</strong><small>{{ role_label }}</small></span>
+      </div>
+      <form method="post" action="/auth/logout">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="button button--ghost button--block" type="submit">Выйти</button>
+      </form>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <button class="icon-button topbar__menu" type="button" @click="menu = !menu" aria-label="Открыть меню">Меню</button>
+      <div class="context">
+        {% if is_superadmin %}
+          <span class="context__label">Платформа</span>
+          {% if tenant %}<span class="context__value">{{ tenant.name }}</span>{% endif %}
+        {% elif tenant %}
+          {% if memberships|length > 1 %}
+          <form class="switch" method="post" action="/app/company">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <label class="visually-hidden" for="company-switch">Компания</label>
+            <select id="company-switch" name="tenant_id" onchange="this.form.submit()">
+              {% for view in memberships %}
+              <option value="{{ view.tenant.tenant_id }}"{% if view.tenant.tenant_id == tenant.tenant_id %} selected{% endif %}>{{ view.tenant.name }}</option>
+              {% endfor %}
+            </select>
+            <noscript><button class="button button--ghost" type="submit">Сменить</button></noscript>
+          </form>
+          {% else %}
+          <span class="context__value">{{ tenant.name }}</span>
+          {% endif %}
+        {% else %}
+          <span class="context__label">Нет компании</span>
+        {% endif %}
+      </div>
+      <div class="user-chip user-chip--top">
+        <span class="avatar" aria-hidden="true">{{ user.name|initial }}</span>
+        <span class="user-chip__text"><strong>{{ user.name }}</strong><small>{{ role_label }}</small></span>
+      </div>
+    </header>
+    <main class="content">
+      {% block page %}{% endblock %}
+    </main>
+  </div>
+</div>
+{% endblock %}

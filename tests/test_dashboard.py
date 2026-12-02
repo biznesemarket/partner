@@ -104,13 +104,20 @@ def test_flags_returns_month_flags_with_effective_amount(client, factory):
 
 def test_flags_filters(client, factory):
     _seed_flag(factory)
-    assert client.get("/v1/flags", params={"code": "no_output"}).json()["count"] == 1
-    assert client.get("/v1/flags", params={"code": "clock_skew"}).json()["count"] == 0
+    month = {"month": "2026-11"}
     assert (
-        client.get("/v1/flags", params={"participant_id": "dev1"}).json()["count"] == 1
+        client.get("/v1/flags", params={**month, "code": "no_output"}).json()["count"] == 1
     )
     assert (
-        client.get("/v1/flags", params={"participant_id": "dev2"}).json()["count"] == 0
+        client.get("/v1/flags", params={**month, "code": "clock_skew"}).json()["count"] == 0
+    )
+    assert (
+        client.get("/v1/flags", params={**month, "participant_id": "dev1"}).json()["count"]
+        == 1
+    )
+    assert (
+        client.get("/v1/flags", params={**month, "participant_id": "dev2"}).json()["count"]
+        == 0
     )
     assert client.get("/v1/flags", params={"month": "2026-10"}).json()["count"] == 0
     assert client.get("/v1/flags", params={"limit": 0}).status_code == 422
@@ -125,7 +132,9 @@ def test_flags_require_bearer_when_configured(client, factory):
     try:
         assert client.get("/v1/flags").status_code == 401
         r = client.get(
-            "/v1/flags", headers={"Authorization": "Bearer director-token"}
+            "/v1/flags",
+            params={"month": "2026-11"},
+            headers={"Authorization": "Bearer director-token"},
         )
         assert r.status_code == 200 and r.json()["count"] == 1
     finally:

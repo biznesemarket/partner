@@ -1,0 +1,213 @@
+{% extends "shell.html" %}
+{% block title %}{{ project.name }} — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>
+      {{ project.name }}
+      {% if project.archived_at %}
+      <span class="badge badge--muted">архив</span>
+      {% else %}
+      <span class="badge badge--ok">активен</span>
+      {% endif %}
+    </h1>
+    <p class="muted">
+      Создан {{ project.created_at[:10] if project.created_at else '—' }} · {{ project.timezone }} · {{ project.currency }}
+    </p>
+  </div>
+  <div class="toolbar">
+    {% if project.archived_at %}
+    <span class="archived-note">Проект в архиве</span>
+    {% elif can_manage %}
+    <a class="button button--ghost" href="/app/projects/{{ project.project_id }}?tab=team">Добавить участника</a>
+    <form method="post" action="/app/projects/{{ project.project_id }}/archive" onsubmit="return confirm('Архивировать проект?')">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="button button--ghost" type="submit">Архивировать</button>
+    </form>
+    {% endif %}
+  </div>
+</header>
+
+{% if created %}<div class="alert alert--ok" role="status">Проект создан.</div>{% endif %}
+{% if saved %}<div class="alert alert--ok" role="status">Изменения сохранены.</div>{% endif %}
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+<section class="stats" aria-label="Показатели проекта">
+  {% if money_visible and policy %}
+  <article class="card stat">
+    <p class="stat__label">Ставка</p>
+    <p class="stat__value">{{ policy.rate_cents_per_hour|rub_cents }}</p>
+    <p class="stat__hint">₽/ч</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Оценка</p>
+    <p class="stat__value">{{ policy.valuation_rub|rub }}</p>
+    <p class="stat__hint">оценка проекта</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Дневной кап</p>
+    <p class="stat__value">{{ policy.daily_cap_hours|num }}</p>
+    <p class="stat__hint">часов в день</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Cash share</p>
+    <p class="stat__value">{{ policy.cash_share_pct|pct }}</p>
+    <p class="stat__hint">доля наличных</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Команда</p>
+    <p class="stat__value">{{ project.members_count }}</p>
+    <p class="stat__hint">участников</p>
+  </article>
+  {% else %}
+  <article class="card stat">
+    <p class="stat__label">Команда</p>
+    <p class="stat__value">{{ project.members_count }}</p>
+    <p class="stat__hint">участников</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Статус</p>
+    <p class="stat__value">{% if project.archived_at %}Архив{% else %}Активен{% endif %}</p>
+    <p class="stat__hint">проект</p>
+  </article>
+  {% endif %}
+</section>
+
+<nav class="tabs" aria-label="Разделы проекта">
+  <a class="tab{% if tab == 'overview' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=overview"{% if tab == 'overview' %} aria-current="page"{% endif %}>Обзор</a>
+  <a class="tab{% if tab == 'team' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=team"{% if tab == 'team' %} aria-current="page"{% endif %}>Команда</a>
+  {% if can_manage %}
+  <a class="tab{% if tab == 'settings' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=settings"{% if tab == 'settings' %} aria-current="page"{% endif %}>Настройки</a>
+  {% endif %}
+  <span class="tab" aria-disabled="true" title="следующая фаза">Время и флаги</span>
+  <span class="tab" aria-disabled="true" title="следующая фаза">Деньги</span>
+  <span class="tab" aria-disabled="true" title="следующая фаза">Договоры</span>
+  <span class="tab" aria-disabled="true" title="следующая фаза">Бухгалтерия</span>
+</nav>
+
+{% if tab == 'overview' %}
+<section class="panel">
+  <h2>Обзор</h2>
+  <p class="muted">{{ project.description or 'Описание пока не заполнено.' }}</p>
+  <dl class="wizard__summary project-summary">
+    <div><dt>Репозиторий</dt><dd>{{ project.repo or '—' }}</dd></div>
+    <div><dt>Платформа</dt><dd>{{ project.forge }}</dd></div>
+    <div><dt>Часовой пояс</dt><dd>{{ project.timezone }}</dd></div>
+    <div><dt>Валюта</dt><dd>{{ project.currency }}</dd></div>
+    {% if money_visible and policy %}
+    <div><dt>Политика</dt><dd>v{{ policy.policy_version }}</dd></div>
+    <div><dt>Ставка</dt><dd>{{ policy.rate_cents_per_hour|rub_cents }}/ч</dd></div>
+    <div><dt>Оценка</dt><dd>{{ policy.valuation_rub|rub }}</dd></div>
+    <div><dt>Cash share</dt><dd>{{ policy.cash_share_pct|pct }}</dd></div>
+    {% endif %}
+  </dl>
+</section>
+{% elif tab == 'team' %}
+<section class="panel">
+  <h2>Команда</h2>
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Имя</th>
+          <th scope="col">Роль</th>
+          {% if can_manage %}<th scope="col">Логин</th><th scope="col">Действия</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in members %}
+        <tr>
+          <td>{{ row.participant.display_name }}</td>
+          <td>{{ project_role_labels.get(row.member.role, row.member.role) }}</td>
+          {% if can_manage %}
+          <td>{{ row.user.email if row.user else '—' }}</td>
+          <td>
+            <div class="member-actions">
+              {% if not project.archived_at %}
+              <form method="post" action="/app/projects/{{ project.project_id }}/members/{{ row.participant.participant_id }}/update">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <select name="role" aria-label="Роль {{ row.participant.display_name }}">
+                  {% for code, label in project_role_labels.items() %}
+                  <option value="{{ code }}"{% if row.member.role == code %} selected{% endif %}>{{ label }}</option>
+                  {% endfor %}
+                </select>
+                <button class="button button--ghost" type="submit">Сохранить</button>
+              </form>
+              <form method="post" action="/app/projects/{{ project.project_id }}/members/{{ row.participant.participant_id }}/remove" onsubmit="return confirm('Удалить участника из проекта?')">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="button button--ghost" type="submit">Удалить</button>
+              </form>
+              {% endif %}
+            </div>
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if can_manage and not project.archived_at %}
+  <h2 class="section-title">Добавить участника</h2>
+  {% if participants_available %}
+  <form class="toolbar" method="post" action="/app/projects/{{ project.project_id }}/members">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="field">
+      <span>Человек</span>
+      <select name="participant_id">
+        {% for person in participants_available %}
+        <option value="{{ person.participant.participant_id }}">{{ person.participant.display_name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field">
+      <span>Роль</span>
+      <select name="role">
+        {% for code, label in project_role_labels.items() %}
+        <option value="{{ code }}"{% if code == 'developer' %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button class="button" type="submit">Добавить</button>
+  </form>
+  {% else %}
+  <p class="muted">Все активные люди компании уже в команде.</p>
+  {% endif %}
+  {% endif %}
+</section>
+{% elif tab == 'settings' and can_manage %}
+<section class="panel">
+  <h2>Настройки</h2>
+  <p class="muted">Название, описание и репозиторий. Часовой пояс, валюта, ставка и оценка меняются в следующих фазах.</p>
+  <form class="form" method="post" action="/app/projects/{{ project.project_id }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="field">
+      <span>Название</span>
+      <input type="text" name="name" value="{{ project.name }}" maxlength="255" required{% if project.archived_at %} disabled{% endif %}>
+    </label>
+    <label class="field">
+      <span>Описание</span>
+      <textarea name="description" maxlength="2000"{% if project.archived_at %} disabled{% endif %}>{{ project.description }}</textarea>
+    </label>
+    <label class="field">
+      <span>Репозиторий</span>
+      <input type="text" name="repo" value="{{ project.repo or '' }}" maxlength="255"{% if project.archived_at %} disabled{% endif %}>
+    </label>
+    {% if not project.archived_at %}
+    <div><button class="button" type="submit">Сохранить</button></div>
+    {% endif %}
+  </form>
+
+  <h2 class="section-title">Архив</h2>
+  {% if project.archived_at %}
+  <p class="muted">Проект в архиве. Изменения недоступны.</p>
+  {% else %}
+  <form method="post" action="/app/projects/{{ project.project_id }}/archive" onsubmit="return confirm('Архивировать проект?')">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="button button--ghost" type="submit">Архивировать проект</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

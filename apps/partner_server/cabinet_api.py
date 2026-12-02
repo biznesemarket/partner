@@ -1,0 +1,710 @@
+"""JSON API кабинетов (Фаза 2, Task 4): `/v1/projects` и `/v1/people`.
+
+Маршруты используют cookie-сессию кабинета (`web.require_api_auth`), а не
+Bearer-токены агента. Мутации требуют `X-CSRF-Token` и проверяются через
+`web.require_csrf`. Роли компании — `company_roles(...)`: суперадмин,
+отсутствие tenant и чужая роль получают 403 `role_denied` с записью в аудит.
+
+Изоляция tenant: обращение к проекту другой компании — инцидент
+`cross_tenant_denied` и 404 (чужой проект неотличим от несуществующего).
+Разработчик видит только проекты, где он участник команды; деньги и почта
+ему не отдаются.
+"""
+from __future__ import annotations
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import audit, models, notify, people, projects, web
+from .config import settings
+from .db import get_db
+
+DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
+PROJECT_ROLE_PATTERN = r"^(director|developer|lawyer|accountant)$"
+MEMBERSHIP_ROLE_PATTERN = (
+    r"^(company_admin|director|developer|lawyer|accountant)$"
+)
+MANAGER_ROLES = ("company_admin", "director")
+
+router = APIRouter(prefix="/v1")
+
+
+# ---------- модели запросов ----------
+
+
+class ProjectCreateIn(BaseModel):
+    name: str
+    description: str = ""
+    timezone: str = projects.DEFAULT_PROJECT_TIMEZONE
+    currency: str = projects.DEFAULT_PROJECT_CURRENCY
+    repo: str | None = None
+    forge: str = "github"
+    rate_cents_per_hour: int = Field(gt=0, le=projects.MAX_RATE_CENTS_PER_HOUR)
+    valuation_rub: int = Field(gt=0, le=projects.MAX_VALUATION_RUB)
+    start_date: str = Field(pattern=DATE_PATTERN)
+    daily_cap_hours: float = projects.DEFAULT_DAILY_CAP_HOURS
+    cash_share_pct: float = projects.DEFAULT_CASH_SHARE_PCT
+    member_participant_ids: list[str] = Field(default_factory=list)
+
+
+class ProjectUpdateIn(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    repo: str | None = None
+    forge: str | None = None
+
+
+class ProjectMemberIn(BaseModel):
+    participant_id: str
+    role: str = Field(pattern=PROJECT_ROLE_PATTERN)
+
+
+class ProjectMemberUpdateIn(BaseModel):
+    role: str = Field(pattern=PROJECT_ROLE_PATTERN)
+
+
+class PersonIn(BaseModel):
+    display_name: str
+
+
+class InviteIn(BaseModel):
+    email: str
+    role: str = Field(pattern=MEMBERSHIP_ROLE_PATTERN)
+    name: str | None = None
+
+
+# ---------- зависимости и ошибки ----------
+
+
+def company_roles(*roles: str):
+    """FastAPI-зависимость: cookie-сессия кабинета + роль компании из списка."""
+    allowed = tuple(roles)
+
+    def dependency(
+        request: Request,
+        context: web.AuthContext = Depends(web.require_api_auth),
+        db: Session = Depends(get_db),
+    ) -> web.AuthContext:
+        role = context.role
+        if context.is_superadmin or context.tenant is None or role not in allowed:
+            audit.record(
+                db,
+                actor=f"user:{context.user.user_id}",
+                entity="api_access",
+                entity_id=request.url.path[:96],
+                action="access.denied",
+                tenant_id=(
+                    context.tenant.tenant_id if context.tenant is not None else None
+                ),
+                meta={
+                    "role": role,
+                    "allowed": list(allowed),
+                    "path": request.url.path,
+                },
+            )
+            raise HTTPException(
+                403,
+                {
+                    "code": "role_denied",
+                    "detail": "Роль не имеет доступа к разделу",
+                },
+            )
+        return context
+
+    return dependency
+
+
+def _csrf(request: Request, context: web.AuthContext) -> None:
+    web.require_csrf(request, None, context.session)
+
+
+def _actor(context: web.AuthContext) -> str:
+    return f"user:{context.user.user_id}"
+
+
+def _raise_project_error(err: projects.ProjectError):
+    raise HTTPException(
+        err.status, {"code": err.code, "detail": err.message}
+    ) from err
+
+
+def _raise_people_error(err: people.PeopleError):
+    raise HTTPException(
+        err.status, {"code": err.code, "detail": err.message}
+    ) from err
+
+
+def _audit_participant_denied(
+    db: Session, context: web.AuthContext, participant_id: str
+) -> None:
+    """Чужой/отсутствующий participant: 404 с записью отказа в аудит."""
+    assert context.tenant is not None
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="people",
+        entity_id=participant_id,
+        action="access.denied",
+        tenant_id=context.tenant.tenant_id,
+        meta={"reason": "participant_not_found"},
+    )
+
+
+def _participant_in_tenant(
+    db: Session, tenant_id: str, participant_id: str
+) -> bool:
+    return (
+        db.scalar(
+            select(models.Participant.participant_id).where(
+                models.Participant.tenant_id == tenant_id,
+                models.Participant.participant_id == participant_id,
+                models.Participant.status == "active",
+            )
+        )
+        is not None
+    )
+
+
+def _ensure_members_in_tenant(
+    db: Session, context: web.AuthContext, participant_ids
+) -> None:
+    """До домена отсечь чужих участников; ответ не раскрывает их существование."""
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    for participant_id in dict.fromkeys(participant_ids):
+        if not _participant_in_tenant(db, tenant_id, participant_id):
+            _audit_participant_denied(db, context, participant_id)
+            raise HTTPException(
+                404,
+                {
+                    "code": "participant_not_found",
+                    "detail": "Участник не найден в компании",
+                },
+            )
+
+
+def _audit_missing_members(
+    db: Session, context: web.AuthContext, participant_ids
+) -> None:
+    """Backstop: домен не нашёл участника — аудит для реально чужих/отсутствующих."""
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    for participant_id in dict.fromkeys(participant_ids):
+        if not _participant_in_tenant(db, tenant_id, participant_id):
+            _audit_participant_denied(db, context, participant_id)
+
+
+def _viewer_participant_id(
+    db: Session, context: web.AuthContext
+) -> str | None:
+    if context.tenant is None:
+        return None
+    participant = people.participant_for_user(
+        db, context.tenant.tenant_id, context.user.user_id
+    )
+    return participant.participant_id if participant is not None else None
+
+
+def _include_money(context: web.AuthContext) -> bool:
+    return context.role in MANAGER_ROLES
+
+
+def _project_for_context(
+    db: Session,
+    context: web.AuthContext,
+    project_id: str,
+    *,
+    allow_member: bool = False,
+) -> models.Project:
+    """Проект в tenant контекста; чужой tenant — инцидент, developer — 404."""
+    assert context.tenant is not None
+    project = db.get(models.Project, project_id)
+    if project is None:
+        raise HTTPException(
+            404, {"code": "project_not_found", "detail": "Проект не найден"}
+        )
+    if project.tenant_id != context.tenant.tenant_id:
+        audit.incident(
+            db,
+            code="cross_tenant_denied",
+            entity="projects",
+            entity_id=project_id,
+            meta={"tenant": context.tenant.tenant_id},
+            tenant_id=context.tenant.tenant_id,
+        )
+        raise HTTPException(
+            404, {"code": "project_not_found", "detail": "Проект не найден"}
+        )
+    if allow_member and context.role == "developer":
+        participant = people.participant_for_user(
+            db, context.tenant.tenant_id, context.user.user_id
+        )
+        if participant is None or not projects.is_project_member(
+            db, project, participant.participant_id
+        ):
+            audit.record(
+                db,
+                actor=_actor(context),
+                entity="projects",
+                entity_id=project_id,
+                action="access.denied",
+                tenant_id=context.tenant.tenant_id,
+                project_id=project_id,
+                meta={"reason": "not_project_member"},
+            )
+            raise HTTPException(
+                404,
+                {"code": "project_not_found", "detail": "Проект не найден"},
+            )
+    return project
+
+
+# ---------- сериализация ответов ----------
+
+
+def _serialize_member(row: projects.MemberRow, *, include_email: bool) -> dict:
+    data = {
+        "member_id": row.member.member_id,
+        "participant_id": row.participant.participant_id,
+        "display_name": row.participant.display_name,
+        "user_id": row.participant.user_id,
+        "role": row.member.role,
+        "created_at": row.member.created_at,
+    }
+    if include_email:
+        data["email"] = row.user.email if row.user is not None else None
+    return data
+
+
+def _member_payload(
+    db: Session, project: models.Project, member_id: str, *, include_email: bool
+) -> dict:
+    for row in projects.list_project_members(db, project):
+        if row.member.member_id == member_id:
+            return _serialize_member(row, include_email=include_email)
+    raise HTTPException(
+        404, {"code": "member_not_found", "detail": "Участник проекта не найден"}
+    )
+
+
+def _serialize_person(
+    participant: models.Participant,
+    user: models.User | None = None,
+    membership: models.TenantMembership | None = None,
+    *,
+    project_count: int = 0,
+) -> dict:
+    return {
+        "participant_id": participant.participant_id,
+        "display_name": participant.display_name,
+        "user_id": participant.user_id,
+        "email": user.email if user is not None else None,
+        "status": participant.status,
+        "role": membership.role if membership is not None else None,
+        "project_count": project_count,
+    }
+
+
+def _serialize_invitation(invitation: models.Invitation) -> dict:
+    return {
+        "invitation_id": invitation.invitation_id,
+        "email": invitation.email,
+        "role": invitation.role,
+        "status": invitation.status,
+        "expires_at": invitation.expires_at,
+        "created_at": invitation.created_at,
+        "invited_by": invitation.invited_by,
+    }
+
+
+# ---------- проекты ----------
+
+
+@router.get("/projects", tags=["projects"])
+def list_projects_api(
+    request: Request,
+    include_archived: bool = False,
+    q: str | None = None,
+    mine: bool = False,
+    context: web.AuthContext = Depends(
+        company_roles("company_admin", "director", "developer")
+    ),
+    db: Session = Depends(get_db),
+):
+    """Проекты компании; разработчик принудительно видит только свои."""
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    participant_id: str | None = None
+    if context.role == "developer":
+        participant = people.participant_for_user(
+            db, tenant_id, context.user.user_id
+        )
+        if participant is None:
+            return {"projects": []}
+        participant_id = participant.participant_id
+    elif mine:
+        participant = people.participant_for_user(
+            db, tenant_id, context.user.user_id
+        )
+        if participant is None:
+            return {"projects": []}
+        participant_id = participant.participant_id
+
+    rows = projects.list_projects(
+        db,
+        tenant_id,
+        include_archived=include_archived,
+        q=q,
+        participant_id=participant_id,
+    )
+    include_money = _include_money(context)
+    viewer = _viewer_participant_id(db, context)
+    return {
+        "projects": [
+            projects.serialize_project(
+                db,
+                project,
+                include_money=include_money,
+                viewer_participant_id=viewer,
+            )
+            for project in rows
+        ]
+    }
+
+
+@router.post("/projects", tags=["projects"], status_code=201)
+def create_project_api(
+    payload: ProjectCreateIn,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Создать проект: политика, ставка, оценка и директор в одной транзакции."""
+    _csrf(request, context)
+    assert context.tenant is not None
+    _ensure_members_in_tenant(db, context, payload.member_participant_ids)
+    try:
+        project = projects.create_project(
+            db,
+            tenant=context.tenant,
+            actor_user=context.user,
+            **payload.model_dump(),
+        )
+    except projects.ProjectError as err:
+        if err.code == "participant_not_found":
+            _audit_missing_members(db, context, payload.member_participant_ids)
+        _raise_project_error(err)
+    return {
+        "project": projects.serialize_project(
+            db,
+            project,
+            include_money=True,
+            viewer_participant_id=_viewer_participant_id(db, context),
+        )
+    }
+
+
+@router.get("/projects/{project_id}", tags=["projects"])
+def get_project_api(
+    project_id: str,
+    request: Request,
+    context: web.AuthContext = Depends(
+        company_roles("company_admin", "director", "developer")
+    ),
+    db: Session = Depends(get_db),
+):
+    """Карточка проекта; разработчику — только свой проект и без денег."""
+    project = _project_for_context(db, context, project_id, allow_member=True)
+    return {
+        "project": projects.serialize_project(
+            db,
+            project,
+            include_money=_include_money(context),
+            viewer_participant_id=_viewer_participant_id(db, context),
+        )
+    }
+
+
+@router.patch("/projects/{project_id}", tags=["projects"])
+def update_project_api(
+    project_id: str,
+    payload: ProjectUpdateIn,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Изменить карточку проекта (только manager-роли)."""
+    _csrf(request, context)
+    project = _project_for_context(db, context, project_id)
+    try:
+        project = projects.update_project(
+            db,
+            project,
+            actor=_actor(context),
+            **payload.model_dump(exclude_unset=True),
+        )
+    except projects.ProjectError as err:
+        _raise_project_error(err)
+    return {
+        "project": projects.serialize_project(
+            db,
+            project,
+            include_money=True,
+            viewer_participant_id=_viewer_participant_id(db, context),
+        )
+    }
+
+
+@router.post("/projects/{project_id}/archive", tags=["projects"])
+def archive_project_api(
+    project_id: str,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Архивировать проект; повторный вызов идемпотентен."""
+    _csrf(request, context)
+    project = _project_for_context(db, context, project_id)
+    try:
+        project = projects.archive_project(db, project, actor=_actor(context))
+    except projects.ProjectError as err:
+        _raise_project_error(err)
+    return {
+        "project": projects.serialize_project(
+            db,
+            project,
+            include_money=True,
+            viewer_participant_id=_viewer_participant_id(db, context),
+        )
+    }
+
+
+# ---------- команда проекта ----------
+
+
+@router.get("/projects/{project_id}/members", tags=["projects"])
+def list_project_members_api(
+    project_id: str,
+    request: Request,
+    context: web.AuthContext = Depends(
+        company_roles("company_admin", "director", "developer")
+    ),
+    db: Session = Depends(get_db),
+):
+    """Команда проекта; разработчику не отдаются почты участников."""
+    project = _project_for_context(db, context, project_id, allow_member=True)
+    include_email = _include_money(context)
+    rows = projects.list_project_members(db, project)
+    return {
+        "members": [
+            _serialize_member(row, include_email=include_email) for row in rows
+        ]
+    }
+
+
+@router.post("/projects/{project_id}/members", tags=["projects"], status_code=201)
+def add_project_member_api(
+    project_id: str,
+    payload: ProjectMemberIn,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Добавить участника в команду проекта (только manager-роли)."""
+    _csrf(request, context)
+    project = _project_for_context(db, context, project_id)
+    try:
+        member = projects.add_project_member(
+            db,
+            project,
+            participant_id=payload.participant_id,
+            role=payload.role,
+            actor=_actor(context),
+        )
+    except projects.ProjectError as err:
+        if err.code == "participant_not_found":
+            _audit_participant_denied(db, context, payload.participant_id)
+        _raise_project_error(err)
+    return {
+        "member": _member_payload(
+            db, project, member.member_id, include_email=True
+        )
+    }
+
+
+@router.patch(
+    "/projects/{project_id}/members/{member_ref}", tags=["projects"]
+)
+def update_project_member_api(
+    project_id: str,
+    member_ref: str,
+    payload: ProjectMemberUpdateIn,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Изменить роль участника; `member_ref` — participant_id или user_id."""
+    _csrf(request, context)
+    project = _project_for_context(db, context, project_id)
+    try:
+        member = projects.resolve_member_ref(db, project, member_ref)
+        member = projects.update_project_member(
+            db,
+            project,
+            participant_id=member.participant_id,
+            role=payload.role,
+            actor=_actor(context),
+        )
+    except projects.ProjectError as err:
+        _raise_project_error(err)
+    return {
+        "member": _member_payload(
+            db, project, member.member_id, include_email=True
+        )
+    }
+
+
+@router.delete(
+    "/projects/{project_id}/members/{member_ref}", tags=["projects"]
+)
+def remove_project_member_api(
+    project_id: str,
+    member_ref: str,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Удалить участника; последний директор проекта удалить нельзя (409)."""
+    _csrf(request, context)
+    project = _project_for_context(db, context, project_id)
+    try:
+        member = projects.resolve_member_ref(db, project, member_ref)
+        projects.remove_project_member(
+            db,
+            project,
+            participant_id=member.participant_id,
+            actor=_actor(context),
+        )
+    except projects.ProjectError as err:
+        _raise_project_error(err)
+    return {"ok": True}
+
+
+# ---------- люди и приглашения ----------
+
+
+@router.get("/people", tags=["people"])
+def list_people_api(
+    request: Request,
+    q: str | None = None,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Список людей компании и ожидающих приглашений."""
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    rows = people.list_people(db, tenant_id, q=q)
+    invitations = people.list_pending_invitations(db, tenant_id)
+    return {
+        "people": [
+            _serialize_person(
+                row.participant,
+                row.user,
+                row.membership,
+                project_count=row.project_count,
+            )
+            for row in rows
+        ],
+        "invitations": [
+            _serialize_invitation(invitation) for invitation in invitations
+        ],
+    }
+
+
+@router.post("/people", tags=["people"], status_code=201)
+def create_person_api(
+    payload: PersonIn,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Создать карточку человека без учётной записи."""
+    _csrf(request, context)
+    assert context.tenant is not None
+    try:
+        person = people.create_person(
+            db,
+            tenant_id=context.tenant.tenant_id,
+            display_name=payload.display_name,
+            actor=_actor(context),
+        )
+    except people.PeopleError as err:
+        _raise_people_error(err)
+    return {"person": _serialize_person(person)}
+
+
+def _deliver_invitation_email(engine, notification_id: str) -> None:
+    """Фоновая доставка приглашения. Сырой токен не остается в БД."""
+    with Session(engine) as sess:
+        notification = sess.get(models.Notification, notification_id)
+        if notification is None:
+            return
+        delivered = notify.deliver(sess, notification, channels=("email",))
+        notification.text = None
+        notification.payload_json = {"delivered": delivered}
+        if not delivered:
+            notification.status = "failed"
+            notification.last_error = "email: SMTP не настроен или недоступен"
+        sess.commit()
+
+
+@router.post("/people/invite", tags=["people"], status_code=201)
+def invite_person_api(
+    payload: InviteIn,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Пригласить человека: ссылка отдается один раз, почта — в фоне."""
+    _csrf(request, context)
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    try:
+        invitation, raw_token = people.invite_person(
+            db,
+            tenant_id=tenant_id,
+            email=payload.email,
+            role=payload.role,
+            name=payload.name or "",
+            invited_by=_actor(context),
+            actor_role=context.role or "",
+        )
+    except people.PeopleError as err:
+        _raise_people_error(err)
+
+    link = people.invitation_link(raw_token)
+    notification_id = notify.queue(
+        db,
+        kind="auth_invitation",
+        recipient=invitation.email,
+        payload={
+            "invitation_id": invitation.invitation_id,
+            "tenant_id": tenant_id,
+        },
+        text=(
+            "Партнер: приглашение в компанию\n"
+            f"Ссылка действует {settings.invitation_ttl_days} дн.: {link}"
+        ),
+        tenant_id=tenant_id,
+    )
+    background_tasks.add_task(
+        _deliver_invitation_email, db.get_bind(), notification_id
+    )
+    return {
+        "invitation": _serialize_invitation(invitation),
+        "invitation_url": link,
+        "email_queued": bool(settings.smtp_host),
+    }

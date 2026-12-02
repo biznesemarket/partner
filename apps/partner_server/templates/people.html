@@ -1,0 +1,140 @@
+{% extends "shell.html" %}
+{% block title %}Люди — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Люди</h1>
+    <p class="muted">
+      Люди компании, их роли и доступы. Карточку можно завести без учётной записи,
+      а приглашение по почте свяжет человека с кабинетом.
+    </p>
+  </div>
+  <a class="button" href="#invite">Пригласить</a>
+</header>
+
+{% if created %}<div class="alert alert--ok" role="status">Человек добавлен.</div>{% endif %}
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+{% if invite_result %}
+<div class="alert alert--ok" role="status">
+  <p><strong>Приглашение для {{ invite_result.email }}</strong> — {{ invite_result.role_label }}</p>
+  <label class="field invite-link">
+    <span>Ссылка-приглашение</span>
+    <input type="text" value="{{ invite_result.url }}" readonly>
+  </label>
+  <p>Ссылка показывается один раз. Скопируйте её сейчас.</p>
+  {% if invite_result.email_queued %}
+  <p>Письмо поставлено в очередь.</p>
+  {% else %}
+  <p>SMTP не настроен — передайте ссылку вручную.</p>
+  {% endif %}
+</div>
+{% endif %}
+
+<section class="panel">
+  <h2>Люди компании</h2>
+  {% if people %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Имя</th>
+          <th scope="col">Email</th>
+          <th scope="col">Роль в компании</th>
+          <th scope="col">Проектов</th>
+          <th scope="col">Статус</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in people %}
+        <tr>
+          <td>{{ row.participant.display_name }}</td>
+          <td>{{ row.user.email if row.user else '—' }}</td>
+          <td>{{ role_labels.get(row.membership.role, row.membership.role) if row.membership else '—' }}</td>
+          <td>{{ row.project_count }}</td>
+          <td>
+            {% if row.participant.status == 'active' %}
+            <span class="badge badge--ok">активен</span>
+            {% else %}
+            <span class="badge badge--muted">{{ row.participant.status }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Пока нет людей. Добавьте человека или пришлите приглашение.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Приглашения</h2>
+  {% if invitations %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Email</th>
+          <th scope="col">Роль</th>
+          <th scope="col">Истекает</th>
+          <th scope="col">Статус</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for invitation in invitations %}
+        <tr>
+          <td>{{ invitation.email }}</td>
+          <td>{{ role_labels.get(invitation.role, invitation.role) }}</td>
+          <td>{{ invitation.expires_at[:10] if invitation.expires_at else '—' }}</td>
+          <td><span class="badge badge--muted">ожидает</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Ожидающих приглашений нет.</p>
+  {% endif %}
+</section>
+
+<section class="panel" id="invite">
+  <h2>Добавить человека</h2>
+  <p class="muted">Карточка без учётной записи: человек появится в командах проектов.</p>
+  <form class="form" method="post" action="/app/people">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="field">
+      <span>Имя</span>
+      <input type="text" name="display_name" value="{{ values.display_name }}" maxlength="255" required>
+    </label>
+    <div><button class="button" type="submit">Добавить человека</button></div>
+  </form>
+
+  <h2 class="section-title">Пригласить по почте</h2>
+  <p class="muted">Ссылка показывается один раз; письмо уходит, только если настроен SMTP.</p>
+  <form class="form" method="post" action="/app/people/invite">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="form-grid">
+      <label class="field">
+        <span>Email</span>
+        <input type="email" name="email" value="{{ values.email }}" maxlength="255" required>
+      </label>
+      <label class="field">
+        <span>Роль в компании</span>
+        <select name="role">
+          {% for code, label in roles.items() %}
+          <option value="{{ code }}"{% if values.role == code %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field field--full">
+        <span>Имя (необязательно)</span>
+        <input type="text" name="name" value="{{ values.name }}" maxlength="255">
+      </label>
+    </div>
+    <div><button class="button" type="submit">Пригласить по почте</button></div>
+  </form>
+</section>
+{% endblock %}

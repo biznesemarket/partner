@@ -1,0 +1,19 @@
+{% extends "shell.html" %}
+{% block title %}{{ section_title }} — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>{{ section_title }}</h1>
+    <p class="muted">Раздел появится в следующей фазе ролевых кабинетов.</p>
+  </div>
+</header>
+
+<section class="panel empty-state">
+  <div>
+    <h2>{{ section_title }}: пока пусто</h2>
+    <p class="muted">Здесь будут данные компании и действия роли. Сейчас доступен только каркас кабинета и вход по почте и паролю.</p>
+  </div>
+  <a class="button button--ghost" href="/app">Вернуться в обзор</a>
+</section>
+{% endblock %}

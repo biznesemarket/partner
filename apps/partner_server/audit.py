@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from . import models
 
 
-def record(
+def add(
     sess: Session,
     *,
     actor: str,
@@ -28,7 +28,7 @@ def record(
     tenant_id: str | None = None,
     project_id: str | None = None,
 ) -> str:
-    """Запись в журнал. Возвращает audit_id."""
+    """Добавить запись в журнал без commit (в транзакции вызывающего)."""
     audit_id = uuid.uuid4().hex
     sess.add(
         models.AuditLog(
@@ -44,6 +44,35 @@ def record(
             new_value=new_value,
             meta=meta,
         )
+    )
+    return audit_id
+
+
+def record(
+    sess: Session,
+    *,
+    actor: str,
+    entity: str,
+    entity_id: str,
+    action: str,
+    old_value: dict | None = None,
+    new_value: dict | None = None,
+    meta: dict | None = None,
+    tenant_id: str | None = None,
+    project_id: str | None = None,
+) -> str:
+    """Запись в журнал. Возвращает audit_id."""
+    audit_id = add(
+        sess,
+        actor=actor,
+        entity=entity,
+        entity_id=entity_id,
+        action=action,
+        old_value=old_value,
+        new_value=new_value,
+        meta=meta,
+        tenant_id=tenant_id,
+        project_id=project_id,
     )
     sess.commit()
     return audit_id

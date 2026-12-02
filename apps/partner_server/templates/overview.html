@@ -1,0 +1,31 @@
+{% extends "shell.html" %}
+{% block title %}Обзор — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Обзор</h1>
+    <p class="muted">{{ subtitle }}</p>
+  </div>
+</header>
+
+<section class="stats" aria-label="Ключевые показатели">
+  {% for card in stats %}
+  <article class="card stat">
+    <p class="stat__label">{{ card.label }}</p>
+    <p class="stat__value">{{ card.value }}</p>
+    {% if card.hint %}<p class="stat__hint">{{ card.hint }}</p>{% endif %}
+  </article>
+  {% endfor %}
+</section>
+
+<section class="panel empty-state">
+  <div>
+    <h2>{{ empty_title }}</h2>
+    <p class="muted">{{ empty_text }}</p>
+  </div>
+  {% if empty_href %}
+  <a class="button button--ghost" href="{{ empty_href }}">{{ empty_label }}</a>
+  {% endif %}
+</section>
+{% endblock %}

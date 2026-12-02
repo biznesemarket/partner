@@ -2,10 +2,10 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 3.0 |
-| Дата | 2026-11-28 |
-| Заменяет | 2.2 (пул, коэффициенты, HMAC-секрет устройства) |
-| Связанные | ADR-0027, ADR-0026, equity-model, apps/partner_server/models.py, migrations/versions/0010_project_equity.py |
+| Версия | 3.2 |
+| Дата | 2026-12-01 |
+| Заменяет | 3.1 (без изменений расчетных таблиц) |
+| Связанные | ADR-0027, ADR-0026, equity-model, apps/partner_server/models.py, migrations/versions/0010_project_equity.py, 0011_legal_documents.py, 0012_auth_users.py, 0013_projects_team.py |
 | Статус | Реализовано: ORM + Alembic; SQLite (demo) и PostgreSQL (prod) |
 
 ## 1. Реализация и единицы
@@ -24,8 +24,9 @@ INTEGER, доля — `Decimal` в TEXT (18 знаков; в отчетах — 
 | Таблица | Назначение | Ключи |
 |---|---|---|
 | tenants | организации-клиенты | tenant_id |
-| projects | проекты организации | project_id, FK tenant |
-| participants | люди в организации | participant_id, status |
+| projects | проекты организации | project_id, FK tenant, name_key, archived_at |
+| participants | люди в организации | participant_id, status, FK user (NULL) |
+| project_members | команда проекта и роли в нем | member_id, FK project/participant, role, removed_at |
 | identities | аккаунты платформ ↔ человек | identity_id, FK participant |
 | policies | версии политик проекта | policy_id, FK project, policy_version, sha256 |
 | project_rates | ставка проекта по умолчанию с датами | project_id, effective_from, value_cents |
@@ -48,8 +49,25 @@ INTEGER, доля — `Decimal` в TEXT (18 знаков; в отчетах — 
 | repo_facts | факты веток/коммитов/PR | fact_id, project_id, kind |
 | devices | устройства с публичным ключом Ed25519 | device_id, participant_id, public_key, status |
 | legal_documents | сгенерированные PDF по утвержденным шаблонам | document_id, project_id, kind, template_version, sha256 |
+| users | вход в кабинеты по почте/паролю | user_id, email (unique), password_hash, is_superadmin |
+| user_sessions | cookie-сессии кабинетов | session_id, token_hash (unique), csrf_token, expires_at |
+| tenant_memberships | роль пользователя в компании | membership_id, user_id, tenant_id, role |
+| invitations | одноразовые приглашения | invitation_id, token_hash (unique), email, role, status |
 
-### 2.1 DayRecord (ADR-0027)
+### 2.1 Кабинеты: пользователи и доступы (Фаза 1)
+
+- `users`: `email` уникален и нормализуется (lower/strip); пароль — только
+  scrypt-хеш; `status` (`active/disabled`); `is_superadmin` — платформенный
+  флаг, не членство.
+- `user_sessions`: в БД sha256 cookie-токена, `csrf_token` для мутаций,
+  `active_tenant_id` — выбранная компания, `expires_at`, `revoked_at`.
+- `tenant_memberships`: уникальная пара `(user_id, tenant_id)`; роли
+  `company_admin`, `director`, `developer`, `lawyer`, `accountant`.
+- `invitations`: в БД sha256 токена; `status`
+  (`pending/accepted/revoked/expired`); срок по умолчанию 7 дней.
+  Приглашение одноразовое; повторная выдача отзывает прежнее pending.
+
+### 2.2 DayRecord (ADR-0027)
 
 | Поле | Тип | Смысл |
 |---|---|---|
@@ -74,7 +92,7 @@ INTEGER, доля — `Decimal` в TEXT (18 знаков; в отчетах — 
 `cap_unmet` на дне хранит 0 при закрытии; нехватка из-за порога
 фиксируется `equity_adjustments` при переоценке.
 
-### 2.2 Ставки и оценки
+### 2.3 Ставки и оценки
 
 `project_rates`:
 
@@ -99,7 +117,7 @@ created_at
 Ставка участника приоритетнее ставки проекта. Обе действуют с даты и
 только на новые дни. Заднее число запрещено (V-04).
 
-### 2.3 Корректировки лимита
+### 2.4 Корректировки лимита
 
 `equity_adjustments` — append-only записи при переоценке, когда порог
 требует больше 100%:
@@ -111,6 +129,55 @@ requested_share, allocated_share, unmet_share, reason, created_at
 
 Уже принятые доли не меняются. Доля основателя — вычисляемый остаток
 до 100%, отдельной колонки нет.
+
+### 2.5 Проекты, команда и люди (Фаза 2)
+
+`projects` дополняется полями карточки проекта:
+
+| Поле | Тип | Смысл |
+|---|---|---|
+| description | TEXT (2000) | описание проекта, по умолчанию `""` |
+| currency | TEXT (3) | валюта, по умолчанию `RUB` (три заглавные латинские буквы) |
+| name_key | TEXT (255), NULL | нормализованное имя (`strip` + схлопывание пробелов + `casefold`) для поиска дублей |
+| archived_at | TEXT (32), NULL | момент архивации (ISO UTC); NULL — активный проект |
+| created_at | TEXT (32), NULL | момент создания (ISO UTC) |
+| created_by | TEXT (64), NULL | `user_id` создателя |
+
+Уникальность имени: уникальный индекс `(tenant_id, name_key)`
+(`uq_projects_tenant_name_key`). Дубликат имени без учета регистра →
+409 `project_name_conflict`. У legacy-проектов `name_key` может быть NULL
+(прямое создание `Project` в тестах); NULL не конфликтует с уникальным
+индексом. Архивный проект скрыт из списка по умолчанию, но доступен по
+прямому ID; мутации архивного проекта запрещены (`project_archived`).
+
+`participants` получает `user_id` (NULL → `users.user_id`): карточка
+человека может существовать без учетной записи и связывается с кабинетом
+при принятии приглашения. Уникальность `(tenant_id, user_id)`
+(`uq_participant_tenant_user`): один пользователь — один человек в компании.
+
+`project_members` — команда проекта:
+
+```text
+member_id, project_id, participant_id, role, created_at, created_by, removed_at
+```
+
+- `role` ∈ `director`, `developer`, `lawyer`, `accountant`
+  (`ck_project_member_role`); роли команды проекта не дают доступа к
+  кабинету — только к проекту.
+- Уникальность `(project_id, participant_id)` (`uq_project_member`):
+  один участник — одна роль в проекте; индекс
+  `(participant_id, project_id)` ускоряет выборку «мои проекты».
+- Удаление — soft-remove: `removed_at` помечает историю, строка не
+  удаляется; повторное добавление снимает `removed_at` и меняет роль.
+- Последнего директора проекта нельзя понизить или удалить (`last_director`,
+  409).
+
+Правило предметной области: команда проекта — это `participants`
+(карточки людей), а не `users` (аккаунты). Приглашение по почте создает
+`invitations`; при принятии создается/находится `users`, членство
+`tenant_memberships` и `participants` (через `ensure_participant_for_user`),
+после чего человек появляется в «Людях» и может быть добавлен в команду
+проекта.
 
 ## 3. HTTP API
 
@@ -146,9 +213,25 @@ requested_share, allocated_share, unmet_share, reason, created_at
 | /v1/connectors/{forge}/webhook | POST | вебхук git-платформы |
 | /v1/connectors/{forge}/import | POST | backfill фактов |
 | /v1/connectors/facts, /v1/connectors/events | GET | факты и журнал доставок |
+| /auth/login, /auth/logout, /auth/me | POST/POST/GET | вход, выход, текущий пользователь |
+| /auth/invitations/accept | POST | принять приглашение и задать пароль |
+| /auth/password/forgot, /auth/password/reset | POST | ссылка сброса и новый пароль |
+| /v1/projects | GET/POST | список проектов и создание проекта (cookie-сессия, CSRF на POST) |
+| /v1/projects/{id} | GET/PATCH | карточка проекта: чтение и изменение (manager-роли) |
+| /v1/projects/{id}/archive | POST | архивация проекта (идемпотентно) |
+| /v1/projects/{id}/members, /v1/projects/{id}/members/{ref} | GET/POST/PATCH/DELETE | команда проекта: список, добавление, смена роли, soft-remove |
+| /v1/people, /v1/people/invite | GET/POST | люди компании, карточка без аккаунта, приглашение |
+| /app/projects, /app/projects/new, /app/projects/{id} | GET/POST | страницы проектов: список, создание, карточка (обзор/команда/настройки) |
+| /app/people | GET/POST | страница людей: список, создание карточки, приглашение |
+| /app, /app/{section} | GET | кабинеты ролей (Jinja2, cookie-сессия) |
 
 Аутентификация: Bearer при заданном `PARTNER_API_TOKEN`; tenant-токены
 `PARTNER_TENANT_TOKENS`; demo-режим без токена — только local.
+Кабинеты `/app` используют httpOnly cookie-сессию (в БД sha256 токена),
+CSRF double-submit и серверные проверки ролей. Те же cookie-сессия и
+CSRF-заголовок `X-CSRF-Token` действуют для ролевых JSON-эндпоинтов
+`/v1/projects*` и `/v1/people*`; Bearer-токены и `/dashboard` остаются без
+изменений.
 Подпись heartbeat — Ed25519: устройство хранит приватный ключ, сервер —
 публичный. HMAC-секрет устройства в БД не хранится.
 
@@ -169,6 +252,11 @@ tenants 1──n projects 1──n policies
                               └── n equity_adjustments
 participants 1──n identities
 participants 1──n devices (public_key, status)
+projects 1──n project_members n──1 participants
+participants 0──1 users (user_id, NULL без аккаунта)
+users 1──n user_sessions
+users 1──n tenant_memberships n──1 tenants
+tenants 1──n invitations
 snapshots (агрегация месяца)
 notifications (tenant/project)
 audit_logs (tenant/project)
@@ -190,6 +278,15 @@ audit_logs (tenant/project)
 | Корректировка не меняет день | append-only; эффективная сумма и доля = запись + Σ дельт |
 | Лимит 100% | base share sum ≤ 1; сверх — pending/cap_unmet |
 | Доля основателя | вычисляется: 1 − сумма текущих долей |
+| Уникальная почта пользователя | unique `users.email` (нормализованный lower/strip) |
+| Одно членство на компанию | unique `(user_id, tenant_id)` |
+| Одноразовое приглашение | unique `invitations.token_hash` + статусная проверка |
+| Одна активная cookie-сессия на токен | unique `user_sessions.token_hash` |
+| Уникальное имя проекта в компании | unique `(tenant_id, name_key)`; дубликат без учета регистра → 409 |
+| Один участник на пользователя в компании | unique `(tenant_id, user_id)` в `participants` |
+| Один участник — одна роль в проекте | unique `(project_id, participant_id)`; soft-remove через `removed_at` |
+| Последний директор проекта | нельзя понизить/удалить (`last_director`, 409) |
+| Архив вместо удаления проекта | `archived_at`; список скрывает, прямой просмотр и аудит работают |
 
 ## 6. Миграция
 
@@ -199,6 +296,17 @@ audit_logs (tenant/project)
 `cap_unmet`), `adjustments.delta_share` и заменяет `devices.secret`
 на `devices.public_key`. `0011_legal_documents.py` добавляет
 `notifications.attachment_path/name` и журнал `legal_documents`.
+`0012_auth_users.py` добавляет `users`, `user_sessions`,
+`tenant_memberships`, `invitations` (Фаза 1 кабинетов); расчетные
+таблицы не меняются.
+`0013_projects_team.py` добавляет к `projects` поля `description`,
+`currency`, `name_key`, `archived_at`, `created_at`, `created_by` с backfill
+`name_key` через `casefold`, уникальный индекс `(tenant_id, name_key)` и
+индекс `(tenant_id, archived_at)`; к `participants` — `user_id` и
+уникальность `(tenant_id, user_id)`; создает `project_members`. Шаги
+идемпотентны (проверка наличия колонок/индексов/таблиц). Дубликаты имен без
+учета регистра автоматически не чинятся: до выката данные нужно почистить,
+иначе создание уникального индекса упадет. Расчетные таблицы не меняются.
 Старые данные не мигрируются: в эксплуатации нет старых устройств
 и начислений (ADR-0027 §1).
 
@@ -208,6 +316,12 @@ audit_logs (tenant/project)
 инструментов, коммиты. Не хранятся: содержимое файлов, переписка,
 скриншоты, код. Сырые события удаляются через `raw_events_retention_days`
 (90); интервалы и дневные записи — бессрочно как доказательная база.
+
+Кабинеты: пароль хранится только как scrypt-хеш; cookie-сессии,
+приглашения и reset-токены — только sha256 в
+`users`/`invitations`/`user_sessions`. Сырой reset-токен существует в
+исходящем уведомлении до попытки доставки и затем удаляется; в cookie —
+только cookie-сессия.
 
 ## 8. Примеры строк
 
@@ -226,7 +340,9 @@ devices: dev-…, participant=dev1, public_key=ed25519:…, status=active
 
 | Версия | Дата | Изменение |
 |---|---|---|
-| 2.2 | 2026-11-14 | v1.2 tenant/RBAC: tenant-токены, DayRecord.project_id, project-scoped day_id |
-| 2.1 | 2026-11-13 | M6: disputes и notifications, миграция 0002_m6 |
 | 2.0 | 2026-11-13 | M4: ORM + Alembic, HTTP API, union на сервисном слое |
+| 2.1 | 2026-11-13 | M6: disputes и notifications, миграция 0002_m6 |
+| 2.2 | 2026-11-14 | v1.2 tenant/RBAC: tenant-токены, DayRecord.project_id, project-scoped day_id |
 | 3.0 | 2026-11-28 | ADR-0027: проектные ставки/оценки, share/Vmax/pending/cap_unmet, Ed25519, миграция 0010 |
+| 3.1 | 2026-12-01 | Фаза 1 кабинетов: users, user_sessions, tenant_memberships, invitations (/app, /auth, cookie+CSRF), миграция 0012 |
+| 3.2 | 2026-12-01 | Фаза 2: projects (name_key, archived_at, created_*), participants.user_id, project_members, эндпоинты /v1/projects и /v1/people, миграция 0013 |

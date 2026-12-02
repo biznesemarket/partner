@@ -1,0 +1,97 @@
+{% extends "shell.html" %}
+{% block title %}{{ 'Мои проекты' if is_developer else 'Проекты' }} — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>{{ 'Мои проекты' if is_developer else 'Проекты' }}</h1>
+    <p class="muted">
+      {% if is_developer %}
+      Проекты, в которых вы участвуете. Деньги, настройки и почты коллег скрыты.
+      {% else %}
+      Проекты компании, команда, ставки и оценки. Архив хранит завершённые проекты.
+      {% endif %}
+    </p>
+  </div>
+  {% if can_manage %}
+  <a class="button" href="/app/projects/new">Добавить проект</a>
+  {% endif %}
+</header>
+
+<form class="toolbar" method="get" action="/app/projects" role="search">
+  <label class="field toolbar__search">
+    <span>Поиск по названию</span>
+    <input type="search" name="q" value="{{ q }}" placeholder="Например, Альфа">
+  </label>
+  <label class="field">
+    <span>Показ</span>
+    <select name="archived">
+      <option value="0"{% if not archived %} selected{% endif %}>Активные</option>
+      <option value="1"{% if archived %} selected{% endif %}>Архив</option>
+    </select>
+  </label>
+  <button class="button button--ghost" type="submit">Применить</button>
+</form>
+
+{% if projects %}
+<div class="table-wrap panel">
+  <table class="table">
+    <thead>
+      <tr>
+        <th scope="col">Название</th>
+        <th scope="col">Статус</th>
+        <th scope="col">Команда</th>
+        {% if money_visible %}
+        <th scope="col">Ставка</th>
+        <th scope="col">Оценка</th>
+        <th scope="col">Начислено</th>
+        {% endif %}
+        <th scope="col">Часы</th>
+        <th scope="col">Доля</th>
+        <th scope="col">Создан</th>
+        <th scope="col">Действия</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for project in projects %}
+      <tr>
+        <td><a href="/app/projects/{{ project.project_id }}">{{ project.name }}</a></td>
+        <td>
+          {% if project.archived_at %}
+          <span class="badge badge--muted">архив</span>
+          {% else %}
+          <span class="badge badge--ok">активен</span>
+          {% endif %}
+        </td>
+        <td>{{ project.members_count }}</td>
+        {% if money_visible %}
+        <td>{{ project.policy.rate_cents_per_hour|rub_cents }}/ч</td>
+        <td>{{ project.policy.valuation_rub|rub }}</td>
+        <td><span title="Появится в Фазе 3">—</span></td>
+        {% endif %}
+        <td><span title="Появится в Фазе 3">—</span></td>
+        <td><span title="Появится в Фазе 3">—</span></td>
+        <td>{{ project.created_at[:10] if project.created_at else '—' }}</td>
+        <td><a class="button button--ghost" href="/app/projects/{{ project.project_id }}">Открыть</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<section class="panel empty-state">
+  <div>
+    {% if is_developer %}
+    <h2>Вас ещё не добавили в проект</h2>
+    <p class="muted">Когда директор добавит вас в команду, проект появится здесь.</p>
+    {% else %}
+    <h2>Создайте первый проект</h2>
+    <p class="muted">Проект объединяет команду, ставку, оценку и политику расчёта.</p>
+    {% endif %}
+  </div>
+  {% if can_manage %}
+  <a class="button" href="/app/projects/new">Добавить проект</a>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}
