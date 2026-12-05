@@ -154,6 +154,21 @@
 | POST | `/v1/people` | Создать карточку человека без учётной записи. |
 | POST | `/v1/people/invite` | Пригласить человека: ссылка отдается один раз, почта — в фоне. |
 
+### Договоры
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/v1/contracts` | Реестр договоров компании с фильтрами по проекту, участнику и статусу. |
+| POST | `/v1/contracts` | Создать черновик договора и связанный PDF. |
+| GET | `/v1/contracts/{contract_id}/file` | PDF черновика или подписанного договора; файлы только из docs dir. |
+| POST | `/v1/contracts/{contract_id}/remind` | Напомнить участнику о подписании (sent/viewed). |
+| POST | `/v1/contracts/{contract_id}/send` | Отправить договор участнику; повторная отправка — resent. |
+| POST | `/v1/contracts/{contract_id}/signed` | Загрузить подписанный PDF от имени менеджера/юриста. |
+| GET | `/v1/me/documents` | Свои договоры разработчика; без карточки участника — пусто. |
+| POST | `/v1/me/documents/{contract_id}/decline` | Отклонить свой договор с причиной. |
+| GET | `/v1/me/documents/{contract_id}/file` | PDF своего договора; просмотр черновика sent → viewed. |
+| POST | `/v1/me/documents/{contract_id}/signed` | Загрузить подписанный PDF своего договора. |
+
 ### Мои данные
 
 | Метод | Путь | Назначение |
@@ -176,8 +191,12 @@
 | `Body_accept_invitation_auth_invitations_accept_post` | — | `token`, `name`, `password`, `password_confirm`, `csrf_token` |
 | `Body_login_auth_login_post` | — | `email`, `password`, `csrf_token`, `next` |
 | `Body_logout_auth_logout_post` | — | `csrf_token` |
+| `Body_me_upload_signed_api_v1_me_documents__contract_id__signed_post` | `file` | `file` |
 | `Body_password_forgot_auth_password_forgot_post` | — | `email`, `csrf_token` |
 | `Body_password_reset_auth_password_reset_post` | — | `token`, `password`, `password_confirm`, `csrf_token` |
+| `Body_upload_signed_api_v1_contracts__contract_id__signed_post` | `file` | `file` |
+| `ContractCreateIn` | `project_id`, `participant_id`, `kind` | `project_id`, `participant_id`, `kind`, `data` |
+| `ContractDeclineIn` | `reason` | `reason` |
 | `DeviceIn` | `participant_id`, `public_key` | `participant_id`, `public_key`, `label` |
 | `DisputeIn` | `participant_id`, `opened_by`, `reason` | `participant_id`, `opened_by`, `reason`, `interval_ids` |
 | `DisputeResolveIn` | `decided_by`, `decision` | `decided_by`, `decision`, `delta_cents`, `resolution` |
