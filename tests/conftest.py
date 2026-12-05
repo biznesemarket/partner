@@ -91,6 +91,37 @@ def factory(tmp_path):
 
 
 @pytest.fixture()
+def legal_ready(tmp_path):
+    """Юрмодуль готов к генерации: состояние и PDF-каталог в tmp_path.
+
+    Утверждает шаблоны версии 2.0 (G-09) и временно подменяет
+    settings.legal_file/legal_docs_dir; в finally возвращает оба прежних
+    значения через object.__setattr__ (settings — frozen dataclass).
+    """
+    from partner_server import legal
+    from partner_server.config import settings
+
+    old_file = settings.legal_file
+    old_docs = settings.legal_docs_dir
+    state_path = tmp_path / "legal.yaml"
+    docs_dir = tmp_path / "legal-docs"
+    object.__setattr__(settings, "legal_file", str(state_path))
+    object.__setattr__(settings, "legal_docs_dir", str(docs_dir))
+    try:
+        legal.approve_templates(
+            state_path,
+            version="2.0",
+            actor="юрист",
+            pdf_enabled=True,
+            evidence="шаблоны проверены для теста",
+        )
+        yield state_path
+    finally:
+        object.__setattr__(settings, "legal_file", old_file)
+        object.__setattr__(settings, "legal_docs_dir", old_docs)
+
+
+@pytest.fixture()
 def client(factory, tmp_path):
     from partner_server.config import settings
 

@@ -852,7 +852,7 @@ def render_template(template: str, data: dict) -> str:
     return _TEMPLATE_FIELD.sub(replace, template)
 
 
-def generate_document(
+def render_document(
     sess: Session,
     project: models.Project,
     *,
@@ -860,8 +860,12 @@ def generate_document(
     recipient: str,
     data: dict,
     actor: str,
+    contract_id: str | None = None,
 ) -> dict:
-    """Сгенерировать PDF по утвержденному шаблону и поставить письмо в очередь."""
+    """Создать PDF по утвержденному шаблону и запись LegalDocument.
+
+    Письмо не ставится в очередь: доставка — отдельный шаг deliver_document.
+    """
     state = load_state(pathlib.Path(settings.legal_file))
     status = template_status(state)
     if not status["generation_allowed"]:
@@ -890,29 +894,6 @@ def generate_document(
         raise LegalError(err.code, err.message) from err
     pdf_bytes = pdf_path.read_bytes()
     digest = hashlib.sha256(pdf_bytes).hexdigest()
-    cover = (
-        f"Документ «{DOCUMENT_TITLES.get(kind, kind)}» по проекту "
-        f"{project.name} ({project.project_id}) сформирован. PDF во вложении; "
-        f"sha256 {digest[:16]}…; версия шаблона {status['template_version']}. "
-        "Подписание — вне системы."
-    )
-    notification_id = notify.queue(
-        sess,
-        kind="legal_document",
-        recipient=recipient,
-        payload={
-            "document_id": document_id,
-            "kind": kind,
-            "template_version": status["template_version"],
-            "sha256": digest,
-            "pdf_path": str(pdf_path),
-        },
-        text=cover,
-        tenant_id=project.tenant_id,
-        project_id=project.project_id,
-        attachment_path=str(pdf_path),
-        attachment_name=f"{kind}-{project.project_id}.pdf",
-    )
     sess.add(
         models.LegalDocument(
             document_id=document_id,
@@ -924,27 +905,93 @@ def generate_document(
             data_json=data,
             pdf_path=str(pdf_path),
             sha256=digest,
-            notification_id=notification_id,
+            notification_id=None,
+            contract_id=contract_id,
             created_at=_now_iso(),
         )
     )
     sess.commit()
-    delivered = notify.deliver(
-        sess, sess.get(models.Notification, notification_id), channels=("email",)
-    )
     return {
-        "status": "generated",
         "document_id": document_id,
         "kind": kind,
         "template_version": status["template_version"],
         "pdf_path": str(pdf_path),
         "attachment_name": f"{kind}-{project.project_id}.pdf",
         "sha256": digest,
-        "notification_id": notification_id,
-        "email_delivered": delivered,
         "recipient": recipient,
         "actor": actor,
     }
+
+
+def deliver_document(
+    sess: Session,
+    document_id: str,
+    *,
+    recipient: str | None = None,
+    text: str | None = None,
+    kind: str = "legal_document",
+) -> dict:
+    """Поставить письмо с PDF-вложением в очередь и доставить по email."""
+    document = sess.get(models.LegalDocument, document_id)
+    if document is None:
+        raise LegalError("document_not_found", f"документ {document_id!r} не найден")
+    recipient = recipient or document.recipient
+    title = DOCUMENT_TITLES.get(document.kind, document.kind)
+    project = sess.get(models.Project, document.project_id)
+    project_label = (
+        f"{project.name} ({project.project_id})"
+        if project is not None
+        else document.project_id
+    )
+    cover = text or (
+        f"Документ «{title}» по проекту {project_label} сформирован. "
+        f"PDF во вложении; sha256 {document.sha256[:16]}…; "
+        f"версия шаблона {document.template_version}. Подписание — вне системы."
+    )
+    notification_id = notify.queue(
+        sess,
+        kind=kind,
+        recipient=recipient,
+        payload={
+            "document_id": document.document_id,
+            "kind": document.kind,
+            "template_version": document.template_version,
+            "sha256": document.sha256,
+            "pdf_path": document.pdf_path,
+        },
+        text=cover,
+        tenant_id=document.tenant_id,
+        project_id=document.project_id,
+        attachment_path=document.pdf_path,
+        attachment_name=f"{document.kind}-{document.project_id}.pdf",
+    )
+    document.notification_id = notification_id
+    sess.commit()
+    delivered = notify.deliver(
+        sess, sess.get(models.Notification, notification_id), channels=("email",)
+    )
+    return {
+        "notification_id": notification_id,
+        "email_delivered": delivered,
+        "recipient": recipient,
+    }
+
+
+def generate_document(
+    sess: Session,
+    project: models.Project,
+    *,
+    kind: str,
+    recipient: str,
+    data: dict,
+    actor: str,
+) -> dict:
+    """Сгенерировать PDF по утвержденному шаблону и доставить письмо."""
+    rendered = render_document(
+        sess, project, kind=kind, recipient=recipient, data=data, actor=actor
+    )
+    delivery = deliver_document(sess, rendered["document_id"], recipient=recipient)
+    return {**rendered, **delivery, "status": "generated"}
 
 
 def list_documents(
