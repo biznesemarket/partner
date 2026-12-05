@@ -193,7 +193,12 @@ def list_contracts(
     if status is not None:
         stmt = stmt.where(models.Contract.status == status)
     rows = list(
-        db.scalars(stmt.order_by(models.Contract.created_at.desc())).all()
+        db.scalars(
+            stmt.order_by(
+                models.Contract.created_at.desc(),
+                models.Contract.contract_id.desc(),
+            )
+        ).all()
     )
     expire_due(db, rows)
     return rows

@@ -173,6 +173,33 @@ def test_create_contract_removes_document_when_insert_fails(
         assert list(pathlib.Path(settings.legal_docs_dir).glob("*.pdf")) == []
 
 
+def test_create_contract_rejects_foreign_tenant_participant(legal_ready, factory):
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        s.add(models.Tenant(tenant_id="other", name="Другая компания"))
+        s.add(
+            models.Participant(
+                participant_id="dev-other", tenant_id="other",
+                display_name="Чужой участник",
+            )
+        )
+        s.commit()
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.create_contract(
+                s, project, participant_id="dev-other", kind="contract",
+                data=MIN_CONTRACT_DATA_EDITABLE, actor="user:usr-1",
+            )
+        assert err.value.code == "participant_not_found"
+        assert err.value.status == 404
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.create_contract(
+                s, project, participant_id="missing", kind="contract",
+                data=MIN_CONTRACT_DATA_EDITABLE, actor="user:usr-1",
+            )
+        assert err.value.code == "participant_not_found"
+        assert err.value.status == 404
+
+
 def test_create_contract_rejects_non_member_and_unknown_kind(legal_ready, factory):
     with factory() as s:
         project = s.get(models.Project, "partner")
