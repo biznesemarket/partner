@@ -1,0 +1,18 @@
+{% extends "shell.html" %}
+{% block title %}Нет компании — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">Доступ</p>
+    <h1>Нет активной компании</h1>
+    <p class="muted">Учётная запись активна, но членство в компании не найдено.</p>
+  </div>
+</header>
+
+<section class="panel empty-state">
+  <div>
+    <h2>Попросите администратора компании</h2>
+    <p class="muted">Администратор пригласит вас по почте {{ user.email }}. После принятия приглашения появится доступ к кабинету.</p>
+  </div>
+</section>
+{% endblock %}

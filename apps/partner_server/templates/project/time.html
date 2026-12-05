@@ -1,0 +1,147 @@
+{% if resolved %}<div class="alert alert--ok" role="status">Решение по спору сохранено.</div>{% endif %}
+{% if time_data is none %}
+<section class="panel">
+  <h2>Время и флаги</h2>
+  <p class="muted">Нет данных за выбранный месяц.</p>
+</section>
+{% else %}
+<section class="panel">
+  <h2>Дни месяца</h2>
+  {% if time_data.days %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Дата</th>
+          <th scope="col">Участник</th>
+          <th scope="col" class="num">Часы</th>
+          <th scope="col" class="num">Сумма</th>
+          <th scope="col" class="num">Эффективно</th>
+          <th scope="col">Флаги</th>
+          <th scope="col">Спор</th>
+          <th scope="col" class="actions">День</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in time_data.days %}
+        <tr>
+          <td>{{ row.date }}</td>
+          <td>{{ row.display_name }}</td>
+          <td class="num">{{ row.paid_hours|num }}</td>
+          <td class="num">{{ row.amount_cents|rub_cents }}</td>
+          <td class="num">{{ row.effective_amount_cents|rub_cents }}</td>
+          <td>
+            {% for flag in row.flags %}
+            <span class="badge badge--warn">{{ flag.code }}</span>
+            {% else %}
+            <span class="muted">—</span>
+            {% endfor %}
+          </td>
+          <td>
+            {% for dispute in row.disputes %}
+            <span class="badge{% if dispute.status == 'open' %} badge--warn{% elif dispute.status == 'resolved' %} badge--ok{% else %} badge--muted{% endif %}">{{ dispute.status }}</span>
+            {% else %}
+            <span class="muted">—</span>
+            {% endfor %}
+          </td>
+          <td class="actions">
+            <a class="button button--ghost" href="/app/projects/{{ project.project_id }}/days/{{ row.date }}{% if not is_developer %}?participant_id={{ row.participant_id }}{% endif %}">Открыть день</a>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">За выбранный месяц нет закрытых дней.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Флаги</h2>
+  {% if time_data.flags %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Дата</th>
+          <th scope="col">Участник</th>
+          <th scope="col">Код</th>
+          <th scope="col">Деталь</th>
+          <th scope="col" class="num">Часы</th>
+          <th scope="col" class="num">Сумма</th>
+          <th scope="col" class="num">Эффективно</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for flag in time_data.flags %}
+        <tr>
+          <td>{{ flag.date }}</td>
+          <td>{{ flag.display_name }}</td>
+          <td><code>{{ flag.code }}</code></td>
+          <td>{{ flag.detail or '—' }}</td>
+          <td class="num">{{ flag.paid_hours|num }}</td>
+          <td class="num">{{ flag.amount_rub|rub }}</td>
+          <td class="num">{{ flag.effective_amount_rub|rub }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Флагов за выбранный месяц нет.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Споры</h2>
+  {% if time_data.disputes %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Дата</th>
+          <th scope="col">Участник</th>
+          <th scope="col">Причина</th>
+          <th scope="col">Дедлайн</th>
+          <th scope="col">Статус</th>
+          {% if can_manage %}<th scope="col" class="actions">Действия</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for dispute in time_data.disputes %}
+        <tr>
+          <td>{{ dispute.date }}</td>
+          <td>{{ dispute.display_name }}</td>
+          <td>{{ dispute.reason }}</td>
+          <td>{{ dispute.window_deadline }}</td>
+          <td>
+            <span class="badge{% if dispute.status == 'open' %} badge--warn{% elif dispute.status == 'resolved' %} badge--ok{% elif dispute.status == 'rejected' %} badge--muted{% else %} badge--danger{% endif %}">{{ dispute.status }}</span>
+            {% if dispute.resolution %}<div class="muted">{{ dispute.resolution }}</div>{% endif %}
+          </td>
+          {% if can_manage %}
+          <td class="actions">
+            {% if dispute.status == 'open' %}
+            <form class="inline-form" method="post" action="/app/projects/{{ project.project_id }}/disputes/{{ dispute.dispute_id }}/resolve">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="month" value="{{ month }}">
+              <input type="text" name="delta_rub" inputmode="decimal" placeholder="Δ ₽" aria-label="Корректировка в рублях">
+              <input type="text" name="resolution" placeholder="Решение" aria-label="Решение">
+              <button class="button" type="submit" name="decision" value="approved">Одобрить</button>
+              <button class="button button--ghost" type="submit" name="decision" value="rejected">Отклонить</button>
+            </form>
+            {% else %}
+            <span class="muted">Решение принято</span>
+            {% endif %}
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Споров за выбранный месяц нет.</p>
+  {% endif %}
+</section>
+{% endif %}

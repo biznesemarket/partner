@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Вход — Партнер{% endblock %}
+{% block body_class %}auth-body{% endblock %}
+{% block content %}
+<main class="auth">
+  <section class="auth__panel">
+    <a class="brand brand--auth" href="/">
+      <span class="brand__mark" aria-hidden="true">П</span>
+      <span class="brand__text"><strong>Партнер</strong><small>кабинеты</small></span>
+    </a>
+    <h1>Вход в кабинет</h1>
+    <p class="muted">Почта и пароль, выданные администратором компании.</p>
+    {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+    {% if notice %}<div class="alert alert--ok" role="status">{{ notice }}</div>{% endif %}
+    <form method="post" action="/auth/login" class="form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="next" value="{{ next_url }}">
+      <label class="field">Почта
+        <input type="email" name="email" value="{{ email or '' }}" required autofocus autocomplete="username">
+      </label>
+      <label class="field">Пароль
+        <input type="password" name="password" required autocomplete="current-password">
+      </label>
+      <button class="button button--block" type="submit">Войти</button>
+    </form>
+    <p class="auth__links"><a href="/app/password/forgot">Забыли пароль?</a></p>
+  </section>
+</main>
+{% endblock %}

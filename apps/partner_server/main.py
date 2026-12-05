@@ -12,8 +12,12 @@ import pathlib
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
-from . import __version__, dayclose, service
+from . import __version__, auth, dayclose, service
+from .app_routes import router as app_router
+from .auth_routes import router as auth_router
+from .cabinet_api import router as cabinet_api_router
 from .config import settings
 from .connector_routes import router as connector_router
 from .db import make_engine, make_sessionmaker
@@ -41,6 +45,9 @@ async def lifespan(app: FastAPI):
         from .db import Base
 
         Base.metadata.create_all(engine)
+    # Фаза 1 кабинетов: первый суперадмин из env (идемпотентно).
+    with session_factory() as sess:
+        auth.bootstrap_superadmin(sess)
     # Догоняющий прогон: незакрытые дни закрываются при старте в порядке дат
     with session_factory() as sess:
         for project in sess.query(_projects_model()).all():
@@ -104,8 +111,16 @@ async def _domain_error_handler(request: Request, exc: service.DomainError):
     )
 
 
+app.include_router(auth_router)
+app.include_router(app_router)
+app.include_router(cabinet_api_router)
 app.include_router(router)
 app.include_router(connector_router)
+app.mount(
+    "/static",
+    StaticFiles(directory=str(pathlib.Path(__file__).with_name("static"))),
+    name="static",
+)
 
 
 @app.middleware("http")

@@ -1,0 +1,143 @@
+{% if snapshot == 'created' %}
+<div class="alert alert--ok" role="status">Снапшот закреплён.</div>
+{% elif snapshot == 'duplicate' %}
+<div class="alert alert--ok" role="status">Снапшот уже закреплён, содержимое не изменилось.</div>
+{% endif %}
+
+<section class="stats" aria-label="Деньги проекта">
+  <article class="card stat">
+    <p class="stat__label">Оценка</p>
+    <p class="stat__value">{{ equity.valuation_rub|rub }}</p>
+    <p class="stat__hint">текущая оценка</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Доля разработчиков</p>
+    <p class="stat__value">{{ equity.developer_pct|pct4 }}</p>
+    <p class="stat__hint">в проекте</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Доля основателя</p>
+    <p class="stat__value">{{ equity.founder_pct|pct4 }}</p>
+    <p class="stat__hint">остаток до 100%</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Свободно</p>
+    <p class="stat__value">{{ equity.free_base_pct|pct4 }}</p>
+    <p class="stat__hint">свободные базовые доли</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Pending</p>
+    <p class="stat__value">{{ equity.pending_pct|pct4 }}</p>
+    <p class="stat__hint">ожидает решения</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Cap unmet</p>
+    <p class="stat__value">{{ equity.cap_unmet_pct|pct4 }}</p>
+    <p class="stat__hint">сверх лимита 100%</p>
+  </article>
+</section>
+
+<section class="panel">
+  <h2>Вклад за месяц</h2>
+  {% if summary.participants %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Участник</th>
+          <th scope="col" class="num">Часы</th>
+          <th scope="col" class="num">Начислено</th>
+          <th scope="col" class="num">Доля</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in summary.participants %}
+        <tr>
+          <td>{{ row.display_name }}</td>
+          <td class="num">{{ row.paid_hours|num }}</td>
+          <td class="num">{{ row.effective_amount_cents|rub_cents }}</td>
+          <td class="num">{{ row.share_pct|pct4 }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr>
+          <th scope="row">Итого</th>
+          <td class="num">{{ summary.totals.paid_hours|num }}</td>
+          <td class="num">{{ summary.totals.effective_amount_cents|rub_cents }}</td>
+          <td class="num">{{ summary.totals.share_pct|pct4 }}</td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">За выбранный месяц нет закрытых дней.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Доли участников</h2>
+  {% if equity.participants %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Участник</th>
+          <th scope="col" class="num">Доля</th>
+          <th scope="col" class="num">Стоимость</th>
+          <th scope="col" class="num">Pending</th>
+          <th scope="col" class="num">Cap unmet</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in equity.participants %}
+        <tr>
+          <td>{{ equity_names.get(row.participant_id, row.participant_id) }}</td>
+          <td class="num">{{ row.current_pct|pct4 }}</td>
+          <td class="num">{{ row.current_rub|rub }}</td>
+          <td class="num">{{ row.pending_pct|pct4 }}</td>
+          <td class="num">{{ row.cap_unmet_pct|pct4 }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Расчетных долей пока нет.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Снапшоты</h2>
+  {% if snapshots %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Месяц</th>
+          <th scope="col">SHA-256</th>
+          <th scope="col">Git</th>
+          <th scope="col">Создан</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in snapshots %}
+        <tr>
+          <td>{{ item.month }}</td>
+          <td><code>{{ item.sha256[:12] }}…</code></td>
+          <td>{{ item.git_ref or '—' }}</td>
+          <td>{{ item.created_at|date }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Снапшотов ещё нет.</p>
+  {% endif %}
+  <form class="inline-form" method="post" action="/app/projects/{{ project.project_id }}/snapshots">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="month" value="{{ month }}">
+    <button class="button" type="submit">Закрепить {{ month }}</button>
+  </form>
+</section>

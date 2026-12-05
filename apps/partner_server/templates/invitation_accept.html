@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Приглашение — Партнер{% endblock %}
+{% block body_class %}auth-body{% endblock %}
+{% block content %}
+<main class="auth">
+  <section class="auth__panel">
+    <a class="brand brand--auth" href="/">
+      <span class="brand__mark" aria-hidden="true">П</span>
+      <span class="brand__text"><strong>Партнер</strong><small>кабинеты</small></span>
+    </a>
+    <h1>Приглашение в компанию</h1>
+    {% if invitation %}
+    <p class="muted">{{ tenant.name }} · роль: {{ role_label }}</p>
+    <p class="invite-email">{{ invitation.email }}</p>
+    {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+    <form method="post" action="/auth/invitations/accept" class="form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="token" value="{{ raw_token }}">
+      {% if account_exists %}
+      <div class="alert alert--ok" role="status">У вас уже есть аккаунт. Пароль не изменится — после принятия войдите с текущим паролем.</div>
+      {% else %}
+      <label class="field">Ваше имя
+        <input type="text" name="name" value="{{ name or '' }}" required maxlength="255" autocomplete="name">
+      </label>
+      <label class="field">Пароль
+        <input type="password" name="password" required minlength="{{ password_min }}" autocomplete="new-password">
+      </label>
+      <label class="field">Повторите пароль
+        <input type="password" name="password_confirm" required minlength="{{ password_min }}" autocomplete="new-password">
+      </label>
+      {% endif %}
+      <button class="button button--block" type="submit">Принять приглашение</button>
+    </form>
+    {% else %}
+    <div class="alert" role="alert">{{ error }}</div>
+    <p class="auth__links"><a href="/app/login">Вернуться ко входу</a></p>
+    {% endif %}
+  </section>
+</main>
+{% endblock %}

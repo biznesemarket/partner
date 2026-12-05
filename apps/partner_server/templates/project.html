@@ -1,0 +1,73 @@
+{% extends "shell.html" %}
+{% block title %}{{ project.name }} — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>
+      {{ project.name }}
+      {% if project.archived_at %}
+      <span class="badge badge--muted">архив</span>
+      {% else %}
+      <span class="badge badge--ok">активен</span>
+      {% endif %}
+    </h1>
+    <p class="muted">
+      Создан {{ project.created_at[:10] if project.created_at else '—' }} · {{ project.timezone }} · {{ project.currency }}
+    </p>
+  </div>
+  <div class="toolbar">
+    {% if project.archived_at %}
+    <span class="archived-note">Проект в архиве</span>
+    {% elif can_manage %}
+    <a class="button button--ghost" href="/app/projects/{{ project.project_id }}?tab=team&month={{ month }}">Добавить участника</a>
+    <form method="post" action="/app/projects/{{ project.project_id }}/archive" onsubmit="return confirm('Архивировать проект?')">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="month" value="{{ month }}">
+      <button class="button button--ghost" type="submit">Архивировать</button>
+    </form>
+    {% endif %}
+  </div>
+</header>
+
+{% if created %}<div class="alert alert--ok" role="status">Проект создан.</div>{% endif %}
+{% if saved %}<div class="alert alert--ok" role="status">Изменения сохранены.</div>{% endif %}
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+<nav class="tabs" aria-label="Разделы проекта">
+  <a class="tab{% if tab == 'overview' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=overview&month={{ month }}"{% if tab == 'overview' %} aria-current="page"{% endif %}>Обзор</a>
+  <a class="tab{% if tab == 'team' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=team&month={{ month }}"{% if tab == 'team' %} aria-current="page"{% endif %}>Команда</a>
+  <a class="tab{% if tab == 'time' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=time&month={{ month }}"{% if tab == 'time' %} aria-current="page"{% endif %}>Время и флаги</a>
+  {% if can_manage %}
+  <a class="tab{% if tab == 'money' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=money&month={{ month }}"{% if tab == 'money' %} aria-current="page"{% endif %}>Деньги</a>
+  <a class="tab{% if tab == 'settings' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=settings&month={{ month }}"{% if tab == 'settings' %} aria-current="page"{% endif %}>Настройки</a>
+  {% endif %}
+  <span class="tab" aria-disabled="true" title="следующая фаза">Договоры</span>
+  <span class="tab" aria-disabled="true" title="следующая фаза">Бухгалтерия</span>
+</nav>
+
+<form class="month-filter" method="get" action="/app/projects/{{ project.project_id }}">
+  <input type="hidden" name="tab" value="{{ tab }}">
+  <label class="field">
+    <span>Месяц</span>
+    <select name="month">
+      {% for option in month_options %}
+      <option value="{{ option }}"{% if option == month %} selected{% endif %}>{{ option }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+{% if tab == 'overview' %}
+{% include "project/overview.html" %}
+{% elif tab == 'team' %}
+{% include "project/team.html" %}
+{% elif tab == 'time' %}
+{% include "project/time.html" %}
+{% elif tab == 'money' and can_manage %}
+{% include "project/money.html" %}
+{% elif tab == 'settings' and can_manage %}
+{% include "project/settings.html" %}
+{% endif %}
+{% endblock %}

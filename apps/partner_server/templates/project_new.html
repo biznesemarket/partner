@@ -1,0 +1,133 @@
+{% extends "shell.html" %}
+{% block title %}Новый проект — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Новый проект</h1>
+    <p class="muted">Три шага: основное, деньги и команда. Проверьте данные перед созданием.</p>
+  </div>
+  <a class="button button--ghost" href="/app/projects">К проектам</a>
+</header>
+
+{% if error %}
+<div class="alert" role="alert">{{ error }}</div>
+{% endif %}
+
+<form class="wizard" method="post" action="/app/projects/new" x-data="{ step: 1 }" novalidate>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+  <ol class="wizard__steps">
+    <li class="wizard__step" :class="step === 1 ? 'wizard__step--active' : ''" :aria-current="step === 1 ? 'step' : null">
+      <span class="wizard__step-num">1</span> Основное
+    </li>
+    <li class="wizard__step" :class="step === 2 ? 'wizard__step--active' : ''" :aria-current="step === 2 ? 'step' : null">
+      <span class="wizard__step-num">2</span> Деньги
+    </li>
+    <li class="wizard__step" :class="step === 3 ? 'wizard__step--active' : ''" :aria-current="step === 3 ? 'step' : null">
+      <span class="wizard__step-num">3</span> Команда
+    </li>
+    <li class="wizard__step" :class="step === 4 ? 'wizard__step--active' : ''" :aria-current="step === 4 ? 'step' : null">
+      <span class="wizard__step-num">4</span> Проверка
+    </li>
+  </ol>
+
+  <section class="wizard__panel" x-show="step === 1">
+    <div class="form-grid">
+      <label class="field field--full">
+        <span>Название</span>
+        <input id="wizard-name" type="text" name="name" value="{{ values.name }}" maxlength="255" required>
+      </label>
+      <label class="field field--full">
+        <span>Описание</span>
+        <textarea name="description" maxlength="2000">{{ values.description }}</textarea>
+      </label>
+      <label class="field">
+        <span>Часовой пояс</span>
+        <input id="wizard-timezone" type="text" name="timezone" value="{{ values.timezone }}" list="timezone-options" required>
+        <datalist id="timezone-options">
+          {% for zone in timezones %}<option value="{{ zone }}"></option>{% endfor %}
+        </datalist>
+      </label>
+      <label class="field">
+        <span>Валюта</span>
+        <select id="wizard-currency" name="currency">
+          {% for code in ("RUB", "USD", "EUR") %}
+          <option value="{{ code }}"{% if values.currency == code %} selected{% endif %}>{{ code }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field field--full">
+        <span>Репозиторий</span>
+        <input type="text" name="repo" value="{{ values.repo }}" maxlength="255" placeholder="org/repo">
+      </label>
+    </div>
+  </section>
+
+  <section class="wizard__panel" x-show="step === 2" x-cloak>
+    <div class="form-grid">
+      <label class="field">
+        <span>Ставка, ₽/ч</span>
+        <input id="wizard-rate" type="number" name="rate_rub" value="{{ values.rate_rub }}" step="1" min="1" required>
+      </label>
+      <label class="field">
+        <span>Оценка проекта, ₽</span>
+        <input id="wizard-valuation" type="number" name="valuation_rub" value="{{ values.valuation_rub }}" step="1" min="1" required>
+      </label>
+      <label class="field">
+        <span>Дневной кап, ч</span>
+        <input id="wizard-cap" type="number" name="daily_cap_hours" value="{{ values.daily_cap_hours }}" step="0.5" min="1" max="16" required>
+      </label>
+      <label class="field">
+        <span>Cash share, %</span>
+        <input id="wizard-cash" type="number" name="cash_share_pct" value="{{ values.cash_share_pct }}" step="0.1" min="0" max="100" required>
+      </label>
+      <label class="field">
+        <span>Дата начала</span>
+        <input id="wizard-start" type="date" name="start_date" value="{{ values.start_date }}" required>
+      </label>
+    </div>
+  </section>
+
+  <section class="wizard__panel" x-show="step === 3" x-cloak>
+    <p class="muted">Вы — директор проекта. Остальных участников можно добавить сразу или позже во вкладке «Команда».</p>
+    {% if people %}
+    <div class="check-list">
+      {% for person in people %}
+      <label class="check">
+        <input type="checkbox" name="participant_ids" value="{{ person.participant.participant_id }}"{% if person.participant.participant_id in selected_ids %} checked{% endif %}>
+        <span>{{ person.participant.display_name }}</span>
+      </label>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="alert alert--ok">
+      Сначала пригласите людей — <a href="/app/people">перейти в раздел «Люди»</a>.
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="wizard__panel" x-show="step === 4" x-cloak>
+    <h2>Проверка</h2>
+    <dl class="wizard__summary">
+      <div><dt>Название</dt><dd x-text="step && (document.getElementById('wizard-name').value || '—')"></dd></div>
+      <div><dt>Часовой пояс</dt><dd x-text="step && (document.getElementById('wizard-timezone').value || '—')"></dd></div>
+      <div><dt>Валюта</dt><dd x-text="step && document.getElementById('wizard-currency').value"></dd></div>
+      <div><dt>Ставка</dt><dd><span x-text="step && (document.getElementById('wizard-rate').value || '—')"></span> ₽/ч</dd></div>
+      <div><dt>Оценка</dt><dd><span x-text="step && (document.getElementById('wizard-valuation').value || '—')"></span> ₽</dd></div>
+      <div><dt>Дневной кап</dt><dd><span x-text="step && (document.getElementById('wizard-cap').value || '—')"></span> ч</dd></div>
+      <div><dt>Cash share</dt><dd><span x-text="step && (document.getElementById('wizard-cash').value || '—')"></span> %</dd></div>
+      <div><dt>Дата начала</dt><dd x-text="step && (document.getElementById('wizard-start').value || '—')"></dd></div>
+    </dl>
+    <div class="wizard__actions">
+      <button class="button" type="submit">Создать проект</button>
+    </div>
+  </section>
+
+  <div class="wizard__nav">
+    <button class="button button--ghost" type="button" x-show="step > 1" @click="step--">Назад</button>
+    <span x-show="step === 1"></span>
+    <button class="button" type="button" x-show="step < 4" @click="step++">Далее</button>
+  </div>
+</form>
+{% endblock %}

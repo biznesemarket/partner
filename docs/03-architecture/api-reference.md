@@ -15,6 +15,9 @@
   metrics-токена маршрут закрыт);
 - tenant-токены из `PARTNER_TENANT_TOKENS` — роли `director`, `participant`, `lawyer`;
 - вебхуки коннекторов аутентифицируются HMAC-подписью платформы, а не Bearer;
+- `/v1/projects`, `/v1/people`, `/v1/me/*` и страницы `/app/*` используют
+  cookie-сессию `partner_session`; мутации `/v1/projects*` и `/v1/people*`
+  требуют заголовка `X-CSRF-Token`, у `/v1/me/*` мутаций нет (read-only);
 - без токена открыты `/healthz`, `/v1/healthz`, `/v1/license`.
 
 `/dashboard` — статическая страница; данные она запрашивает у `/v1`
@@ -29,6 +32,17 @@
 | GET | `/v1/healthz` | Проверка живости API и БД для healthcheck. |
 | GET | `/v1/license` | M9.1: состояние лицензии подписки (ADR-0018) — без PII, открыто для мониторинга; используется дежурным и дашбордом установки. |
 | GET | `/v1/metrics` | M8.4: эксплуатационные метрики в формате Prometheus text. |
+
+### Аутентификация
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| POST | `/auth/invitations/accept` | Accept Invitation |
+| POST | `/auth/login` | Login |
+| POST | `/auth/logout` | Logout |
+| GET | `/auth/me` | Me |
+| POST | `/auth/password/forgot` | Password Forgot |
+| POST | `/auth/password/reset` | Password Reset |
 
 ### Сессии и события
 
@@ -118,6 +132,36 @@
 | POST | `/v1/connectors/{forge}/import` | Импорт фактов из API платформы (backfill) — идемпотентно по delivery_id. |
 | POST | `/v1/connectors/{forge}/webhook` | Прием вебхука GitHub/Forgejo/Gitea с проверкой HMAC-подписи. |
 
+### Проекты
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/v1/projects` | Проекты компании; разработчик принудительно видит только свои. |
+| POST | `/v1/projects` | Создать проект: политика, ставка, оценка и директор в одной транзакции. |
+| GET | `/v1/projects/{project_id}` | Карточка проекта; разработчику — свой проект без ставок и чужих сумм. |
+| PATCH | `/v1/projects/{project_id}` | Изменить карточку проекта (только manager-роли). |
+| POST | `/v1/projects/{project_id}/archive` | Архивировать проект; повторный вызов идемпотентен. |
+| GET | `/v1/projects/{project_id}/members` | Команда проекта; разработчику не отдаются почты участников. |
+| POST | `/v1/projects/{project_id}/members` | Добавить участника в команду проекта (только manager-роли). |
+| PATCH | `/v1/projects/{project_id}/members/{member_ref}` | Изменить роль участника; `member_ref` — participant_id или user_id. |
+| DELETE | `/v1/projects/{project_id}/members/{member_ref}` | Удалить участника; последний директор проекта удалить нельзя (409). |
+
+### Люди
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/v1/people` | Список людей компании и ожидающих приглашений. |
+| POST | `/v1/people` | Создать карточку человека без учётной записи. |
+| POST | `/v1/people/invite` | Пригласить человека: ссылка отдается один раз, почта — в фоне. |
+
+### Мои данные
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/v1/me/contributions` | Вклад разработчика за месяц: только свои проекты и суммы. |
+| GET | `/v1/me/days` | Свои дни разработчика за месяц; чужой проект — 404 без раскрытия. |
+| GET | `/v1/me/projects` | Свои проекты разработчика с месячными метриками и текущей долей. |
+
 ### Прочее
 
 | Метод | Путь | Назначение |
@@ -129,16 +173,27 @@
 | Схема | Обязательные поля | Все поля |
 |---|---|---|
 | `ActorIn` | `actor` | `actor` |
+| `Body_accept_invitation_auth_invitations_accept_post` | — | `token`, `name`, `password`, `password_confirm`, `csrf_token` |
+| `Body_login_auth_login_post` | — | `email`, `password`, `csrf_token`, `next` |
+| `Body_logout_auth_logout_post` | — | `csrf_token` |
+| `Body_password_forgot_auth_password_forgot_post` | — | `email`, `csrf_token` |
+| `Body_password_reset_auth_password_reset_post` | — | `token`, `password`, `password_confirm`, `csrf_token` |
 | `DeviceIn` | `participant_id`, `public_key` | `participant_id`, `public_key`, `label` |
 | `DisputeIn` | `participant_id`, `opened_by`, `reason` | `participant_id`, `opened_by`, `reason`, `interval_ids` |
 | `DisputeResolveIn` | `decided_by`, `decision` | `decided_by`, `decision`, `delta_cents`, `resolution` |
 | `GateIn` | `status`, `actor` | `status`, `evidence`, `actor` |
 | `HeartbeatIn` | `event_id`, `session_id`, `seq`, `cls`, `start_utc`, `end_utc` | `event_id`, `session_id`, `seq`, `cls`, `start_utc`, `end_utc`, `signals`, `received_at_utc` |
 | `ImportIn` | `project_id`, `repo` | `project_id`, `repo`, `forge`, `source`, `delivery_id`, `items` |
+| `InviteIn` | `email`, `role` | `email`, `role`, `name` |
 | `LegalDocumentIn` | `project_id`, `kind`, `recipient`, `actor` | `project_id`, `kind`, `recipient`, `data`, `actor` |
 | `ParticipantRateIn` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by`, `participant_id` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by`, `participant_id` |
+| `PersonIn` | `display_name` | `display_name` |
 | `PolicyIn` | `project_id`, `params_json`, `approved_by` | `project_id`, `params_json`, `approved_by`, `reason` |
+| `ProjectCreateIn` | `name`, `rate_cents_per_hour`, `valuation_rub`, `start_date` | `name`, `description`, `timezone`, `currency`, `repo`, `forge`, `rate_cents_per_hour`, `valuation_rub`, `start_date`, `daily_cap_hours`, `cash_share_pct`, `member_participant_ids` |
+| `ProjectMemberIn` | `participant_id`, `role` | `participant_id`, `role` |
+| `ProjectMemberUpdateIn` | `role` | `role` |
 | `ProjectRateIn` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by` |
+| `ProjectUpdateIn` | — | `name`, `description`, `repo`, `forge` |
 | `ProjectValuationIn` | `project_id`, `effective_from`, `value_rub`, `reason`, `approved_by` | `project_id`, `effective_from`, `value_rub`, `reason`, `approved_by`, `adr_ref` |
 | `RateVersionIn` | `policy_id`, `effective_from`, `value_cents`, `reason`, `approved_by` | `policy_id`, `effective_from`, `value_cents`, `reason`, `approved_by` |
 | `SessionIn` | `session_id`, `participant_id`, `project_id`, `started_at_utc` | `session_id`, `participant_id`, `project_id`, `task_ref`, `branch`, `agent_attached`, `started_at_utc` |
@@ -150,7 +205,11 @@
 Основные коды: `no_session`, `no_policy`, `day_other_project`,
 `cross_tenant_denied`, `participant_scope_denied`, `day_project_conflict`,
 `legal_state_busy`, `version_backdated`, `cap_pending`,
-`device_signature_required`, `license_invalid`, `license_expired`.
+`device_signature_required`, `license_invalid`, `license_expired`,
+`role_denied`, `csrf_missing`, `project_not_found`,
+`project_name_conflict`, `project_archived`,
+`participant_not_found`, `member_not_found`, `last_director`,
+`already_member`, `role_forbidden`.
 
 Коды и HTTP-статусы совпадают с `docs/03-architecture/overview.md` §6
 и `docs/07-ops/installation.md`.

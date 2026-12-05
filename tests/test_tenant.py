@@ -401,12 +401,13 @@ def test_flags_scoped_by_tenant_and_project(
         s.add(models.Flag(day_id="other-proj|dev2|2026-11-12", code="clock_skew"))
         s.commit()
 
-    a = client.get("/v1/flags", headers=tenant_tokens["a"])
+    month = {"month": "2026-11"}
+    a = client.get("/v1/flags", params=month, headers=tenant_tokens["a"])
     assert a.status_code == 200, a.text
     assert [(f["participant_id"], f["code"]) for f in a.json()["flags"]] == [
         ("dev1", "no_output")
     ]
-    b = client.get("/v1/flags", headers=tenant_tokens["b"])
+    b = client.get("/v1/flags", params=month, headers=tenant_tokens["b"])
     assert [(f["participant_id"], f["code"]) for f in b.json()["flags"]] == [
         ("dev2", "clock_skew")
     ]

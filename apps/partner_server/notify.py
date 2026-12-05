@@ -37,6 +37,11 @@ SENT = "sent"
 PENDING = "pending"
 FAILED = "failed"
 
+# Одноразовые ссылки (приглашение, сброс пароля) не должны попадать в
+# agent_chat/webhook или в журнал: только email, а при повторной доставке
+# такие уведомления считаются истекшими и обезвреживаются.
+SECRET_KINDS = frozenset({"auth_invitation", "auth_password_reset"})
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -194,6 +199,10 @@ def deliver(
     `channels` позволяет принудительно выбрать канал (например, email
     для юридического PDF, минуя agent_chat).
     """
+    if n.kind in SECRET_KINDS:
+        # Сырой одноразовый токен уходит только почтой: никогда в журнал
+        # agent_chat и не во внешний webhook.
+        channels = ("email",)
     n.attempts = (n.attempts or 0) + 1
     error: str | None = None
     for channel in channels or settings.notify_channels:
@@ -237,8 +246,19 @@ def retry_pending(
     rows = sess.scalars(stmt.order_by(models.Notification.created_at)).all()
     sent = 0
     for n in rows:
+        if n.kind in SECRET_KINDS:
+            # Токен уже мог попасть в БД до падения процесса. Повторная
+            # доставка недопустима (утечка в журнал/вебхук): помечаем
+            # уведомление истекшим и стираем сырой текст. Приглашение
+            # остается pending — администратор может пригласить заново.
+            n.status = FAILED
+            n.text = None
+            n.payload_json = {"delivered": False, "expired": True}
+            n.last_error = "secret notification expired before delivery"
+            continue
         if deliver(sess, n):
             sent += 1
+    sess.commit()
     return {"pending": len(rows), "sent": sent}
 
 

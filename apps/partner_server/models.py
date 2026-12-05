@@ -22,6 +22,35 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
 
+# Роли членства в компании (Фаза 1). superadmin — флаг users.is_superadmin,
+# а не членство: он не привязан к одной организации.
+MEMBERSHIP_ROLES = (
+    "company_admin",
+    "director",
+    "developer",
+    "lawyer",
+    "accountant",
+)
+MEMBERSHIP_ROLE_LABELS = {
+    "company_admin": "Администратор компании",
+    "director": "Директор",
+    "developer": "Разработчик",
+    "lawyer": "Юрист",
+    "accountant": "Бухгалтер",
+    "superadmin": "Суперадминистратор",
+}
+_MEMBERSHIP_ROLE_SQL = "role IN ('company_admin','director','developer','lawyer','accountant')"
+
+# Роли участника в команде проекта (Фаза 2). Отличаются от ролей членства:
+# команда проекта не дает доступа к кабинету, только к проекту.
+PROJECT_ROLES = ("director", "developer", "lawyer", "accountant")
+PROJECT_ROLE_LABELS = {
+    "director": "Директор",
+    "developer": "Разработчик",
+    "lawyer": "Юрист",
+    "accountant": "Бухгалтер",
+}
+
 
 class Tenant(Base):
     __tablename__ = "tenants"
@@ -32,6 +61,10 @@ class Tenant(Base):
 
 class Project(Base):
     __tablename__ = "projects"
+    __table_args__ = (
+        Index("uq_projects_tenant_name_key", "tenant_id", "name_key", unique=True),
+        Index("ix_projects_tenant_archived", "tenant_id", "archived_at"),
+    )
 
     project_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(
@@ -42,21 +75,68 @@ class Project(Base):
     repo: Mapped[str | None] = mapped_column(String(255), nullable=True)
     timezone: Mapped[str] = mapped_column(String(64), default="Europe/Moscow")
     default_branch: Mapped[str] = mapped_column(String(128), default="main")
+    description: Mapped[str] = mapped_column(String(2000), default="")
+    currency: Mapped[str] = mapped_column(String(3), default="RUB")
+    # Нормализованное имя для поиска дублей в tenant; NULL у legacy-проектов.
+    name_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    archived_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class Participant(Base):
     __tablename__ = "participants"
+    __table_args__ = (
+        Index("uq_participant_tenant_user", "tenant_id", "user_id", unique=True),
+    )
 
     participant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(
         ForeignKey("tenants.tenant_id"), nullable=False
     )
+    # Связь с кабинетом: один user — один participant в компании (Фаза 2).
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.user_id"), nullable=True
+    )
     display_name: Mapped[str] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(
         String(16),
-        CheckConstraint("status IN ('active','paused','good_leaver','bad_leaver')"),
+        CheckConstraint(
+            "status IN ('active','paused','good_leaver','bad_leaver')",
+            name="ck_participants_status",
+        ),
         default="active",
     )
+
+
+class ProjectMember(Base):
+    """Роль участника в команде проекта (Фаза 2).
+
+    Уникальность пары project_id/participant_id: один участник — одна роль
+    в проекте. removed_at помечает историю, не удаляя запись.
+    """
+
+    __tablename__ = "project_members"
+    __table_args__ = (
+        UniqueConstraint("project_id", "participant_id", name="uq_project_member"),
+        Index("ix_project_members_participant", "participant_id", "project_id"),
+        CheckConstraint(
+            "role IN ('director','developer','lawyer','accountant')",
+            name="ck_project_member_role",
+        ),
+    )
+
+    member_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.project_id"), nullable=False
+    )
+    participant_id: Mapped[str] = mapped_column(
+        ForeignKey("participants.participant_id"), nullable=False
+    )
+    role: Mapped[str] = mapped_column(String(24), nullable=False)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    removed_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class Identity(Base):
@@ -577,3 +657,123 @@ class Device(Base):
         default="active",
     )
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)  # ISO UTC
+
+
+class User(Base):
+    """Пользователь кабинета: вход по почте/паролю (Фаза 1 ролевых кабинетов).
+
+    Пароль хранится только как scrypt-хеш. superadmin — платформенный флаг:
+    он не требует членства в компании. Сброс пароля — одноразовый хеш токена
+    с ограниченным сроком.
+    """
+
+    __tablename__ = "users"
+    __table_args__ = (UniqueConstraint("email", name="uq_users_email"),)
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        CheckConstraint("status IN ('active','disabled')", name="ck_users_status"),
+        default="active",
+    )
+    locale: Mapped[str] = mapped_column(String(16), default="ru")
+    timezone: Mapped[str] = mapped_column(String(64), default="Europe/Moscow")
+    is_superadmin: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_login_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reset_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reset_expires_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class UserSession(Base):
+    """Cookie-сессия: в БД только sha256 токена, сам токен — в httpOnly cookie."""
+
+    __tablename__ = "user_sessions"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_user_sessions_token"),
+        Index("ix_user_sessions_user", "user_id"),
+        Index("ix_user_sessions_expires", "expires_at"),
+    )
+
+    session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.user_id"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    csrf_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    active_tenant_id: Mapped[str | None] = mapped_column(
+        ForeignKey("tenants.tenant_id"), nullable=True
+    )
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    expires_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_seen_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    revoked_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class TenantMembership(Base):
+    """Роль пользователя в компании; одна компания — одно членство."""
+
+    __tablename__ = "tenant_memberships"
+    __table_args__ = (
+        UniqueConstraint("user_id", "tenant_id", name="uq_membership_user_tenant"),
+        Index("ix_membership_tenant_status", "tenant_id", "status"),
+    )
+
+    membership_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.user_id"), nullable=False
+    )
+    tenant_id: Mapped[str] = mapped_column(
+        ForeignKey("tenants.tenant_id"), nullable=False
+    )
+    role: Mapped[str] = mapped_column(
+        String(24),
+        CheckConstraint(_MEMBERSHIP_ROLE_SQL, name="ck_membership_role"),
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        CheckConstraint("status IN ('active','suspended')", name="ck_membership_status"),
+        default="active",
+    )
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    accepted_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class Invitation(Base):
+    """Одноразовое приглашение в компанию: в БД только хеш токена."""
+
+    __tablename__ = "invitations"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_invitations_token"),
+        Index(
+            "ix_invitations_tenant_email_status", "tenant_id", "email", "status"
+        ),
+    )
+
+    invitation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(
+        ForeignKey("tenants.tenant_id"), nullable=False
+    )
+    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(
+        String(24),
+        CheckConstraint(_MEMBERSHIP_ROLE_SQL, name="ck_invitations_role"),
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        CheckConstraint(
+            "status IN ('pending','accepted','revoked','expired')",
+            name="ck_invitations_status",
+        ),
+        default="pending",
+    )
+    invited_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    accepted_at: Mapped[str | None] = mapped_column(String(32), nullable=True)

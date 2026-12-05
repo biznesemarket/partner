@@ -21,6 +21,7 @@ DOC_PATH = ROOT / "docs" / "03-architecture" / "api-reference.md"
 METHOD_ORDER = ("get", "post", "put", "patch", "delete")
 TAG_TITLES = {
     "system": "Система",
+    "auth": "Аутентификация",
     "tracking": "Сессии и события",
     "devices": "Устройства",
     "days": "Дни",
@@ -31,6 +32,9 @@ TAG_TITLES = {
     "audit": "Аудит",
     "legal": "Юридический модуль и снапшоты",
     "connectors": "Коннекторы",
+    "projects": "Проекты",
+    "people": "Люди",
+    "me": "Мои данные",
     "other": "Прочее",
 }
 TAG_ORDER = tuple(TAG_TITLES)
@@ -97,6 +101,9 @@ def render_digest(spec: dict) -> str:
         "  metrics-токена маршрут закрыт);",
         "- tenant-токены из `PARTNER_TENANT_TOKENS` — роли `director`, `participant`, `lawyer`;",
         "- вебхуки коннекторов аутентифицируются HMAC-подписью платформы, а не Bearer;",
+        "- `/v1/projects`, `/v1/people`, `/v1/me/*` и страницы `/app/*` используют",
+        "  cookie-сессию `partner_session`; мутации `/v1/projects*` и `/v1/people*`",
+        "  требуют заголовка `X-CSRF-Token`, у `/v1/me/*` мутаций нет (read-only);",
         "- без токена открыты `/healthz`, `/v1/healthz`, `/v1/license`.",
         "",
         "`/dashboard` — статическая страница; данные она запрашивает у `/v1`",
@@ -152,7 +159,11 @@ def render_digest(spec: dict) -> str:
             "Основные коды: `no_session`, `no_policy`, `day_other_project`,",
             "`cross_tenant_denied`, `participant_scope_denied`, `day_project_conflict`,",
             "`legal_state_busy`, `version_backdated`, `cap_pending`,",
-            "`device_signature_required`, `license_invalid`, `license_expired`.",
+            "`device_signature_required`, `license_invalid`, `license_expired`,",
+            "`role_denied`, `csrf_missing`, `project_not_found`,",
+            "`project_name_conflict`, `project_archived`,",
+            "`participant_not_found`, `member_not_found`, `last_director`,",
+            "`already_member`, `role_forbidden`.",
             "",
             "Коды и HTTP-статусы совпадают с `docs/03-architecture/overview.md` §6",
             "и `docs/07-ops/installation.md`.",
