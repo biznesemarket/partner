@@ -2312,6 +2312,206 @@ def days_page(
     )
 
 
+def _render_documents(
+    request: Request,
+    db: Session,
+    context: web.AuthContext,
+    *,
+    saved: int = 0,
+    error: str | None = None,
+    status_code: int = 200,
+):
+    tenant = _tenant(context)
+    participant = people.participant_for_user(
+        db, tenant.tenant_id, context.user.user_id
+    )
+    rows: list[dict] = []
+    if participant is not None:
+        rows = [
+            contracts.serialize(db, contract)
+            for contract in contracts.list_contracts(
+                db,
+                tenant_id=tenant.tenant_id,
+                participant_id=participant.participant_id,
+            )
+        ]
+    return web.render(
+        request,
+        "documents.html",
+        {
+            "active_section": "documents",
+            "contracts_rows": rows,
+            "status_labels": contracts.STATUS_LABELS,
+            "kinds": contracts.KIND_LABELS,
+            "saved": bool(saved),
+            "error": error,
+        },
+        status_code=status_code,
+        auth_context=context,
+    )
+
+
+@router.get("/app/documents", include_in_schema=False)
+def documents_page(
+    request: Request,
+    saved: int = 0,
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, "developer")
+    return _render_documents(request, db, context, saved=saved)
+
+
+@router.get("/app/documents/{contract_id}/file", include_in_schema=False)
+def documents_file(
+    contract_id: str,
+    request: Request,
+    variant: str = "draft",
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, "developer")
+    contract = _contract_for_page(db, context, contract_id, owner_only=True)
+    contracts.expire_due(db, [contract])
+    if variant not in ("draft", "signed"):
+        raise HTTPException(
+            404,
+            {"code": "contract_file_missing", "detail": "Файл не найден"},
+        )
+    try:
+        if variant == "signed":
+            path = contracts.signed_path(contract)
+        else:
+            path = contracts.draft_path(
+                contract, contracts.draft_document(db, contract)
+            )
+    except contracts.ContractError as err:
+        raise HTTPException(
+            err.status, {"code": err.code, "detail": err.message}
+        ) from err
+    response = FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=f"{contract.kind}-{contract.contract_id}.pdf",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+    if variant == "draft" and contract.status == "sent":
+        try:
+            contract = contracts.mark_viewed(
+                db, contract, actor=_actor(context)
+            )
+        except contracts.ContractError as err:
+            raise HTTPException(
+                err.status, {"code": err.code, "detail": err.message}
+            ) from err
+        audit.record(
+            db,
+            actor=_actor(context),
+            entity="contracts",
+            entity_id=contract.contract_id,
+            action="contract.viewed",
+            new_value={"status": contract.status},
+            tenant_id=contract.tenant_id,
+            project_id=contract.project_id,
+        )
+    return response
+
+
+@router.post(
+    "/app/documents/{contract_id}/signed", include_in_schema=False
+)
+async def documents_signed(
+    contract_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, "developer")
+    web.require_csrf(request, csrf_token, context.session)
+    contract = _contract_for_page(db, context, contract_id, owner_only=True)
+    size = getattr(file, "size", None)
+    if size is not None and size > contracts.max_signed_bytes():
+        return _render_documents(
+            request,
+            db,
+            context,
+            error="Файл превышает допустимый размер",
+            status_code=413,
+        )
+    content = await file.read()
+    try:
+        contract = contracts.upload_signed(
+            db,
+            contract,
+            content=content,
+            filename=file.filename or "",
+            actor=_actor(context),
+        )
+    except contracts.ContractError as err:
+        return _render_documents(
+            request,
+            db,
+            context,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.signed",
+        new_value={"status": "signed"},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return RedirectResponse("/app/documents?saved=1", status_code=303)
+
+
+@router.post(
+    "/app/documents/{contract_id}/decline", include_in_schema=False
+)
+def documents_decline(
+    contract_id: str,
+    request: Request,
+    reason: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, "developer")
+    web.require_csrf(request, csrf_token, context.session)
+    contract = _contract_for_page(db, context, contract_id, owner_only=True)
+    try:
+        contract = contracts.decline_contract(
+            db, contract, reason=reason, actor=_actor(context)
+        )
+    except contracts.ContractError as err:
+        return _render_documents(
+            request,
+            db,
+            context,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.declined",
+        new_value={"status": "declined"},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return RedirectResponse("/app/documents?saved=1", status_code=303)
+
+
 @router.get("/app/{section}", include_in_schema=False)
 def section_page(
     section: str,

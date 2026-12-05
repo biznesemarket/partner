@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from sqlalchemy import select
 
-from partner_server import auth, models, projects
+from partner_server import auth, contracts, models, projects
 
 PASSWORD = "strong-pass-1"
 PDF = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
@@ -397,6 +397,192 @@ def test_developer_cannot_open_project_contracts_tab(client, legal_ready, factor
     assert page.status_code == 200, page.text
     assert "Договоров пока нет" not in page.text
     assert "Создать договор" not in page.text
+
+
+def contract_for_participant(factory, participant_id: str) -> models.Contract:
+    with factory() as s:
+        return s.scalars(
+            select(models.Contract).where(
+                models.Contract.participant_id == participant_id
+            )
+        ).one()
+
+
+def add_foreign_contract(factory) -> str:
+    """Договор другой компании для проверки изоляции."""
+    with factory() as s:
+        s.add(models.Tenant(tenant_id="other", name="Чужая компания"))
+        s.add(
+            models.Project(
+                project_id="other-proj",
+                tenant_id="other",
+                name="Секретный проект",
+                timezone="Europe/Moscow",
+                forge="github",
+                repo="other/secret",
+            )
+        )
+        s.add(
+            models.Participant(
+                participant_id="dev-other",
+                tenant_id="other",
+                display_name="Чужой",
+            )
+        )
+        s.add(
+            models.Contract(
+                contract_id="cnt-foreign",
+                tenant_id="other",
+                project_id="other-proj",
+                participant_id="dev-other",
+                kind="amendment",
+                status="sent",
+                template_version="2.0",
+                created_by="user:other",
+                created_at=auth.now_iso(),
+                updated_at=auth.now_iso(),
+            )
+        )
+        s.commit()
+    return "cnt-foreign"
+
+
+def send_contract(client, csrf: str, cid: str):
+    return client.post(
+        f"/app/contracts/{cid}/send",
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+
+def event_types(factory, cid: str) -> list[str]:
+    with factory() as s:
+        return list(
+            s.scalars(
+                select(models.ContractEvent.type).where(
+                    models.ContractEvent.contract_id == cid
+                )
+            ).all()
+        )
+
+
+def test_developer_documents_lists_only_own(client, legal_ready, factory):
+    director = make_director(factory)
+    developer = make_developer(factory, participant_id="dev1")
+    make_developer(
+        factory,
+        participant_id="dev2",
+        email="dev2@example.com",
+        name="Второй разработчик",
+    )
+    login(client, director.email)
+    csrf = api_csrf(client)
+
+    own = create_contract(client, csrf, participant_id="dev1")
+    assert own.status_code == 303, own.text
+    foreign = create_contract(client, csrf, participant_id="dev2")
+    assert foreign.status_code == 303, foreign.text
+
+    own_contract = contract_for_participant(factory, "dev1")
+    foreign_contract = contract_for_participant(factory, "dev2")
+    assert send_contract(client, csrf, own_contract.contract_id).status_code == 303
+    assert (
+        send_contract(client, csrf, foreign_contract.contract_id).status_code
+        == 303
+    )
+    add_foreign_contract(factory)
+
+    login(client, developer.email)
+    page = client.get("/app/documents")
+    assert page.status_code == 200, page.text
+    assert "Документы" in page.text
+    assert "Договоры и дополнения по вашим проектам" in page.text
+    assert own_contract.contract_id in page.text
+    assert foreign_contract.contract_id not in page.text
+    assert "Секретный проект" not in page.text
+    assert "Дополнение" not in page.text
+    for word in ("Ставка", "Оценка", "Vmax"):
+        assert word not in page.text
+
+
+def test_developer_download_marks_viewed_and_upload_signed(
+    client, legal_ready, factory
+):
+    director = make_director(factory)
+    developer = make_developer(factory, participant_id="dev1")
+    login(client, director.email)
+    csrf = api_csrf(client)
+    created = create_contract(client, csrf, participant_id="dev1")
+    assert created.status_code == 303, created.text
+    cid = contract_id(factory)
+    assert send_contract(client, csrf, cid).status_code == 303
+    assert contract_status(factory, cid) == "sent"
+
+    login(client, developer.email)
+    file = client.get(
+        f"/app/documents/{cid}/file", params={"variant": "draft"}
+    )
+    assert file.status_code == 200, file.text
+    assert file.headers["content-type"].startswith("application/pdf")
+    assert contract_status(factory, cid) == "viewed"
+    assert "viewed" in event_types(factory, cid)
+
+    csrf = api_csrf(client)
+    uploaded = client.post(
+        f"/app/documents/{cid}/signed",
+        data={"csrf_token": csrf},
+        files={"file": ("signed.pdf", PDF, "application/pdf")},
+        follow_redirects=False,
+    )
+    assert uploaded.status_code == 303, uploaded.text
+    assert uploaded.headers["location"].startswith("/app/documents")
+    assert contract_status(factory, cid) == "signed"
+    with factory() as s:
+        row = s.get(models.Contract, cid)
+        assert row.signed_file
+        signed = contracts.signed_path(row)
+    assert signed.exists()
+
+
+def test_developer_declines_and_cannot_touch_foreign(
+    client, legal_ready, factory
+):
+    director = make_director(factory)
+    developer = make_developer(factory, participant_id="dev1")
+    login(client, director.email)
+    csrf = api_csrf(client)
+    created = create_contract(client, csrf, participant_id="dev1")
+    assert created.status_code == 303, created.text
+    cid = contract_id(factory)
+    assert send_contract(client, csrf, cid).status_code == 303
+    other_id = add_foreign_contract(factory)
+
+    login(client, developer.email)
+    csrf = api_csrf(client)
+    declined = client.post(
+        f"/app/documents/{cid}/decline",
+        data={"csrf_token": csrf, "reason": "Условия не согласованы"},
+        follow_redirects=False,
+    )
+    assert declined.status_code == 303, declined.text
+    assert contract_status(factory, cid) == "declined"
+
+    foreign = client.get(
+        f"/app/documents/{other_id}/file", params={"variant": "draft"}
+    )
+    assert foreign.status_code == 404, foreign.text
+
+    login(client, director.email)
+    denied = client.get("/app/documents")
+    assert denied.status_code == 403, denied.text
+
+
+def test_documents_empty_state(client, legal_ready, factory):
+    developer = make_developer(factory, participant_id="dev1")
+    login(client, developer.email)
+    page = client.get("/app/documents")
+    assert page.status_code == 200, page.text
+    assert "Документов пока нет" in page.text
 
 
 def test_contract_create_requires_csrf(client, legal_ready, factory):
