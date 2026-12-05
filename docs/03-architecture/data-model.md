@@ -263,10 +263,10 @@ decline_reason, created_by, created_at, updated_at
 | /v1/projects/{id}/members, /v1/projects/{id}/members/{ref} | GET/POST/PATCH/DELETE | команда проекта: список, добавление, смена роли, soft-remove |
 | /v1/people, /v1/people/invite | GET/POST | люди компании, карточка без аккаунта, приглашение |
 | /v1/contracts | GET/POST | реестр договоров с фильтрами и создание черновика (cookie+CSRF); детальная карточка — HTML `/app/contracts/{contract_id}` |
-| /v1/contracts/{id}/send, /v1/contracts/{id}/remind | POST | отправка/повторная отправка и напоминание |
-| /v1/contracts/{id}/signed, /v1/contracts/{id}/file | POST/GET | загрузка подписанного PDF и выдача PDF черновика/подписанного |
-| /v1/me/documents, /v1/me/documents/{id}/file | GET | свои договоры разработчика и скачивание PDF (просмотр → viewed) |
-| /v1/me/documents/{id}/signed, /v1/me/documents/{id}/decline | POST | загрузка подписанного PDF и отказ с причиной |
+| /v1/contracts/{contract_id}/send, /v1/contracts/{contract_id}/remind | POST | отправка/повторная отправка и напоминание |
+| /v1/contracts/{contract_id}/signed, /v1/contracts/{contract_id}/file | POST/GET | загрузка подписанного PDF и выдача PDF черновика/подписанного (истечение перед выдачей) |
+| /v1/me/documents, /v1/me/documents/{contract_id}/file | GET | свои договоры разработчика и скачивание PDF (истечение, затем просмотр → viewed) |
+| /v1/me/documents/{contract_id}/signed, /v1/me/documents/{contract_id}/decline | POST | загрузка подписанного PDF и отказ с причиной |
 | /app/projects, /app/projects/new, /app/projects/{id} | GET/POST | страницы проектов: список, создание, карточка (обзор/команда/договоры/настройки) |
 | /app/people | GET/POST | страница людей: список, создание карточки, приглашение |
 | /app/documents | GET | документы разработчика: свои договоры, скачивание, подпись, отказ |

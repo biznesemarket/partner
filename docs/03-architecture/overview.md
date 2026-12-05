@@ -271,7 +271,7 @@ HTTP API: routes.py, connector_routes.py
 1. Manager/lawyer создает договор из карточки проекта; участник должен
    входить в команду. По утвержденному шаблону рендерится PDF-черновик и
    пишется `legal_documents` (связь `contract_id`); договор — `draft`.
-2. `POST /v1/contracts/{id}/send` отправляет письмо, ставит статус `sent`,
+2. `POST /v1/contracts/{contract_id}/send` отправляет письмо, ставит статус `sent`,
    `expires_at = now + PARTNER_CONTRACT_TTL_DAYS` (14) и
    `reminder_at = now + PARTNER_CONTRACT_REMIND_DAYS` (3); повторная
    отправка `sent → sent` пишет событие `resent`.
@@ -286,7 +286,9 @@ HTTP API: routes.py, connector_routes.py
    хранит `signed_sha256`. Статус → `signed`; повторная загрузка → 409.
 6. Отказ (`declined`) требует причину 5…2000 символов. Просроченные
    `sent/viewed` лениво переводятся в `expired` системным событием при
-   чтении/отправке/напоминании. Терминальные статусы неизменяемы.
+   чтении реестра/карточки, отправке, напоминании и скачивании PDF; при
+   скачивании истечение применяется до отметки просмотра. Терминальные
+   статусы неизменяемы.
 7. Все переходы проверяются сервером, пишутся в `contract_events`
    (append-only) и в аудит; PDF отдается с `nosniff` и `no-store` и
    никогда не из `static`.
@@ -322,8 +324,8 @@ HTTP API: routes.py, connector_routes.py
 | Коннекторы | `POST /v1/connectors/{forge}/webhook`, `POST /v1/connectors/{forge}/import`, `GET /v1/connectors/facts`, `GET /v1/connectors/events` |
 | Проекты | `GET/POST /v1/projects`, `GET/PATCH /v1/projects/{id}`, `POST /v1/projects/{id}/archive`, `GET/POST /v1/projects/{id}/members`, `PATCH/DELETE /v1/projects/{id}/members/{ref}` |
 | Люди | `GET/POST /v1/people`, `POST /v1/people/invite` |
-| Договоры | `GET/POST /v1/contracts`, `POST /v1/contracts/{id}/send`, `POST /v1/contracts/{id}/remind`, `POST /v1/contracts/{id}/signed`, `GET /v1/contracts/{id}/file` |
-| Мои данные | `GET /v1/me/projects`, `GET /v1/me/contributions`, `GET /v1/me/days`, `GET /v1/me/documents`, `POST /v1/me/documents/{id}/signed`, `POST /v1/me/documents/{id}/decline`, `GET /v1/me/documents/{id}/file` |
+| Договоры | `GET/POST /v1/contracts`, `POST /v1/contracts/{contract_id}/send`, `POST /v1/contracts/{contract_id}/remind`, `POST /v1/contracts/{contract_id}/signed`, `GET /v1/contracts/{contract_id}/file` |
+| Мои данные | `GET /v1/me/projects`, `GET /v1/me/contributions`, `GET /v1/me/days`, `GET /v1/me/documents`, `POST /v1/me/documents/{contract_id}/signed`, `POST /v1/me/documents/{contract_id}/decline`, `GET /v1/me/documents/{contract_id}/file` |
 
 Все данные-эндпоинты требуют Bearer, кроме перечисленных открытых и
 ролевых cookie-эндпоинтов `/v1/projects*`, `/v1/people*`,
