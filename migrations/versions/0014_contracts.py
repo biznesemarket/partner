@@ -52,10 +52,10 @@ def _indexes(bind, table: str) -> set[str]:
 
 def upgrade() -> None:
     bind = op.get_bind()
+    tables = _tables(bind)
 
-    if "contracts" not in _tables(bind):
-        op.create_table(
-            "contracts",
+    if "contracts" not in tables:
+        contract_args = [
             sa.Column("contract_id", sa.String(length=64), primary_key=True),
             sa.Column("tenant_id", sa.String(length=64), nullable=False),
             sa.Column("project_id", sa.String(length=64), nullable=False),
@@ -81,19 +81,29 @@ def upgrade() -> None:
             sa.ForeignKeyConstraint(
                 ["participant_id"], ["participants.participant_id"]
             ),
-            sa.ForeignKeyConstraint(
-                ["document_id"], ["legal_documents.document_id"]
-            ),
-            sa.CheckConstraint(
-                "status IN "
-                "('draft','sent','viewed','signed','declined','expired')",
-                name="ck_contracts_status",
-            ),
-            sa.CheckConstraint(
-                "kind IN ('contract','amendment')",
-                name="ck_contracts_kind",
-            ),
+        ]
+        # На искусственной legacy-БД (0012→head) legal_documents может
+        # отсутствовать; PostgreSQL отверг бы FK на несуществующую таблицу.
+        if "legal_documents" in tables:
+            contract_args.append(
+                sa.ForeignKeyConstraint(
+                    ["document_id"], ["legal_documents.document_id"]
+                )
+            )
+        contract_args.extend(
+            [
+                sa.CheckConstraint(
+                    "status IN "
+                    "('draft','sent','viewed','signed','declined','expired')",
+                    name="ck_contracts_status",
+                ),
+                sa.CheckConstraint(
+                    "kind IN ('contract','amendment')",
+                    name="ck_contracts_kind",
+                ),
+            ]
         )
+        op.create_table("contracts", *contract_args)
 
     contract_indexes = {
         "ix_contracts_tenant_status": ["tenant_id", "status"],
