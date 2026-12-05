@@ -6,6 +6,7 @@
         <tr>
           <th scope="col">Имя</th>
           <th scope="col">Роль</th>
+          <th scope="col" class="num">Ставка</th>
           {% if can_manage %}<th scope="col">Логин</th><th scope="col">Действия</th>{% endif %}
         </tr>
       </thead>
@@ -14,11 +15,22 @@
         <tr>
           <td>{{ row.participant.display_name }}</td>
           <td>{{ project_role_labels.get(row.member.role, row.member.role) }}</td>
+          {% set member_rate = member_rates.get(row.participant.participant_id) %}
+          <td class="num">{% if member_rate %}{{ member_rate.cents|rub_cents }}/ч{% else %}—{% endif %}</td>
           {% if can_manage %}
           <td>{{ row.user.email if row.user else '—' }}</td>
           <td>
             <div class="member-actions">
               {% if not project.archived_at %}
+              <form method="post" action="/app/projects/{{ project.project_id }}/rates">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="month" value="{{ month }}">
+                <input type="hidden" name="participant_id" value="{{ row.participant.participant_id }}">
+                <input type="number" name="rate_rub" min="1" step="1" required value="{{ member_rate.cents // 100 if member_rate else '' }}" aria-label="Ставка {{ row.participant.display_name }}">
+                <input type="date" name="effective_from" required value="{{ rate_today }}" aria-label="Дата ставки {{ row.participant.display_name }}">
+                <input type="text" name="reason" required minlength="5" maxlength="2000" placeholder="причина" aria-label="Причина ставки {{ row.participant.display_name }}">
+                <button class="button button--ghost" type="submit">Ставка</button>
+              </form>
               <form method="post" action="/app/projects/{{ project.project_id }}/members/{{ row.participant.participant_id }}/update">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="month" value="{{ month }}">

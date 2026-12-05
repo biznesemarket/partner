@@ -2008,6 +2008,56 @@ def test_repo_normalized_and_cleared(factory):
         assert project.repo == "acme/y"
 
 
+def test_create_participant_rate_helper_rejects_backdate_and_duplicate(factory):
+    today = projects._local_today("Europe/Moscow")
+    with factory() as db:
+        project = db.get(models.Project, "partner")
+        with pytest.raises(projects.ProjectError) as err:
+            projects.create_participant_rate(
+                db,
+                project,
+                participant_id="dev1",
+                effective_from="2020-01-01",
+                value_cents=75_000,
+                reason="заднее число",
+                approved_by="директор",
+            )
+        assert err.value.code == "version_backdated"
+        assert err.value.status == 422
+        assert (
+            db.scalar(select(func.count()).select_from(models.ParticipantRate))
+            == 0
+        )
+
+        first = projects.create_participant_rate(
+            db,
+            project,
+            participant_id="dev1",
+            effective_from=today,
+            value_cents=75_000,
+            reason="повышение ставки",
+            approved_by="директор",
+        )
+        assert first is not None
+        assert first.value_cents == 75_000
+        assert first.created_at
+
+        duplicate = projects.create_participant_rate(
+            db,
+            project,
+            participant_id="dev1",
+            effective_from=today,
+            value_cents=80_000,
+            reason="повтор",
+            approved_by="директор",
+        )
+        assert duplicate is None
+        assert (
+            db.scalar(select(func.count()).select_from(models.ParticipantRate))
+            == 1
+        )
+
+
 def test_list_people_project_count_is_tenant_scoped(factory):
     with factory() as s:
         s.add(models.Tenant(tenant_id="other", name="Other"))

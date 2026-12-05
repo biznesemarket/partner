@@ -404,6 +404,21 @@ def _project_page_context(
             if row.participant.status == "active"
             and row.participant.participant_id not in member_ids
         ]
+    member_rates: dict[str, dict] = {}
+    rate_today = ""
+    if money_visible:
+        rate_today = projects._local_today(project.timezone)
+        for row in members:
+            cents, version = service.project_rate_for(
+                db,
+                project.project_id,
+                row.participant.participant_id,
+                rate_today,
+            )
+            member_rates[row.participant.participant_id] = {
+                "cents": cents,
+                "version": version,
+            }
     if contracts_only:
         # Юрист не должен видеть метрики проекта даже в контексте шаблона.
         summary = None
@@ -473,6 +488,8 @@ def _project_page_context(
         "policy": payload["policy"] if money_visible else None,
         "members": members,
         "participants_available": available,
+        "member_rates": member_rates,
+        "rate_today": rate_today,
         "can_manage": money_visible,
         "money_visible": money_visible,
         "contracts_visible": contracts_visible,
@@ -2078,6 +2095,155 @@ def project_member_remove(
             status_code=err.status,
         )
     params = {"tab": "team"}
+    if month_value:
+        params["month"] = month_value
+    return RedirectResponse(
+        "/app/projects/" + project_id + "?" + urlencode(params),
+        status_code=303,
+    )
+
+
+@router.post(
+    "/app/projects/{project_id}/rates", include_in_schema=False
+)
+def project_rate_create(
+    project_id: str,
+    request: Request,
+    participant_id: str = Form(default=""),
+    rate_rub: str = Form(default=""),
+    effective_from: str = Form(default=""),
+    reason: str = Form(default=""),
+    month: str | None = Form(default=None),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *MANAGER_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    project = _project_for_page(db, context, project_id)
+    month_value = _month_value(month, project) if month else None
+
+    if project.archived_at is not None:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="team",
+            month=month_value,
+            error="Проект в архиве",
+            status_code=409,
+        )
+
+    if not participant_id or not projects.is_project_member(
+        db, project, participant_id
+    ):
+        audit.record(
+            db,
+            actor=_actor(context),
+            entity="projects",
+            entity_id=project_id,
+            action="access.denied",
+            tenant_id=project.tenant_id,
+            project_id=project_id,
+            meta={
+                "reason": "not_project_member",
+                "participant_id": participant_id,
+            },
+        )
+        raise HTTPException(
+            404,
+            {
+                "code": "participant_not_found",
+                "detail": "Участник проекта не найден",
+            },
+        )
+
+    rate_cents = _to_int(rate_rub, scale=100)
+    if rate_cents <= 0:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="team",
+            month=month_value,
+            error="Ставка — положительная сумма в целых рублях",
+            status_code=422,
+        )
+
+    try:
+        service.parse_date(effective_from)
+    except service.DomainError as err:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="team",
+            month=month_value,
+            error=err.message,
+            status_code=400,
+        )
+
+    reason_text = (reason or "").strip()
+    if not 5 <= len(reason_text) <= 2000:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="team",
+            month=month_value,
+            error="Укажите причину (5–2000 символов)",
+            status_code=422,
+        )
+
+    try:
+        row = projects.create_participant_rate(
+            db,
+            project,
+            participant_id=participant_id,
+            effective_from=effective_from,
+            value_cents=rate_cents,
+            reason=reason_text,
+            approved_by=_actor(context),
+        )
+    except projects.ProjectError as err:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="team",
+            month=month_value,
+            error=err.message,
+            status_code=err.status,
+        )
+
+    if row is None:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="team",
+            month=month_value,
+            error="Ставка на эту дату уже задана",
+            status_code=409,
+        )
+
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="participant_rates",
+        entity_id=f"{project.project_id}|{participant_id}|{effective_from}",
+        action="participant_rate.create",
+        new_value={"value_cents": rate_cents, "reason": reason_text},
+        tenant_id=project.tenant_id,
+        project_id=project.project_id,
+    )
+    params = {"tab": "team", "saved": 1}
     if month_value:
         params["month"] = month_value
     return RedirectResponse(
