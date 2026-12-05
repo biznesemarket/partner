@@ -1218,8 +1218,13 @@ def download_contract_file_api(
     context: web.AuthContext = Depends(company_roles(*CONTRACT_ROLES)),
     db: Session = Depends(get_db),
 ):
-    """PDF черновика или подписанного договора; файлы только из docs dir."""
+    """PDF черновика или подписанного договора; файлы только из docs dir.
+
+    Перед выдачей применяется ленивое истечение просроченных договоров,
+    чтобы файл не отдавался из устаревшего статуса.
+    """
     contract = _contract_or_404(db, context, contract_id)
+    contracts.expire_due(db, [contract])
     try:
         return _file_response(db, contract, variant)
     except contracts.ContractError as err:
@@ -1256,11 +1261,14 @@ def me_document_file_api(
 ):
     """PDF своего договора; скачивание черновика sent → viewed.
 
+    Сначала применяется ленивое истечение (`expire_due`), затем, если договор
+    всё ещё `sent`, выдача черновика переводит его в `viewed`.
     Отметка `viewed` — намеренный низкорисковый побочный эффект чтения: она
     не меняет условия договора и не двигает статус дальше `sent → viewed`.
     CSRF для этого GET намеренно не требуется.
     """
     contract = _participant_contract_or_404(db, context, contract_id)
+    contracts.expire_due(db, [contract])
     try:
         response = _file_response(db, contract, variant)
     except contracts.ContractError as err:

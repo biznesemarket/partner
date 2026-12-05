@@ -215,6 +215,57 @@ def test_create_contract_removes_document_when_insert_fails(
         assert list(pathlib.Path(settings.legal_docs_dir).glob("*.pdf")) == []
 
 
+def test_create_contract_maps_unapproved_template_to_contract_error(
+    tmp_path, factory
+):
+    old_file = settings.legal_file
+    old_docs = settings.legal_docs_dir
+    object.__setattr__(settings, "legal_file", str(tmp_path / "legal.yaml"))
+    object.__setattr__(
+        settings, "legal_docs_dir", str(tmp_path / "legal-docs")
+    )
+    try:
+        with factory() as s:
+            project = s.get(models.Project, "partner")
+            _add_member(s, "dev1")
+            s.commit()
+            with pytest.raises(contracts.ContractError) as err:
+                contracts.create_contract(
+                    s, project, participant_id="dev1", kind="contract",
+                    data=MIN_CONTRACT_DATA_EDITABLE, actor="user:usr-1",
+                )
+            assert (err.value.code, err.value.status) == (
+                "template_not_approved", 422
+            )
+            assert s.scalars(select(models.Contract)).all() == []
+            assert s.scalars(select(models.LegalDocument)).all() == []
+            assert list((tmp_path / "legal-docs").glob("*.pdf")) == []
+    finally:
+        object.__setattr__(settings, "legal_file", old_file)
+        object.__setattr__(settings, "legal_docs_dir", old_docs)
+
+
+def test_create_contract_maps_missing_template_field_to_contract_error(
+    legal_ready, factory
+):
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        _add_member(s, "dev1")
+        s.commit()
+        data = dict(MIN_CONTRACT_DATA_EDITABLE)
+        data.pop("legal_entity")
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.create_contract(
+                s, project, participant_id="dev1", kind="contract",
+                data=data, actor="user:usr-1",
+            )
+        assert (err.value.code, err.value.status) == (
+            "missing_template_field", 422
+        )
+        assert s.scalars(select(models.Contract)).all() == []
+        assert s.scalars(select(models.LegalDocument)).all() == []
+
+
 def test_create_contract_rejects_foreign_tenant_participant(legal_ready, factory):
     with factory() as s:
         project = s.get(models.Project, "partner")
@@ -594,6 +645,10 @@ def test_decline_requires_reason_and_is_terminal(legal_ready, factory):
         )
         assert contract.status == "declined"
         assert contract.decline_reason == "не согласен с условиями"
+        assert (
+            contracts.serialize(s, contract)["decline_reason"]
+            == "не согласен с условиями"
+        )
         assert contract.declined_at
         assert contract_event_types(s, contract)[-1] == "declined"
         for operation in (

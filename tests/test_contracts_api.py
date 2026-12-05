@@ -546,6 +546,52 @@ def test_me_document_failed_download_does_not_mark_viewed(
     ] == []
 
 
+def test_file_routes_apply_expiry_before_response(
+    client, legal_ready, factory
+):
+    director = make_director(factory)
+    developer = make_developer(factory, participant_id="dev1")
+    login(client, director.email)
+    csrf = api_csrf(client)
+
+    manager_contract = create_contract(client, csrf)
+    assert manager_contract.status_code == 201, manager_contract.text
+    manager_id = manager_contract.json()["contract_id"]
+    assert send_contract(client, csrf, manager_id).status_code == 200
+
+    developer_contract = create_contract(client, csrf)
+    assert developer_contract.status_code == 201, developer_contract.text
+    developer_id = developer_contract.json()["contract_id"]
+    assert send_contract(client, csrf, developer_id).status_code == 200
+
+    with factory() as s:
+        for cid in (manager_id, developer_id):
+            s.get(models.Contract, cid).expires_at = (
+                "2000-01-01T00:00:00+00:00"
+            )
+        s.commit()
+
+    manager_file = client.get(
+        f"/v1/contracts/{manager_id}/file", params={"variant": "draft"}
+    )
+    assert manager_file.status_code == 200, manager_file.text
+    with factory() as s:
+        assert s.get(models.Contract, manager_id).status == "expired"
+
+    login(client, developer.email)
+    developer_file = client.get(
+        f"/v1/me/documents/{developer_id}/file",
+        params={"variant": "draft"},
+    )
+    assert developer_file.status_code == 200, developer_file.text
+    assert developer_file.headers["content-type"] == "application/pdf"
+    with factory() as s:
+        assert s.get(models.Contract, developer_id).status == "expired"
+    events = event_types(factory, developer_id)
+    assert "expired" in events
+    assert "viewed" not in events
+
+
 def test_me_documents_forbidden_for_manager(client, factory):
     director = make_director(factory)
     login(client, director.email)

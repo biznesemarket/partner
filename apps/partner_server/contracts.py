@@ -119,6 +119,15 @@ def _discard_document(db: Session, document: dict) -> None:
         pass
 
 
+def _require_project_writable(
+    db: Session, contract: models.Contract
+) -> None:
+    """Мутации договора запрещены, если проект в архиве."""
+    project = db.get(models.Project, contract.project_id)
+    if project is not None and project.archived_at is not None:
+        raise ContractError("project_archived", "Проект в архиве", 409)
+
+
 def create_contract(
     db: Session,
     project: models.Project,
@@ -139,6 +148,8 @@ def create_contract(
             f"недопустимый вид договора {kind!r}; ожидается contract или amendment",
             422,
         )
+    if project.archived_at is not None:
+        raise ContractError("project_archived", "Проект в архиве", 409)
     participant = db.get(models.Participant, participant_id)
     if participant is None or participant.tenant_id != project.tenant_id:
         raise ContractError(
@@ -200,6 +211,11 @@ def create_contract(
             )
         )
         db.commit()
+    except legal.LegalError as err:
+        db.rollback()
+        if document is not None:
+            _discard_document(db, document)
+        raise ContractError(err.code, err.message, 422) from err
     except Exception:
         db.rollback()
         if document is not None:
@@ -254,6 +270,9 @@ def serialize(db: Session, contract: models.Contract) -> dict:
         "contract_id": contract.contract_id,
         "project_id": contract.project_id,
         "project_name": project.name if project is not None else contract.project_id,
+        "project_archived": bool(
+            project is not None and project.archived_at is not None
+        ),
         "participant_id": contract.participant_id,
         "participant_name": (
             participant.display_name
@@ -276,6 +295,7 @@ def serialize(db: Session, contract: models.Contract) -> dict:
         "created_by": contract.created_by,
         "created_at": contract.created_at,
         "updated_at": contract.updated_at,
+        "decline_reason": contract.decline_reason,
         "has_signed_file": bool(contract.signed_file),
     }
 
@@ -355,6 +375,7 @@ def send_contract(
     remind_days: int | None = None,
 ) -> models.Contract:
     """Отправить черновик (sent) или повторно отправить уже отправленный (resent)."""
+    _require_project_writable(db, contract)
     expire_due(db, [contract])
     _require_transition(contract, "sent")
     if draft_document(db, contract) is None:
@@ -402,6 +423,7 @@ def remind_contract(
     db: Session, contract: models.Contract, *, actor: str
 ) -> models.Contract:
     """Напомнить о подписании; допустимо только для sent/viewed."""
+    _require_project_writable(db, contract)
     expire_due(db, [contract])
     if contract.status not in ("sent", "viewed"):
         raise ContractError(
@@ -473,6 +495,7 @@ def upload_signed(
     Имя файла генерирует сервер: `<contract_id>-signed.pdf` внутри
     `<legal_docs_dir>/signed`; пользовательское имя не используется.
     """
+    _require_project_writable(db, contract)
     expire_due(db, [contract])
     if contract.status == "signed":
         raise ContractError(
