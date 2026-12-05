@@ -466,6 +466,18 @@ def event_types(factory, cid: str) -> list[str]:
         )
 
 
+def audit_entries(factory, *, entity: str, entity_id: str):
+    with factory() as s:
+        return list(
+            s.scalars(
+                select(models.AuditLog).where(
+                    models.AuditLog.entity == entity,
+                    models.AuditLog.entity_id == entity_id,
+                )
+            ).all()
+        )
+
+
 def test_developer_documents_lists_only_own(client, legal_ready, factory):
     director = make_director(factory)
     developer = make_developer(factory, participant_id="dev1")
@@ -549,12 +561,25 @@ def test_developer_declines_and_cannot_touch_foreign(
 ):
     director = make_director(factory)
     developer = make_developer(factory, participant_id="dev1")
+    make_developer(
+        factory,
+        participant_id="dev2",
+        email="dev2@example.com",
+        name="Второй разработчик",
+    )
     login(client, director.email)
     csrf = api_csrf(client)
     created = create_contract(client, csrf, participant_id="dev1")
     assert created.status_code == 303, created.text
     cid = contract_id(factory)
     assert send_contract(client, csrf, cid).status_code == 303
+
+    same_tenant = create_contract(client, csrf, participant_id="dev2")
+    assert same_tenant.status_code == 303, same_tenant.text
+    other_same_id = contract_for_participant(factory, "dev2").contract_id
+    assert (
+        send_contract(client, csrf, other_same_id).status_code == 303
+    )
     other_id = add_foreign_contract(factory)
 
     login(client, developer.email)
@@ -566,6 +591,28 @@ def test_developer_declines_and_cannot_touch_foreign(
     )
     assert declined.status_code == 303, declined.text
     assert contract_status(factory, cid) == "declined"
+
+    same_file = client.get(
+        f"/app/documents/{other_same_id}/file", params={"variant": "draft"}
+    )
+    assert same_file.status_code == 404, same_file.text
+    same_decline = client.post(
+        f"/app/documents/{other_same_id}/decline",
+        data={"csrf_token": csrf, "reason": "Чужой договор"},
+        follow_redirects=False,
+    )
+    assert same_decline.status_code == 404, same_decline.text
+    assert contract_status(factory, other_same_id) == "sent"
+    denials = [
+        entry
+        for entry in audit_entries(
+            factory, entity="contracts", entity_id=other_same_id
+        )
+        if entry.action == "access.denied"
+    ]
+    assert len(denials) == 2
+    for entry in denials:
+        assert (entry.meta or {}).get("reason") == "contract_not_owned"
 
     foreign = client.get(
         f"/app/documents/{other_id}/file", params={"variant": "draft"}
