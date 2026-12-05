@@ -214,15 +214,27 @@ def list_contracts(
     participant_id: str | None = None,
     status: str | None = None,
 ) -> list[models.Contract]:
-    """Реестр договоров компании с фильтрами по проекту, участнику и статусу."""
-    stmt = select(models.Contract).where(models.Contract.tenant_id == tenant_id)
+    """Реестр договоров компании с фильтрами по проекту, участнику и статусу.
+
+    Истечение применяется к области фильтров до фильтра по статусу: строка,
+    ставшая expired в этом вызове, попадает в выборку status="expired" и не
+    попадает в status="sent".
+    """
+    scope = select(models.Contract).where(models.Contract.tenant_id == tenant_id)
     if project_id is not None:
-        stmt = stmt.where(models.Contract.project_id == project_id)
+        scope = scope.where(models.Contract.project_id == project_id)
     if participant_id is not None:
-        stmt = stmt.where(models.Contract.participant_id == participant_id)
+        scope = scope.where(models.Contract.participant_id == participant_id)
+    due = list(
+        db.scalars(
+            scope.where(models.Contract.status.in_(("sent", "viewed")))
+        ).all()
+    )
+    expire_due(db, due)
+    stmt = scope
     if status is not None:
         stmt = stmt.where(models.Contract.status == status)
-    rows = list(
+    return list(
         db.scalars(
             stmt.order_by(
                 models.Contract.created_at.desc(),
@@ -230,8 +242,6 @@ def list_contracts(
             )
         ).all()
     )
-    expire_due(db, rows)
-    return rows
 
 
 def serialize(db: Session, contract: models.Contract) -> dict:

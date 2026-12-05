@@ -377,3 +377,89 @@ def test_view_is_idempotent_and_expire_due(legal_ready, factory):
         assert changed == [contract]
         assert contract.status == "expired"
         assert contract_event_types(s, contract)[-1] == "expired"
+
+
+def test_list_expired_includes_due_sent_rows(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        contract.expires_at = "2020-01-01T00:00:00+00:00"
+        s.commit()
+        rows = contracts.list_contracts(s, tenant_id="fonii", status="expired")
+        assert [row.contract_id for row in rows] == [contract.contract_id]
+        assert rows[0].status == "expired"
+        assert contract_event_types(s, contract)[-1] == "expired"
+
+
+def test_list_sent_excludes_due_rows_expired_in_same_call(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        contract.expires_at = "2020-01-01T00:00:00+00:00"
+        s.commit()
+        assert contracts.list_contracts(s, tenant_id="fonii", status="sent") == []
+        assert contract.status == "expired"
+
+
+@pytest.mark.parametrize("state", ["draft", "expired", "signed"])
+def test_remind_rejects_invalid_statuses(legal_ready, factory, state):
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        contract = make_draft(s, project)
+        contract.status = state
+        s.commit()
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.remind_contract(s, contract, actor="user:usr-1")
+        assert err.value.code == "contract_status_invalid"
+        assert err.value.status == 409
+
+
+@pytest.mark.parametrize("state", ["draft", "expired", "signed"])
+def test_mark_viewed_rejects_invalid_statuses(legal_ready, factory, state):
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        contract = make_draft(s, project)
+        contract.status = state
+        s.commit()
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.mark_viewed(s, contract, actor="user:usr-dev")
+        assert err.value.code == "contract_status_invalid"
+        assert err.value.status == 409
+
+
+def test_expire_due_ignores_non_expirable_and_not_due(legal_ready, factory):
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        past = "2020-01-01T00:00:00+00:00"
+        future = "2999-01-01T00:00:00+00:00"
+        draft = make_draft(s, project)
+        draft.expires_at = past
+        signed = make_draft(s, project)
+        signed.status = "signed"
+        signed.expires_at = past
+        declined = make_draft(s, project)
+        declined.status = "declined"
+        declined.expires_at = past
+        sent = make_draft(s, project)
+        sent.status = "sent"
+        sent.expires_at = future
+        viewed = make_draft(s, project)
+        viewed.status = "viewed"
+        viewed.expires_at = future
+        s.commit()
+        rows = [draft, signed, declined, sent, viewed]
+        assert contracts.expire_due(s, rows) == []
+        assert [c.status for c in rows] == [
+            "draft", "signed", "declined", "sent", "viewed",
+        ]
+
+
+def test_send_after_expiry_returns_409(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        contract.expires_at = "2020-01-01T00:00:00+00:00"
+        s.commit()
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.send_contract(s, contract, actor="user:usr-1")
+        assert err.value.code == "contract_status_invalid"
+        assert err.value.status == 409
+        assert contract.status == "expired"
+        assert contract_event_types(s, contract)[-1] == "expired"
