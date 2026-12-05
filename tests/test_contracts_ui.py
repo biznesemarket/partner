@@ -181,6 +181,18 @@ def contract_id(factory) -> str:
         return s.scalars(select(models.Contract.contract_id)).one()
 
 
+def contract_status(factory, cid: str) -> str:
+    with factory() as s:
+        return s.get(models.Contract, cid).status
+
+
+def expire_contract_row(factory, cid: str) -> None:
+    with factory() as s:
+        row = s.get(models.Contract, cid)
+        row.expires_at = "2000-01-01T00:00:00+00:00"
+        s.commit()
+
+
 # ---------- сценарии ----------
 
 
@@ -212,22 +224,32 @@ def test_director_creates_sends_and_opens_contract_card(
     query = parse_qs(urlsplit(created.headers["location"]).query)
     assert query["tab"] == ["contracts"]
     assert query["month"] == ["2026-11"]
+    assert query["saved"] == ["1"]
+    assert "created" not in query
+
+    landing = client.get(created.headers["location"])
+    assert landing.status_code == 200, landing.text
+    assert "Проект создан." not in landing.text
+    assert landing.text.count("Договор создан.") == 1
+
+    cid = contract_id(factory)
+    assert contract_status(factory, cid) == "draft"
 
     registry = client.get("/app/projects/partner?tab=contracts&month=2026-11")
     assert registry.status_code == 200, registry.text
     assert "Черновик" in registry.text
 
-    cid = contract_id(factory)
     sent = client.post(
         f"/app/contracts/{cid}/send",
         data={"csrf_token": csrf},
         follow_redirects=False,
     )
     assert sent.status_code == 303, sent.text
+    assert contract_status(factory, cid) == "sent"
 
     card = client.get(f"/app/contracts/{cid}")
     assert card.status_code == 200, card.text
-    assert "Отправлен" in card.text
+    assert ">Отправлен</span>" in card.text
     assert "История" in card.text
     assert "sent" in card.text
 
@@ -236,6 +258,63 @@ def test_director_creates_sends_and_opens_contract_card(
     )
     assert file.status_code == 200, file.text
     assert file.headers["content-type"].startswith("application/pdf")
+
+
+def test_contract_card_expires_overdue_contract(client, legal_ready, factory):
+    director = make_director(factory)
+    make_developer(factory)
+    login(client, director.email)
+    csrf = api_csrf(client)
+
+    created = create_contract(client, csrf)
+    assert created.status_code == 303, created.text
+    cid = contract_id(factory)
+    sent = client.post(
+        f"/app/contracts/{cid}/send",
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert sent.status_code == 303, sent.text
+    assert contract_status(factory, cid) == "sent"
+
+    expire_contract_row(factory, cid)
+    card = client.get(f"/app/contracts/{cid}")
+    assert card.status_code == 200, card.text
+    assert ">Истёк</span>" in card.text
+    assert contract_status(factory, cid) == "expired"
+
+
+def test_owner_draft_download_expires_without_500(
+    client, legal_ready, factory
+):
+    director = make_director(factory)
+    developer = make_developer(factory)
+    login(client, director.email)
+    csrf = api_csrf(client)
+
+    created = create_contract(client, csrf)
+    assert created.status_code == 303, created.text
+    cid = contract_id(factory)
+    sent = client.post(
+        f"/app/contracts/{cid}/send",
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert sent.status_code == 303, sent.text
+    expire_contract_row(factory, cid)
+
+    login(client, developer.email)
+    card = client.get(f"/app/contracts/{cid}")
+    assert card.status_code == 200, card.text
+    assert "Мои документы" in card.text
+    assert "К реестру" not in card.text
+
+    file = client.get(
+        f"/app/contracts/{cid}/file", params={"variant": "draft"}
+    )
+    assert file.status_code == 200, file.text
+    assert file.headers["content-type"].startswith("application/pdf")
+    assert contract_status(factory, cid) == "expired"
 
 
 def test_lawyer_sees_only_contracts_tab(client, legal_ready, factory):
@@ -271,6 +350,7 @@ def test_contract_ui_upload_signed_and_xss(client, legal_ready, factory):
     created = create_contract(client, csrf, participant_id="dev2")
     assert created.status_code == 303, created.text
     cid = contract_id(factory)
+    assert contract_status(factory, cid) == "draft"
 
     sent = client.post(
         f"/app/contracts/{cid}/send",
@@ -278,6 +358,7 @@ def test_contract_ui_upload_signed_and_xss(client, legal_ready, factory):
         follow_redirects=False,
     )
     assert sent.status_code == 303, sent.text
+    assert contract_status(factory, cid) == "sent"
 
     uploaded = client.post(
         f"/app/contracts/{cid}/signed",
@@ -286,10 +367,11 @@ def test_contract_ui_upload_signed_and_xss(client, legal_ready, factory):
         follow_redirects=False,
     )
     assert uploaded.status_code == 303, uploaded.text
+    assert contract_status(factory, cid) == "signed"
 
     card = client.get(f"/app/contracts/{cid}")
     assert card.status_code == 200, card.text
-    assert "Подписан" in card.text
+    assert ">Подписан</span>" in card.text
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in card.text
     assert "<script>alert(1)</script>" not in card.text
 

@@ -30,9 +30,11 @@
   </div>
 </header>
 
+{% if tab != 'contracts' %}
 {% if created %}<div class="alert alert--ok" role="status">Проект создан.</div>{% endif %}
 {% if saved %}<div class="alert alert--ok" role="status">Изменения сохранены.</div>{% endif %}
 {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+{% endif %}
 
 <nav class="tabs" aria-label="Разделы проекта">
   {% if not contracts_only %}

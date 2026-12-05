@@ -1449,7 +1449,7 @@ def contract_create(
         project_id=contract.project_id,
     )
     query = urlencode(
-        {"tab": "contracts", "month": month_value, "created": "1"}
+        {"tab": "contracts", "month": month_value, "saved": "1"}
     )
     return RedirectResponse(
         "/app/projects/" + project_id + "?" + query,
@@ -1602,6 +1602,7 @@ def contract_page(
 ):
     _page_roles(db, context, *PROJECT_PAGE_ROLES)
     contract = _contract_for_page(db, context, contract_id)
+    contracts.expire_due(db, [contract])
     return _render_contract(request, db, context, contract, saved=saved)
 
 
@@ -1631,6 +1632,7 @@ def contract_file(
         raise HTTPException(
             err.status, {"code": err.code, "detail": err.message}
         ) from err
+    contracts.expire_due(db, [contract])
     response = FileResponse(
         path,
         media_type="application/pdf",
@@ -1645,9 +1647,14 @@ def contract_file(
         and variant == "draft"
         and contract.status == "sent"
     ):
-        contract = contracts.mark_viewed(
-            db, contract, actor=_actor(context)
-        )
+        try:
+            contract = contracts.mark_viewed(
+                db, contract, actor=_actor(context)
+            )
+        except contracts.ContractError as err:
+            raise HTTPException(
+                err.status, {"code": err.code, "detail": err.message}
+            ) from err
         audit.record(
             db,
             actor=_actor(context),
