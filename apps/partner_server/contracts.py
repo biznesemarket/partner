@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import pathlib
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import legal, models, projects
+from .config import settings
 
 CONTRACT_STATUSES = ("draft", "sent", "viewed", "signed", "declined", "expired")
 CONTRACT_KINDS = ("contract", "amendment")
@@ -59,7 +60,36 @@ def _require_transition(contract: models.Contract, target: str) -> None:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _iso_after(*, days: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(
+        timespec="microseconds"
+    )
+
+
+def _add_event(
+    db: Session,
+    contract: models.Contract,
+    *,
+    type: str,
+    actor: str,
+    created_at: str,
+    payload: dict | None = None,
+) -> None:
+    db.add(
+        models.ContractEvent(
+            event_id=f"cev-{uuid.uuid4().hex[:12]}",
+            contract_id=contract.contract_id,
+            tenant_id=contract.tenant_id,
+            project_id=contract.project_id,
+            type=type,
+            actor=actor,
+            payload_json=payload or {},
+            created_at=created_at,
+        )
+    )
 
 
 def _participant_email(
@@ -247,8 +277,145 @@ def draft_document(
     return db.get(models.LegalDocument, contract.document_id)
 
 
+def _delivery_text(action: str) -> str:
+    base = settings.public_base_url.rstrip("/")
+    link = f"{base}/app/documents" if base else "/app/documents"
+    if action == "remind":
+        return f"Напоминание: договор ожидает подписания. Загрузите PDF: {link}"
+    return f"Договор отправлен. Подпишите и загрузите PDF: {link}"
+
+
+def send_contract(
+    db: Session,
+    contract: models.Contract,
+    *,
+    actor: str,
+    ttl_days: int | None = None,
+    remind_days: int | None = None,
+) -> models.Contract:
+    """Отправить черновик (sent) или повторно отправить уже отправленный (resent)."""
+    expire_due(db, [contract])
+    _require_transition(contract, "sent")
+    if draft_document(db, contract) is None:
+        raise ContractError(
+            "contract_document_missing", "У договора нет PDF-документа", 422
+        )
+    participant = db.get(models.Participant, contract.participant_id)
+    email = _participant_email(db, participant)
+    if not email:
+        raise ContractError(
+            "recipient_email_missing",
+            "У участника нет почты для отправки договора",
+            422,
+        )
+
+    old_status = contract.status
+    legal.deliver_document(
+        db,
+        contract.document_id,
+        recipient=email,
+        text=_delivery_text("send"),
+        kind="contract_sent",
+    )
+    now = _now_iso()
+    ttl = settings.contract_ttl_days if ttl_days is None else ttl_days
+    remind = settings.contract_remind_days if remind_days is None else remind_days
+    contract.status = "sent"
+    contract.recipient = email
+    contract.sent_at = now
+    contract.expires_at = _iso_after(days=ttl)
+    contract.reminder_at = _iso_after(days=remind)
+    contract.updated_at = now
+    _add_event(
+        db,
+        contract,
+        type="sent" if old_status == "draft" else "resent",
+        actor=actor,
+        created_at=now,
+    )
+    db.commit()
+    return contract
+
+
+def remind_contract(
+    db: Session, contract: models.Contract, *, actor: str
+) -> models.Contract:
+    """Напомнить о подписании; допустимо только для sent/viewed."""
+    expire_due(db, [contract])
+    if contract.status not in ("sent", "viewed"):
+        raise ContractError(
+            "contract_status_invalid",
+            f"напоминание недоступно в статусе {contract.status}",
+            409,
+        )
+    if draft_document(db, contract) is None:
+        raise ContractError(
+            "contract_document_missing", "У договора нет PDF-документа", 422
+        )
+    participant = db.get(models.Participant, contract.participant_id)
+    email = _participant_email(db, participant)
+    if not email:
+        raise ContractError(
+            "recipient_email_missing",
+            "У участника нет почты для напоминания",
+            422,
+        )
+
+    legal.deliver_document(
+        db,
+        contract.document_id,
+        recipient=email,
+        text=_delivery_text("remind"),
+        kind="contract_reminder",
+    )
+    now = _now_iso()
+    contract.recipient = email
+    contract.reminder_at = _iso_after(days=settings.contract_remind_days)
+    contract.updated_at = now
+    _add_event(db, contract, type="reminded", actor=actor, created_at=now)
+    db.commit()
+    return contract
+
+
+def mark_viewed(
+    db: Session, contract: models.Contract, *, actor: str
+) -> models.Contract:
+    """Отметить просмотр: sent → viewed; повторный viewed — no-op."""
+    expire_due(db, [contract])
+    if contract.status == "viewed":
+        return contract
+    if contract.status != "sent":
+        raise ContractError(
+            "contract_status_invalid",
+            f"просмотр недоступен в статусе {contract.status}",
+            409,
+        )
+    now = _now_iso()
+    contract.status = "viewed"
+    contract.viewed_at = now
+    contract.updated_at = now
+    _add_event(db, contract, type="viewed", actor=actor, created_at=now)
+    db.commit()
+    return contract
+
+
 def expire_due(
     db: Session, rows: list[models.Contract]
 ) -> list[models.Contract]:
-    """Заглушка Task 3: истечение договоров реализуется в Task 4."""
-    return []
+    """Перевести в expired просроченные sent/viewed; один commit на пачку."""
+    now = _now_iso()
+    changed: list[models.Contract] = []
+    for contract in rows:
+        if contract.status not in ("sent", "viewed"):
+            continue
+        if not contract.expires_at or contract.expires_at > now:
+            continue
+        contract.status = "expired"
+        contract.updated_at = now
+        _add_event(
+            db, contract, type="expired", actor="system", created_at=now
+        )
+        changed.append(contract)
+    if changed:
+        db.commit()
+    return changed

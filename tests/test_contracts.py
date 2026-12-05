@@ -7,7 +7,7 @@ import pathlib
 import pytest
 from sqlalchemy import select
 
-from partner_server import contracts, models
+from partner_server import auth, contracts, models
 
 MIN_CONTRACT_DATA = {
     "organization": "ООО ФОНИИ",
@@ -33,6 +33,47 @@ MIN_CONTRACT_DATA_EDITABLE = {
     "fixation_terms": "по снапшоту",
     "appendix_ref": "A-1",
 }
+
+
+def make_user(s, *, email="dev1@example.com"):
+    user = models.User(
+        user_id=f"usr-{auth.hash_token(email)[:12]}",
+        email=email, password_hash=auth.hash_password("strong-pass-1"),
+        name="Разработчик", status="active", created_at=auth.now_iso(),
+    )
+    s.add(user)
+    s.commit()
+    return user
+
+
+def make_draft(s, project, participant_id="dev1"):
+    if s.get(models.ProjectMember, f"pm-{participant_id}") is None:
+        s.add(models.ProjectMember(
+            member_id=f"pm-{participant_id}", project_id=project.project_id,
+            participant_id=participant_id, role="developer",
+            created_at="2026-12-01T00:00:00+00:00",
+        ))
+        s.commit()
+    return contracts.create_contract(
+        s, project, participant_id=participant_id, kind="contract",
+        data=MIN_CONTRACT_DATA_EDITABLE, actor="user:usr-1",
+    )
+
+
+def sent_contract(s):
+    project = s.get(models.Project, "partner")
+    contract = make_draft(s, project)
+    s.get(models.Participant, "dev1").user_id = make_user(s).user_id
+    s.commit()
+    return contracts.send_contract(s, contract, actor="user:usr-1")
+
+
+def contract_event_types(s, contract):
+    return [e.type for e in s.scalars(
+        select(models.ContractEvent)
+        .where(models.ContractEvent.contract_id == contract.contract_id)
+        .order_by(models.ContractEvent.created_at, models.ContractEvent.event_id)
+    ).all()]
 
 
 def _add_member(session, participant_id):
@@ -268,3 +309,71 @@ def test_list_contracts_filters_and_serializes(legal_ready, factory):
         assert view["has_signed_file"] is False
         assert view["created_by"] == "user:usr-1"
         assert contracts.serialize(s, second)["kind_label"] == "Дополнение"
+
+
+def test_send_requires_email_and_queues_notification(legal_ready, factory):
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        contract = make_draft(s, project)  # dev1 без user_id
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.send_contract(s, contract, actor="user:usr-1")
+        assert err.value.code == "recipient_email_missing"
+
+        user = make_user(s, email="dev1@example.com")
+        s.get(models.Participant, "dev1").user_id = user.user_id
+        s.commit()
+        sent = contracts.send_contract(s, contract, actor="user:usr-1")
+        assert sent.status == "sent"
+        assert sent.sent_at and sent.expires_at and sent.reminder_at
+        notification = s.scalars(
+            select(models.Notification).where(
+                models.Notification.project_id == "partner",
+                models.Notification.kind == "contract_sent",
+            )
+        ).one()
+        assert notification.recipient == "dev1@example.com"
+        assert notification.attachment_path == contracts.draft_document(s, sent).pdf_path
+        assert contract_event_types(s, contract) == ["created", "sent"]
+
+
+def test_resend_only_from_sent_and_keeps_one_contract(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)  # helper: draft + user + send
+        first_id = contract.contract_id
+        contracts.send_contract(s, contract, actor="user:usr-1")
+        assert s.get(models.Contract, first_id).contract_id == first_id
+        assert contract_event_types(s, contract) == ["created", "sent", "resent"]
+        contracts.mark_viewed(s, contract, actor="user:usr-dev")
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.send_contract(s, contract, actor="user:usr-1")
+        assert err.value.code == "contract_status_invalid"
+        assert err.value.status == 409
+
+
+def test_remind_sent_and_viewed_only(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        contracts.remind_contract(s, contract, actor="user:usr-1")
+        assert contract.status == "sent"
+        assert contract_event_types(s, contract) == ["created", "sent", "reminded"]
+        assert s.scalars(
+            select(models.Notification).where(models.Notification.kind == "contract_reminder")
+        ).one() is not None
+        contracts.mark_viewed(s, contract, actor="user:usr-dev")
+        contracts.remind_contract(s, contract, actor="user:usr-1")
+        assert contract.status == "viewed"
+
+
+def test_view_is_idempotent_and_expire_due(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        contracts.mark_viewed(s, contract, actor="user:usr-dev")
+        contracts.mark_viewed(s, contract, actor="user:usr-dev")
+        assert contract.status == "viewed"
+        assert contract_event_types(s, contract) == ["created", "sent", "viewed"]
+        contract.expires_at = "2020-01-01T00:00:00+00:00"
+        s.commit()
+        changed = contracts.expire_due(s, [contract])
+        assert changed == [contract]
+        assert contract.status == "expired"
+        assert contract_event_types(s, contract)[-1] == "expired"

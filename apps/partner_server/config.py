@@ -56,6 +56,11 @@ class Settings:
     legal_file: str = "legal.yaml"
     # Куда складывать сгенерированные PDF (не в git; входит в backup)
     legal_docs_dir: str = "data/legal-docs"
+    # Фаза 4: срок действия отправленного договора и интервал напоминания, дней
+    contract_ttl_days: int = 14
+    contract_remind_days: int = 3
+    # Максимальный размер загружаемого подписанного PDF, МБ
+    contract_signed_max_mb: int = 10
     # M9.1 лицензирование закрытой подписки (ADR-0018). Ключ и секрет выдаются
     # при оформлении подписки; REQUIRED=1 для боевых установок (поставляется
     # в deploy/.env с REQUIRED=1). Пустой ключ при REQUIRED=0 — demo-режим.
@@ -122,6 +127,11 @@ class Settings:
             dispute_window_days=int(os.getenv("PARTNER_DISPUTE_DAYS", "3")),
             legal_file=os.getenv("PARTNER_LEGAL_FILE", cls.legal_file),
             legal_docs_dir=os.getenv("PARTNER_LEGAL_DOCS_DIR", cls.legal_docs_dir),
+            contract_ttl_days=int(os.getenv("PARTNER_CONTRACT_TTL_DAYS", "14")),
+            contract_remind_days=int(os.getenv("PARTNER_CONTRACT_REMIND_DAYS", "3")),
+            contract_signed_max_mb=int(
+                os.getenv("PARTNER_CONTRACT_SIGNED_MAX_MB", "10")
+            ),
             license_key=os.getenv("PARTNER_LICENSE_KEY", ""),
             license_secret=os.getenv("PARTNER_LICENSE_SECRET", ""),
             license_required=os.getenv("PARTNER_LICENSE_REQUIRED", "0") == "1",
