@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import os
 import pathlib
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -287,6 +289,55 @@ def draft_document(
     return db.get(models.LegalDocument, contract.document_id)
 
 
+def _docs_dir() -> pathlib.Path:
+    return pathlib.Path(settings.legal_docs_dir).expanduser()
+
+
+def _inside_docs_dir(path: pathlib.Path) -> pathlib.Path:
+    """Разрешить путь и убедиться, что он лежит внутри каталога документов."""
+    resolved = path.resolve()
+    if not resolved.is_relative_to(_docs_dir().resolve()):
+        raise ContractError(
+            "contract_file_missing", "Файл договора не найден", 404
+        )
+    return resolved
+
+
+def draft_path(
+    contract: models.Contract, document: models.LegalDocument | None
+) -> pathlib.Path:
+    """Путь к PDF черновика внутри каталога документов; иначе 404."""
+    if document is None or not document.pdf_path:
+        raise ContractError(
+            "contract_file_missing", "Файл договора не найден", 404
+        )
+    path = _inside_docs_dir(pathlib.Path(document.pdf_path))
+    if not path.exists():
+        raise ContractError(
+            "contract_file_missing", "Файл договора не найден", 404
+        )
+    return path
+
+
+def signed_path(contract: models.Contract) -> pathlib.Path:
+    """Путь к подписанному PDF внутри каталога документов; иначе 404."""
+    if not contract.signed_file:
+        raise ContractError(
+            "contract_file_missing", "Подписанный файл не найден", 404
+        )
+    path = _inside_docs_dir(_docs_dir() / contract.signed_file)
+    if not path.exists():
+        raise ContractError(
+            "contract_file_missing", "Подписанный файл не найден", 404
+        )
+    return path
+
+
+def max_signed_bytes() -> int:
+    """Максимальный размер подписанного PDF; читается из настроек при вызове."""
+    return int(settings.contract_signed_max_mb) * 1024 * 1024
+
+
 def _delivery_text(action: str) -> str:
     base = settings.public_base_url.rstrip("/")
     link = f"{base}/app/documents" if base else "/app/documents"
@@ -405,6 +456,107 @@ def mark_viewed(
     contract.viewed_at = now
     contract.updated_at = now
     _add_event(db, contract, type="viewed", actor=actor, created_at=now)
+    db.commit()
+    return contract
+
+
+def upload_signed(
+    db: Session,
+    contract: models.Contract,
+    *,
+    content: bytes,
+    filename: str,
+    actor: str,
+) -> models.Contract:
+    """Загрузить подписанный PDF (только sent/viewed) и закрыть договор.
+
+    Имя файла генерирует сервер: `<contract_id>-signed.pdf` внутри
+    `<legal_docs_dir>/signed`; пользовательское имя не используется.
+    """
+    expire_due(db, [contract])
+    if contract.status == "signed":
+        raise ContractError(
+            "contract_already_signed", "Договор уже подписан", 409
+        )
+    _require_transition(contract, "signed")
+
+    if not content:
+        raise ContractError(
+            "contract_file_empty", "Файл не передан или пуст", 422
+        )
+    if not (filename or "").lower().endswith(".pdf"):
+        raise ContractError(
+            "contract_file_type", "Допустим только PDF", 422
+        )
+    if not content.startswith(b"%PDF-"):
+        raise ContractError(
+            "contract_file_not_pdf", "Содержимое файла не является PDF", 422
+        )
+    if len(content) > max_signed_bytes():
+        raise ContractError(
+            "contract_file_too_large", "Файл превышает допустимый размер", 413
+        )
+
+    target_dir = _docs_dir() / "signed"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{contract.contract_id}-signed.pdf"
+    temp = target.with_suffix(".pdf.tmp")
+    try:
+        temp.write_bytes(content)
+        os.replace(temp, target)
+        now = _now_iso()
+        contract.signed_file = f"signed/{target.name}"
+        contract.signed_sha256 = hashlib.sha256(content).hexdigest()
+        contract.signed_at = now
+        contract.status = "signed"
+        contract.updated_at = now
+        _add_event(
+            db,
+            contract,
+            type="signed",
+            actor=actor,
+            created_at=now,
+            payload={"sha256": contract.signed_sha256, "size": len(content)},
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        target.unlink(missing_ok=True)
+        temp.unlink(missing_ok=True)
+        raise
+    return contract
+
+
+def decline_contract(
+    db: Session,
+    contract: models.Contract,
+    *,
+    reason: str,
+    actor: str,
+) -> models.Contract:
+    """Отклонить договор (только sent/viewed) с причиной 5..2000 символов."""
+    expire_due(db, [contract])
+    _require_transition(contract, "declined")
+    text = (reason or "").strip()
+    if not 5 <= len(text) <= 2000:
+        raise ContractError(
+            "contract_reason_invalid",
+            "Причина отказа должна быть от 5 до 2000 символов",
+            422,
+        )
+    now = _now_iso()
+    contract.status = "declined"
+    contract.declined_at = now
+    contract.decline_reason = text
+    contract.updated_at = now
+    _add_event(
+        db,
+        contract,
+        type="declined",
+        actor=actor,
+        created_at=now,
+        payload={"reason": text},
+    )
     db.commit()
     return contract
 

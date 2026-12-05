@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from partner_server import auth, contracts, models
+from partner_server.config import settings
 
 MIN_CONTRACT_DATA = {
     "organization": "ООО ФОНИИ",
@@ -463,3 +464,148 @@ def test_send_after_expiry_returns_409(legal_ready, factory):
         assert err.value.status == 409
         assert contract.status == "expired"
         assert contract_event_types(s, contract)[-1] == "expired"
+
+
+PDF = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+
+
+def test_upload_signed_stores_generated_name_and_hash(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        signed = contracts.upload_signed(
+            s, contract, content=PDF, filename="../../evil.pdf",
+            actor="user:usr-dev",
+        )
+        assert signed.status == "signed"
+        assert signed.signed_file.startswith("signed/")
+        assert signed.signed_file.endswith("-signed.pdf")
+        assert signed.signed_sha256 == hashlib.sha256(PDF).hexdigest()
+        path = contracts.signed_path(signed)
+        assert path.exists() and path.read_bytes() == PDF
+        assert "evil" not in signed.signed_file
+        assert contract_event_types(s, signed)[-1] == "signed"
+
+
+def test_upload_signed_rejects_bad_files(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        cases = [
+            (b"", "signed.pdf", "contract_file_empty", 422),
+            (b"not a pdf", "signed.pdf", "contract_file_not_pdf", 422),
+            (PDF, "signed.txt", "contract_file_type", 422),
+            (b"%PDF-" + b"0" * (contracts.max_signed_bytes() + 1),
+             "signed.pdf", "contract_file_too_large", 413),
+        ]
+        for content, name, code, status in cases:
+            with pytest.raises(contracts.ContractError) as err:
+                contracts.upload_signed(
+                    s, contract, content=content, filename=name, actor="user:usr-dev"
+                )
+            assert (err.value.code, err.value.status) == (code, status)
+        assert not list((pathlib.Path(settings.legal_docs_dir) / "signed").glob("*"))
+
+
+def test_upload_signed_validation_order(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        cases = [
+            (b"", "signed.txt", "contract_file_empty", 422),
+            (b"not a pdf", "signed.txt", "contract_file_type", 422),
+        ]
+        for content, name, code, status in cases:
+            with pytest.raises(contracts.ContractError) as err:
+                contracts.upload_signed(
+                    s, contract, content=content, filename=name, actor="user:usr-dev"
+                )
+            assert (err.value.code, err.value.status) == (code, status)
+
+
+def test_upload_signed_conflict_and_terminal_statuses(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        contracts.upload_signed(
+            s, contract, content=PDF, filename="signed.pdf", actor="user:usr-dev"
+        )
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.upload_signed(
+                s, contract, content=PDF, filename="signed.pdf", actor="user:usr-dev"
+            )
+        assert (err.value.code, err.value.status) == ("contract_already_signed", 409)
+        signed_bytes = contracts.signed_path(contract).read_bytes()
+        assert signed_bytes == PDF
+        for terminal in ("declined", "expired"):
+            contract.status = terminal
+            s.commit()
+            with pytest.raises(contracts.ContractError) as err:
+                contracts.upload_signed(
+                    s, contract, content=PDF, filename="signed.pdf",
+                    actor="user:usr-dev",
+                )
+            assert err.value.status == 409
+
+
+def test_signed_path_rejects_traversal_and_missing(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.signed_path(contract)
+        assert (err.value.code, err.value.status) == ("contract_file_missing", 404)
+
+        contract.signed_file = "../evil.pdf"
+        s.commit()
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.signed_path(contract)
+        assert (err.value.code, err.value.status) == ("contract_file_missing", 404)
+
+        contract.signed_file = "signed/absent.pdf"
+        s.commit()
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.signed_path(contract)
+        assert (err.value.code, err.value.status) == ("contract_file_missing", 404)
+
+
+def test_draft_path_resolves_and_404s_when_missing(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        document = contracts.draft_document(s, contract)
+        path = contracts.draft_path(contract, document)
+        assert path.exists() and path.read_bytes().startswith(b"%PDF-")
+        pathlib.Path(document.pdf_path).unlink()
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.draft_path(contract, document)
+        assert (err.value.code, err.value.status) == ("contract_file_missing", 404)
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.draft_path(contract, None)
+        assert (err.value.code, err.value.status) == ("contract_file_missing", 404)
+
+
+def test_decline_requires_reason_and_is_terminal(legal_ready, factory):
+    with factory() as s:
+        contract = sent_contract(s)
+        for bad in ("", "   ", "no", "x" * 2001):
+            with pytest.raises(contracts.ContractError) as err:
+                contracts.decline_contract(
+                    s, contract, reason=bad, actor="user:usr-dev"
+                )
+            assert err.value.code == "contract_reason_invalid"
+            assert err.value.status == 422
+        contracts.decline_contract(
+            s, contract, reason="  не согласен с условиями  ", actor="user:usr-dev"
+        )
+        assert contract.status == "declined"
+        assert contract.decline_reason == "не согласен с условиями"
+        assert contract.declined_at
+        assert contract_event_types(s, contract)[-1] == "declined"
+        for operation in (
+            lambda: contracts.send_contract(s, contract, actor="user:usr-1"),
+            lambda: contracts.remind_contract(s, contract, actor="user:usr-1"),
+            lambda: contracts.decline_contract(
+                s, contract, reason="повторный отказ", actor="user:usr-dev"
+            ),
+            lambda: contracts.upload_signed(
+                s, contract, content=PDF, filename="signed.pdf", actor="user:usr-dev"
+            ),
+        ):
+            with pytest.raises(contracts.ContractError) as err:
+                operation()
+            assert err.value.status == 409
