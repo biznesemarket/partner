@@ -4,6 +4,9 @@ from __future__ import annotations
 import hashlib
 import pathlib
 
+import pytest
+from sqlalchemy import select
+
 from partner_server import contracts, models
 
 MIN_CONTRACT_DATA = {
@@ -19,6 +22,29 @@ MIN_CONTRACT_DATA = {
     "fixation_terms": "по снапшоту",
     "appendix_ref": "A-1",
 }
+
+# Редактируемые поля формы; остальное create_contract берет из проекта.
+MIN_CONTRACT_DATA_EDITABLE = {
+    "organization": "ООО ФОНИИ",
+    "legal_entity": "ООО",
+    "jurisdiction": "РФ",
+    "payment_terms": "ежемесячно",
+    "tax_terms": "НДФЛ",
+    "fixation_terms": "по снапшоту",
+    "appendix_ref": "A-1",
+}
+
+
+def _add_member(session, participant_id):
+    session.add(
+        models.ProjectMember(
+            member_id=f"pm-{participant_id}",
+            project_id="partner",
+            participant_id=participant_id,
+            role="developer",
+            created_at="2026-12-01T00:00:00+00:00",
+        )
+    )
 
 
 def test_status_machine_allows_only_declared_transitions():
@@ -101,3 +127,117 @@ def test_deliver_document_queues_email_with_attachment(legal_ready, factory):
         assert n.kind == "legal_document"
         assert n.attachment_path == result["pdf_path"]
         assert n.recipient == "dev@example.com"
+
+
+def test_create_contract_renders_draft_and_links_document(legal_ready, factory):
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        _add_member(s, "dev1")
+        s.commit()
+        contract = contracts.create_contract(
+            s, project, participant_id="dev1", kind="contract",
+            data=MIN_CONTRACT_DATA_EDITABLE, actor="user:usr-1",
+        )
+        assert contract.status == "draft"
+        assert contract.template_version == "2.0"
+        doc = contracts.draft_document(s, contract)
+        assert doc is not None and doc.contract_id == contract.contract_id
+        events = s.scalars(
+            select(models.ContractEvent)
+            .where(models.ContractEvent.contract_id == contract.contract_id)
+            .order_by(models.ContractEvent.created_at)
+        ).all()
+        assert [e.type for e in events] == ["created"]
+
+
+def test_create_contract_removes_document_when_insert_fails(
+    legal_ready, factory, monkeypatch
+):
+    from partner_server.config import settings
+
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        _add_member(s, "dev1")
+        s.commit()
+
+        def fail_now():
+            raise RuntimeError("insert failed")
+
+        monkeypatch.setattr(contracts, "_now_iso", fail_now)
+        with pytest.raises(RuntimeError):
+            contracts.create_contract(
+                s, project, participant_id="dev1", kind="contract",
+                data=MIN_CONTRACT_DATA_EDITABLE, actor="user:usr-1",
+            )
+        assert s.scalars(select(models.LegalDocument)).all() == []
+        assert list(pathlib.Path(settings.legal_docs_dir).glob("*.pdf")) == []
+
+
+def test_create_contract_rejects_non_member_and_unknown_kind(legal_ready, factory):
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.create_contract(
+                s, project, participant_id="dev1", kind="contract",
+                data=MIN_CONTRACT_DATA_EDITABLE, actor="user:usr-1",
+            )
+        assert err.value.code == "participant_not_in_project"
+        with pytest.raises(contracts.ContractError) as err:
+            contracts.create_contract(
+                s, project, participant_id="dev1", kind="lease",
+                data=MIN_CONTRACT_DATA_EDITABLE, actor="user:usr-1",
+            )
+        assert err.value.code == "contract_kind_invalid"
+
+
+def test_list_contracts_filters_and_serializes(legal_ready, factory):
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        s.add(
+            models.Participant(
+                participant_id="dev2", tenant_id="fonii",
+                display_name="Разработчик 2",
+            )
+        )
+        _add_member(s, "dev1")
+        _add_member(s, "dev2")
+        s.commit()
+        first = contracts.create_contract(
+            s, project, participant_id="dev1", kind="contract",
+            data=MIN_CONTRACT_DATA_EDITABLE, actor="user:usr-1",
+        )
+        second = contracts.create_contract(
+            s, project, participant_id="dev2", kind="amendment",
+            data={
+                **MIN_CONTRACT_DATA_EDITABLE,
+                "effective_from": "2026-12-01",
+                "valuation_rub": "10000000",
+                "reason": "смена ставки",
+                "approved_by": "директор",
+            },
+            actor="user:usr-1",
+        )
+
+        def ids(**filters):
+            rows = contracts.list_contracts(s, tenant_id="fonii", **filters)
+            return {row.contract_id for row in rows}
+
+        assert ids() == {first.contract_id, second.contract_id}
+        assert ids(project_id="partner") == {first.contract_id, second.contract_id}
+        assert ids(project_id="other") == set()
+        assert ids(participant_id="dev1") == {first.contract_id}
+        assert ids(status="draft") == {first.contract_id, second.contract_id}
+        assert ids(status="signed") == set()
+
+        view = contracts.serialize(s, first)
+        assert view["contract_id"] == first.contract_id
+        assert view["project_name"] == "Партнер"
+        assert view["participant_name"] == "Разработчик"
+        assert view["kind"] == "contract"
+        assert view["kind_label"] == "Договор"
+        assert view["status"] == "draft"
+        assert view["status_label"] == "Черновик"
+        assert view["document_id"] == first.document_id
+        assert view["has_signed_file"] is False
+        assert view["created_by"] == "user:usr-1"
+        assert contracts.serialize(s, second)["kind_label"] == "Дополнение"
