@@ -19,15 +19,28 @@ from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
+    File,
     HTTPException,
     Query,
     Request,
+    UploadFile,
 )
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import audit, insights, models, notify, people, projects, service, web
+from . import (
+    audit,
+    contracts,
+    insights,
+    models,
+    notify,
+    people,
+    projects,
+    service,
+    web,
+)
 from .config import settings
 from .db import get_db
 
@@ -37,6 +50,11 @@ MEMBERSHIP_ROLE_PATTERN = (
     r"^(company_admin|director|developer|lawyer|accountant)$"
 )
 MANAGER_ROLES = ("company_admin", "director")
+CONTRACT_ROLES = ("company_admin", "director", "lawyer")
+CONTRACT_STATUS_PATTERN = (
+    r"^(" + "|".join(contracts.CONTRACT_STATUSES) + r")$"
+)
+CONTRACT_VARIANT_PATTERN = r"^(draft|signed)$"
 
 router = APIRouter(prefix="/v1")
 
@@ -83,6 +101,17 @@ class InviteIn(BaseModel):
     email: str
     role: str = Field(pattern=MEMBERSHIP_ROLE_PATTERN)
     name: str | None = None
+
+
+class ContractCreateIn(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    participant_id: str = Field(min_length=1, max_length=64)
+    kind: str = Field(pattern=r"^(contract|amendment)$")
+    data: dict = Field(default_factory=dict)
+
+
+class ContractDeclineIn(BaseModel):
+    reason: str = Field(min_length=5, max_length=2000)
 
 
 # ---------- зависимости и ошибки ----------
@@ -223,6 +252,132 @@ def _developer_participant(
     assert context.tenant is not None
     return people.participant_for_user(
         db, context.tenant.tenant_id, context.user.user_id
+    )
+
+
+def developer_access(
+    request: Request,
+    context: web.AuthContext = Depends(web.require_api_auth),
+    db: Session = Depends(get_db),
+) -> web.AuthContext:
+    """Только роль `developer`: cookie-сессия без company_roles-списка."""
+    if (
+        context.is_superadmin
+        or context.tenant is None
+        or context.role != "developer"
+    ):
+        audit.record(
+            db,
+            actor=_actor(context),
+            entity="api_access",
+            entity_id=request.url.path[:96],
+            action="access.denied",
+            tenant_id=(
+                context.tenant.tenant_id
+                if context.tenant is not None
+                else None
+            ),
+            meta={"role": context.role, "allowed": ["developer"]},
+        )
+        raise HTTPException(
+            403,
+            {
+                "code": "role_denied",
+                "detail": "Роль не имеет доступа к разделу",
+            },
+        )
+    return context
+
+
+# ---------- договоры: хелперы ----------
+
+
+def _raise_contract_error(err: contracts.ContractError):
+    raise HTTPException(
+        err.status, {"code": err.code, "detail": err.message}
+    ) from err
+
+
+def _contract_or_404(
+    db: Session, context: web.AuthContext, contract_id: str
+) -> models.Contract:
+    """Договор компании; чужой tenant — инцидент и 404."""
+    assert context.tenant is not None
+    contract = db.get(models.Contract, contract_id)
+    if contract is None:
+        raise HTTPException(
+            404, {"code": "contract_not_found", "detail": "Договор не найден"}
+        )
+    if contract.tenant_id != context.tenant.tenant_id:
+        audit.incident(
+            db,
+            code="cross_tenant_denied",
+            entity="contracts",
+            entity_id=contract_id,
+            meta={
+                "tenant": context.tenant.tenant_id,
+                "contract_tenant": contract.tenant_id,
+            },
+            tenant_id=context.tenant.tenant_id,
+            project_id=contract.project_id,
+        )
+        raise HTTPException(
+            404, {"code": "contract_not_found", "detail": "Договор не найден"}
+        )
+    return contract
+
+
+def _participant_contract_or_404(
+    db: Session, context: web.AuthContext, contract_id: str
+) -> models.Contract:
+    """Договор владельца-разработчика; чужой — access.denied и 404."""
+    assert context.tenant is not None
+    contract = db.get(models.Contract, contract_id)
+    participant = (
+        db.get(models.Participant, contract.participant_id)
+        if contract is not None
+        else None
+    )
+    owned = (
+        contract is not None
+        and contract.tenant_id == context.tenant.tenant_id
+        and participant is not None
+        and participant.user_id == context.user.user_id
+    )
+    if not owned:
+        audit.record(
+            db,
+            actor=_actor(context),
+            entity="contracts",
+            entity_id=contract_id,
+            action="access.denied",
+            tenant_id=context.tenant.tenant_id,
+            meta={"reason": "contract_not_owned"},
+        )
+        raise HTTPException(
+            404, {"code": "contract_not_found", "detail": "Договор не найден"}
+        )
+    return contract
+
+
+def _file_response(
+    db: Session, contract: models.Contract, variant: str
+) -> FileResponse:
+    """PDF договора строго из каталога документов; имя генерирует сервер."""
+    if variant == "signed":
+        path = contracts.signed_path(contract)
+    else:
+        path = contracts.draft_path(
+            contract, contracts.draft_document(db, contract)
+        )
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=f"{contract.kind}-{contract.contract_id}.pdf",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -881,3 +1036,295 @@ def me_days_api(
         month,
         project_id=project_id,
     )
+
+# ---------- договоры: API менеджеров и юриста ----------
+
+
+@router.get("/contracts", tags=["contracts"])
+def list_contracts_api(
+    project_id: str | None = None,
+    participant_id: str | None = None,
+    status: str | None = Query(
+        default=None, pattern=CONTRACT_STATUS_PATTERN
+    ),
+    context: web.AuthContext = Depends(company_roles(*CONTRACT_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Реестр договоров компании с фильтрами по проекту, участнику и статусу."""
+    assert context.tenant is not None
+    if project_id is not None:
+        _project_for_context(db, context, project_id)
+    rows = contracts.list_contracts(
+        db,
+        tenant_id=context.tenant.tenant_id,
+        project_id=project_id,
+        participant_id=participant_id,
+        status=status,
+    )
+    return {"contracts": [contracts.serialize(db, row) for row in rows]}
+
+
+@router.post("/contracts", tags=["contracts"], status_code=201)
+def create_contract_api(
+    payload: ContractCreateIn,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*CONTRACT_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Создать черновик договора и связанный PDF."""
+    _csrf(request, context)
+    assert context.tenant is not None
+    project = _project_for_context(db, context, payload.project_id)
+    _ensure_members_in_tenant(db, context, [payload.participant_id])
+    try:
+        contract = contracts.create_contract(
+            db,
+            project,
+            participant_id=payload.participant_id,
+            kind=payload.kind,
+            data=payload.data,
+            actor=_actor(context),
+        )
+    except contracts.ContractError as err:
+        _raise_contract_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.create",
+        new_value={"status": "draft", "kind": contract.kind},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return contracts.serialize(db, contract)
+
+
+@router.post("/contracts/{contract_id}/send", tags=["contracts"])
+def send_contract_api(
+    contract_id: str,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*CONTRACT_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Отправить договор участнику; повторная отправка — resent."""
+    _csrf(request, context)
+    contract = _contract_or_404(db, context, contract_id)
+    previous = contract.status
+    try:
+        contract = contracts.send_contract(
+            db, contract, actor=_actor(context)
+        )
+    except contracts.ContractError as err:
+        _raise_contract_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action=(
+            "contract.resent" if previous == "sent" else "contract.send"
+        ),
+        old_value={"status": previous},
+        new_value={"status": contract.status, "kind": contract.kind},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return contracts.serialize(db, contract)
+
+
+@router.post("/contracts/{contract_id}/remind", tags=["contracts"])
+def remind_contract_api(
+    contract_id: str,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*CONTRACT_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Напомнить участнику о подписании (sent/viewed)."""
+    _csrf(request, context)
+    contract = _contract_or_404(db, context, contract_id)
+    try:
+        contract = contracts.remind_contract(
+            db, contract, actor=_actor(context)
+        )
+    except contracts.ContractError as err:
+        _raise_contract_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.remind",
+        new_value={"status": contract.status},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return contracts.serialize(db, contract)
+
+
+@router.post("/contracts/{contract_id}/signed", tags=["contracts"])
+async def upload_signed_api(
+    contract_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    context: web.AuthContext = Depends(company_roles(*CONTRACT_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Загрузить подписанный PDF от имени менеджера/юриста."""
+    _csrf(request, context)
+    contract = _contract_or_404(db, context, contract_id)
+    content = await file.read()
+    try:
+        contract = contracts.upload_signed(
+            db,
+            contract,
+            content=content,
+            filename=file.filename or "",
+            actor=_actor(context),
+        )
+    except contracts.ContractError as err:
+        _raise_contract_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.signed",
+        new_value={"status": "signed"},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return contracts.serialize(db, contract)
+
+
+@router.get("/contracts/{contract_id}/file", tags=["contracts"])
+def download_contract_file_api(
+    contract_id: str,
+    variant: str = Query(default="draft", pattern=CONTRACT_VARIANT_PATTERN),
+    context: web.AuthContext = Depends(company_roles(*CONTRACT_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """PDF черновика или подписанного договора; файлы только из docs dir."""
+    contract = _contract_or_404(db, context, contract_id)
+    try:
+        return _file_response(db, contract, variant)
+    except contracts.ContractError as err:
+        _raise_contract_error(err)
+
+
+# ---------- договоры: кабинет разработчика ----------
+
+
+@router.get("/me/documents", tags=["contracts"])
+def me_documents_api(
+    context: web.AuthContext = Depends(developer_access),
+    db: Session = Depends(get_db),
+):
+    """Свои договоры разработчика; без карточки участника — пусто."""
+    assert context.tenant is not None
+    participant = _developer_participant(db, context)
+    if participant is None:
+        return {"documents": []}
+    rows = contracts.list_contracts(
+        db,
+        tenant_id=context.tenant.tenant_id,
+        participant_id=participant.participant_id,
+    )
+    return {"documents": [contracts.serialize(db, row) for row in rows]}
+
+
+@router.get("/me/documents/{contract_id}/file", tags=["contracts"])
+def me_document_file_api(
+    contract_id: str,
+    variant: str = Query(default="draft", pattern=CONTRACT_VARIANT_PATTERN),
+    context: web.AuthContext = Depends(developer_access),
+    db: Session = Depends(get_db),
+):
+    """PDF своего договора; просмотр черновика sent → viewed."""
+    contract = _participant_contract_or_404(db, context, contract_id)
+    if variant == "draft" and contract.status == "sent":
+        try:
+            contract = contracts.mark_viewed(
+                db, contract, actor=_actor(context)
+            )
+        except contracts.ContractError as err:
+            _raise_contract_error(err)
+        audit.record(
+            db,
+            actor=_actor(context),
+            entity="contracts",
+            entity_id=contract.contract_id,
+            action="contract.viewed",
+            new_value={"status": contract.status},
+            tenant_id=contract.tenant_id,
+            project_id=contract.project_id,
+        )
+    try:
+        return _file_response(db, contract, variant)
+    except contracts.ContractError as err:
+        _raise_contract_error(err)
+
+
+@router.post("/me/documents/{contract_id}/signed", tags=["contracts"])
+async def me_upload_signed_api(
+    contract_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    context: web.AuthContext = Depends(developer_access),
+    db: Session = Depends(get_db),
+):
+    """Загрузить подписанный PDF своего договора."""
+    _csrf(request, context)
+    contract = _participant_contract_or_404(db, context, contract_id)
+    content = await file.read()
+    try:
+        contract = contracts.upload_signed(
+            db,
+            contract,
+            content=content,
+            filename=file.filename or "",
+            actor=_actor(context),
+        )
+    except contracts.ContractError as err:
+        _raise_contract_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.signed",
+        new_value={"status": "signed"},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return contracts.serialize(db, contract)
+
+
+@router.post("/me/documents/{contract_id}/decline", tags=["contracts"])
+def me_decline_document_api(
+    contract_id: str,
+    payload: ContractDeclineIn,
+    request: Request,
+    context: web.AuthContext = Depends(developer_access),
+    db: Session = Depends(get_db),
+):
+    """Отклонить свой договор с причиной."""
+    _csrf(request, context)
+    contract = _participant_contract_or_404(db, context, contract_id)
+    try:
+        contract = contracts.decline_contract(
+            db, contract, reason=payload.reason, actor=_actor(context)
+        )
+    except contracts.ContractError as err:
+        _raise_contract_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.declined",
+        new_value={"status": "declined"},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return contracts.serialize(db, contract)
