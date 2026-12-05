@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+import pathlib
+
 from sqlalchemy import select
 
-from partner_server import auth, models
+from partner_server import auth, contracts, models
 
 PASSWORD = "strong-pass-1"
 PDF = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
@@ -411,6 +413,8 @@ def test_contract_api_upload_signed_and_download(client, legal_ready, factory):
     assert draft.content.startswith(b"%PDF-")
     assert draft.headers["cache-control"] == "no-store"
     assert draft.headers["x-content-type-options"] == "nosniff"
+    with factory() as s:
+        assert s.get(models.Contract, first_id).status == "sent"
 
     signed = upload_signed(client, csrf, first_id)
     assert signed.status_code == 200, signed.text
@@ -506,6 +510,40 @@ def test_me_documents_only_own_and_marks_viewed(client, legal_ready, factory):
     assert declined.status_code == 200, declined.text
     assert declined.json()["status"] == "declined"
     assert declined.json()["has_signed_file"] is False
+
+
+def test_me_document_failed_download_does_not_mark_viewed(
+    client, legal_ready, factory
+):
+    director = make_director(factory)
+    developer = make_developer(factory, participant_id="dev1")
+    login(client, director.email)
+    csrf = api_csrf(client)
+
+    created = create_contract(client, csrf)
+    assert created.status_code == 201, created.text
+    contract_id = created.json()["contract_id"]
+    assert send_contract(client, csrf, contract_id).status_code == 200
+
+    with factory() as s:
+        document = contracts.draft_document(
+            s, s.get(models.Contract, contract_id)
+        )
+    pathlib.Path(document.pdf_path).unlink()
+
+    login(client, developer.email)
+    missing = client.get(
+        f"/v1/me/documents/{contract_id}/file", params={"variant": "draft"}
+    )
+    assert missing.status_code == 404, missing.text
+    with factory() as s:
+        assert s.get(models.Contract, contract_id).status == "sent"
+    assert [
+        entry
+        for entry in audit_actions(factory)
+        if entry.action == "contract.viewed"
+        and entry.entity_id == contract_id
+    ] == []
 
 
 def test_me_documents_forbidden_for_manager(client, factory):

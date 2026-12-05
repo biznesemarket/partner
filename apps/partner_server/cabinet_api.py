@@ -381,6 +381,19 @@ def _file_response(
     )
 
 
+def _reject_oversized_upload(file: UploadFile) -> None:
+    """Отклонить заведомо большой upload до чтения тела в память."""
+    size = getattr(file, "size", None)
+    if size is not None and size > contracts.max_signed_bytes():
+        _raise_contract_error(
+            contracts.ContractError(
+                "contract_file_too_large",
+                "Файл превышает допустимый размер",
+                413,
+            )
+        )
+
+
 def _me_month(
     month: str | None, project: models.Project | None
 ) -> str:
@@ -1173,6 +1186,7 @@ async def upload_signed_api(
     """Загрузить подписанный PDF от имени менеджера/юриста."""
     _csrf(request, context)
     contract = _contract_or_404(db, context, contract_id)
+    _reject_oversized_upload(file)
     content = await file.read()
     try:
         contract = contracts.upload_signed(
@@ -1240,8 +1254,17 @@ def me_document_file_api(
     context: web.AuthContext = Depends(developer_access),
     db: Session = Depends(get_db),
 ):
-    """PDF своего договора; просмотр черновика sent → viewed."""
+    """PDF своего договора; скачивание черновика sent → viewed.
+
+    Отметка `viewed` — намеренный низкорисковый побочный эффект чтения: она
+    не меняет условия договора и не двигает статус дальше `sent → viewed`.
+    CSRF для этого GET намеренно не требуется.
+    """
     contract = _participant_contract_or_404(db, context, contract_id)
+    try:
+        response = _file_response(db, contract, variant)
+    except contracts.ContractError as err:
+        _raise_contract_error(err)
     if variant == "draft" and contract.status == "sent":
         try:
             contract = contracts.mark_viewed(
@@ -1259,10 +1282,7 @@ def me_document_file_api(
             tenant_id=contract.tenant_id,
             project_id=contract.project_id,
         )
-    try:
-        return _file_response(db, contract, variant)
-    except contracts.ContractError as err:
-        _raise_contract_error(err)
+    return response
 
 
 @router.post("/me/documents/{contract_id}/signed", tags=["contracts"])
@@ -1276,6 +1296,7 @@ async def me_upload_signed_api(
     """Загрузить подписанный PDF своего договора."""
     _csrf(request, context)
     contract = _participant_contract_or_404(db, context, contract_id)
+    _reject_oversized_upload(file)
     content = await file.read()
     try:
         contract = contracts.upload_signed(
