@@ -166,7 +166,7 @@
 | POST | `/v1/contracts/{contract_id}/signed` | Загрузить подписанный PDF от имени менеджера/юриста. |
 | GET | `/v1/me/documents` | Свои договоры разработчика; без карточки участника — пусто. |
 | POST | `/v1/me/documents/{contract_id}/decline` | Отклонить свой договор с причиной. |
-| GET | `/v1/me/documents/{contract_id}/file` | PDF своего договора; просмотр черновика sent → viewed. |
+| GET | `/v1/me/documents/{contract_id}/file` | PDF своего договора; скачивание черновика sent → viewed. |
 | POST | `/v1/me/documents/{contract_id}/signed` | Загрузить подписанный PDF своего договора. |
 
 ### Мои данные
