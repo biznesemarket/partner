@@ -1,5 +1,6 @@
 {% if saved %}<div class="alert alert--ok" role="status">Договор создан.</div>{% endif %}
 {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+{% if project.archived_at %}<p class="archived-note">Проект в архиве: создание и изменение договоров недоступны.</p>{% endif %}
 
 <section class="panel">
   <h2>Договоры</h2>
@@ -30,6 +31,9 @@
 
 <section class="panel">
   <h2 class="section-title">Создать договор</h2>
+  {% if project.archived_at %}
+  <p class="muted">Создание договоров в архиве недоступно.</p>
+  {% else %}
   <form class="form" method="post" action="/app/projects/{{ project.project_id }}/contracts">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="month" value="{{ month }}">
@@ -78,11 +82,28 @@
         <span>Приложение</span>
         <input type="text" name="appendix_ref">
       </label>
+      <label class="field">
+        <span>Действует с (для дополнения)</span>
+        <input type="date" name="effective_from">
+      </label>
+      <label class="field">
+        <span>Оценка проекта, ₽ (для дополнения)</span>
+        <input type="number" name="valuation_rub" min="0" step="1">
+      </label>
+      <label class="field">
+        <span>Основание (для дополнения)</span>
+        <input type="text" name="reason">
+      </label>
+      <label class="field">
+        <span>Утвердил (для дополнения)</span>
+        <input type="text" name="approved_by">
+      </label>
     </div>
     <div class="toolbar">
       <button class="button" type="submit">Создать договор</button>
     </div>
   </form>
+  {% endif %}
 </section>
 
 <section class="panel">
@@ -115,6 +136,7 @@
           <td class="actions">
             <div class="member-actions">
               <a class="button button--ghost" href="/app/contracts/{{ row.contract_id }}">Карточка</a>
+              {% if not project.archived_at %}
               {% if row.status in ('draft', 'sent') %}
               <form method="post" action="/app/contracts/{{ row.contract_id }}/send">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -131,6 +153,7 @@
                 <input type="file" name="file" accept="application/pdf" aria-label="Подписанный PDF">
                 <button class="button button--ghost" type="submit">Загрузить</button>
               </form>
+              {% endif %}
               {% endif %}
             </div>
           </td>

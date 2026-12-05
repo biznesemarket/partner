@@ -17,7 +17,7 @@
     {% if is_owner_developer %}
     <a class="button button--ghost" href="/app/documents">Мои документы</a>
     {% endif %}
-    {% if can_manage_contract %}
+    {% if can_manage_contract and not project_archived %}
     {% if contract.status in ('draft', 'sent') %}
     <form method="post" action="/app/contracts/{{ contract.contract_id }}/send">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -41,6 +41,8 @@
 
 {% if saved %}<div class="alert alert--ok" role="status">Сохранено.</div>{% endif %}
 {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+{% if project_archived %}<p class="archived-note">Проект в архиве: действия с договором недоступны.</p>{% endif %}
+{% if contract.decline_reason %}<div class="alert" role="alert"><strong>Причина отказа:</strong> {{ contract.decline_reason }}</div>{% endif %}
 
 <section class="panel">
   <h2>Реквизиты</h2>

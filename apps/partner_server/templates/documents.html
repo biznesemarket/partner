@@ -33,6 +33,7 @@
           <td>{{ row.kind_label }}</td>
           <td>
             <span class="badge{% if row.status == 'draft' %} badge--muted{% elif row.status == 'sent' %} badge--info{% elif row.status == 'viewed' %} badge--warn{% elif row.status == 'signed' %} badge--ok{% elif row.status == 'declined' %} badge--danger{% else %} badge--muted{% endif %}">{{ row.status_label }}</span>
+            {% if row.decline_reason %}<div class="muted">Причина: {{ row.decline_reason }}</div>{% endif %}
           </td>
           <td>{{ row.sent_at[:10] if row.sent_at else '—' }}</td>
           <td>{{ row.signed_at[:10] if row.signed_at else '—' }}</td>
@@ -44,7 +45,7 @@
               {% if row.has_signed_file %}
               <a class="button button--ghost" href="/app/documents/{{ row.contract_id }}/file?variant=signed">Скачать подписанный</a>
               {% endif %}
-              {% if row.status in ('sent', 'viewed') %}
+              {% if row.status in ('sent', 'viewed') and not row.project_archived %}
               <form method="post" action="/app/documents/{{ row.contract_id }}/signed" enctype="multipart/form-data">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="file" name="file" accept="application/pdf" aria-label="Подписанный PDF">
@@ -56,6 +57,7 @@
                 <button class="button button--ghost" type="submit">Отказаться</button>
               </form>
               {% endif %}
+              {% if row.project_archived %}<span class="muted">Проект в архиве</span>{% endif %}
             </div>
           </td>
         </tr>

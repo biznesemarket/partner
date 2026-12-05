@@ -592,6 +592,14 @@ def test_developer_declines_and_cannot_touch_foreign(
     assert declined.status_code == 303, declined.text
     assert contract_status(factory, cid) == "declined"
 
+    card = client.get(f"/app/contracts/{cid}")
+    assert card.status_code == 200, card.text
+    assert "Причина отказа" in card.text
+    assert "Условия не согласованы" in card.text
+    documents = client.get("/app/documents")
+    assert documents.status_code == 200, documents.text
+    assert "Условия не согласованы" in documents.text
+
     same_file = client.get(
         f"/app/documents/{other_same_id}/file", params={"variant": "draft"}
     )
@@ -645,3 +653,172 @@ def test_contract_create_requires_csrf(client, legal_ready, factory):
     assert denied.status_code == 403, denied.text
     with factory() as s:
         assert s.scalars(select(models.Contract)).all() == []
+
+
+def test_director_creates_amendment_from_ui(client, legal_ready, factory):
+    director = make_director(factory)
+    make_developer(factory)
+    login(client, director.email)
+    csrf = api_csrf(client)
+
+    payload = {
+        **CONTRACT_FORM,
+        "kind": "amendment",
+        "effective_from": "2026-12-01",
+        "valuation_rub": "10000000",
+        "reason": "смена ставки",
+        "approved_by": "директор",
+        "csrf_token": csrf,
+    }
+    created = client.post(
+        "/app/projects/partner/contracts",
+        data=payload,
+        follow_redirects=False,
+    )
+    assert created.status_code == 303, created.text
+
+    with factory() as s:
+        contract = s.scalars(select(models.Contract)).one()
+        assert contract.kind == "amendment"
+        document = contracts.draft_document(s, contract)
+        assert document is not None
+        assert document.data_json["effective_from"] == "2026-12-01"
+        assert document.data_json["valuation_rub"] == "10000000"
+        assert document.data_json["reason"] == "смена ставки"
+        assert document.data_json["approved_by"] == "директор"
+
+
+def test_contract_create_rejects_foreign_and_inactive_participants(
+    client, legal_ready, factory
+):
+    director = make_director(factory)
+    make_developer(factory)
+    with factory() as s:
+        s.add(models.Tenant(tenant_id="other", name="Чужая компания"))
+        s.add(
+            models.Participant(
+                participant_id="dev-foreign",
+                tenant_id="other",
+                display_name="Чужой",
+            )
+        )
+        s.add(
+            models.Participant(
+                participant_id="dev-inactive",
+                tenant_id="fonii",
+                display_name="Неактивный",
+                status="paused",
+            )
+        )
+        s.add(
+            models.ProjectMember(
+                member_id="pm-dev-inactive",
+                project_id="partner",
+                participant_id="dev-inactive",
+                role="developer",
+                created_at=auth.now_iso(),
+            )
+        )
+        s.commit()
+
+    login(client, director.email)
+    csrf = api_csrf(client)
+    for participant_id in ("dev-foreign", "dev-inactive"):
+        denied = create_contract(
+            client, csrf, participant_id=participant_id
+        )
+        assert denied.status_code == 404, denied.text
+        denials = [
+            entry
+            for entry in audit_entries(
+                factory, entity="people", entity_id=participant_id
+            )
+            if entry.action == "access.denied"
+        ]
+        assert denials, participant_id
+    with factory() as s:
+        assert s.scalars(select(models.Contract)).all() == []
+
+
+def test_archived_project_blocks_contract_mutations(
+    client, legal_ready, factory
+):
+    director = make_director(factory)
+    make_developer(factory)
+    login(client, director.email)
+    csrf = api_csrf(client)
+
+    created = create_contract(client, csrf)
+    assert created.status_code == 303, created.text
+    cid = contract_id(factory)
+    assert send_contract(client, csrf, cid).status_code == 303
+
+    with factory() as s:
+        project = s.get(models.Project, "partner")
+        project.archived_at = auth.now_iso()
+        s.commit()
+
+    for response in (
+        create_contract(client, csrf),
+        send_contract(client, csrf, cid),
+        client.post(
+            f"/app/contracts/{cid}/remind",
+            data={"csrf_token": csrf},
+            follow_redirects=False,
+        ),
+        client.post(
+            f"/app/contracts/{cid}/signed",
+            data={"csrf_token": csrf},
+            files={"file": ("signed.pdf", PDF, "application/pdf")},
+            follow_redirects=False,
+        ),
+    ):
+        assert response.status_code == 409, response.text
+        assert "Проект в архиве" in response.text
+
+    assert contract_status(factory, cid) == "sent"
+    with factory() as s:
+        assert len(s.scalars(select(models.Contract)).all()) == 1
+
+    tab = client.get("/app/projects/partner?tab=contracts&month=2026-11")
+    assert tab.status_code == 200, tab.text
+    assert "Создание договоров в архиве недоступно." in tab.text
+    assert 'action="/app/projects/partner/contracts"' not in tab.text
+    assert f"/app/contracts/{cid}/send" not in tab.text
+    assert f"/app/contracts/{cid}/remind" not in tab.text
+
+    card = client.get(f"/app/contracts/{cid}")
+    assert card.status_code == 200, card.text
+    assert "Проект в архиве" in card.text
+    assert f"/app/contracts/{cid}/send" not in card.text
+
+
+def test_lawyer_navigation_reaches_contracts(client, legal_ready, factory):
+    director = make_director(factory)
+    make_developer(factory)
+    lawyer = make_lawyer(factory)
+    login(client, director.email)
+    csrf = api_csrf(client)
+    created = create_contract(client, csrf)
+    assert created.status_code == 303, created.text
+    cid = contract_id(factory)
+
+    login(client, lawyer.email)
+    overview = client.get("/app")
+    assert overview.status_code == 200, overview.text
+    assert 'href="/app/legal"' in overview.text
+    assert 'href="/app/documents"' not in overview.text
+    assert "Договоры" in overview.text
+    assert '<p class="stat__value">1</p>' in overview.text
+
+    registry = client.get("/app/legal")
+    assert registry.status_code == 200, registry.text
+    assert cid in registry.text
+    assert "Партнер" in registry.text
+    assert f'href="/app/contracts/{cid}"' in registry.text
+
+    project_tab = client.get(
+        "/app/projects/partner?tab=contracts&month=2026-11"
+    )
+    assert project_tab.status_code == 200, project_tab.text
+    assert cid in project_tab.text

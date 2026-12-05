@@ -125,8 +125,7 @@ NAV: dict[str, tuple[NavItem, ...]] = {
     ),
     "lawyer": (
         NavItem("overview", "Обзор", "/app"),
-        NavItem("legal", "Юридическое", "/app/legal"),
-        NavItem("documents", "Документы", "/app/documents"),
+        NavItem("legal", "Договоры", "/app/legal"),
     ),
     "accountant": (
         NavItem("overview", "Обзор", "/app"),

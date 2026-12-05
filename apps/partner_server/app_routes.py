@@ -19,7 +19,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -598,6 +598,7 @@ def _render_contract(
     status_code: int = 200,
 ):
     data = contracts.serialize(db, contract)
+    project = db.get(models.Project, contract.project_id)
     events = [
         {
             "type": event.type,
@@ -624,6 +625,9 @@ def _render_contract(
             ),
             "can_manage_contract": context.role in CONTRACT_ROLES,
             "is_owner_developer": context.role == "developer",
+            "project_archived": (
+                project is not None and project.archived_at is not None
+            ),
             "back_url": (
                 f"/app/projects/{contract.project_id}?tab=contracts"
             ),
@@ -1111,17 +1115,48 @@ def _overview_for_company(db: Session, context: web.AuthContext) -> dict:
             "label": "Мои проекты",
         }
     elif role == "lawyer":
+        contracts_total = (
+            db.scalar(
+                select(func.count())
+                .select_from(models.Contract)
+                .where(models.Contract.tenant_id == tenant_id)
+            )
+            or 0
+        )
+        awaiting = (
+            db.scalar(
+                select(func.count())
+                .select_from(models.Contract)
+                .where(
+                    models.Contract.tenant_id == tenant_id,
+                    models.Contract.status.in_(("sent", "viewed")),
+                )
+            )
+            or 0
+        )
+        signed = (
+            db.scalar(
+                select(func.count())
+                .select_from(models.Contract)
+                .where(
+                    models.Contract.tenant_id == tenant_id,
+                    models.Contract.status == "signed",
+                )
+            )
+            or 0
+        )
+        show_empty = contracts_total == 0
         stats = [
-            {"label": "Договоры", "value": 0, "hint": "после Фазы 4"},
-            {"label": "К подписанию", "value": 0, "hint": "ожидают"},
-            {"label": "Шаблоны", "value": 0, "hint": "утверждённые"},
+            {"label": "Договоры", "value": contracts_total, "hint": "в компании"},
+            {"label": "К подписанию", "value": awaiting, "hint": "sent/viewed"},
+            {"label": "Подписано", "value": signed, "hint": "signed"},
             {"label": "Роль", "value": context.role_label, "hint": ""},
         ]
         empty = {
             "title": "Юридический реестр пока пуст",
             "text": (
-                "Договоры, статусы и подписанные файлы появятся здесь "
-                "после Фазы 4. Доступ к часам и суммам разработчиков скрыт."
+                "Договоры, статусы и подписанные файлы доступны в юридическом "
+                "реестре. Доступ к часам и суммам разработчиков скрыт."
             ),
             "href": "/app/legal",
             "label": "Юридическое",
@@ -1417,6 +1452,10 @@ def contract_create(
     tax_terms: str = Form(default=""),
     fixation_terms: str = Form(default=""),
     appendix_ref: str = Form(default=""),
+    effective_from: str = Form(default=""),
+    valuation_rub: str = Form(default=""),
+    reason: str = Form(default=""),
+    approved_by: str = Form(default=""),
     month: str | None = Form(default=None),
     csrf_token: str = Form(default=""),
     context: web.AuthContext = Depends(web.require_page),
@@ -1426,6 +1465,28 @@ def contract_create(
     web.require_csrf(request, csrf_token, context.session)
     project = _project_for_page(db, context, project_id)
     month_value = _month_value(month, project)
+    if project.archived_at is not None:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="contracts",
+            month=month_value,
+            error="Проект в архиве",
+            status_code=409,
+        )
+    if not _participant_in_tenant(db, project.tenant_id, participant_id):
+        _audit_missing_participants(
+            db, context, _tenant(context), [participant_id]
+        )
+        raise HTTPException(
+            404,
+            {
+                "code": "participant_not_found",
+                "detail": "Участник не найден в компании",
+            },
+        )
     data = {
         "organization": organization,
         "legal_entity": legal_entity,
@@ -1435,6 +1496,15 @@ def contract_create(
         "fixation_terms": fixation_terms,
         "appendix_ref": appendix_ref,
     }
+    if kind == "amendment":
+        data.update(
+            {
+                "effective_from": effective_from,
+                "valuation_rub": valuation_rub,
+                "reason": reason,
+                "approved_by": approved_by,
+            }
+        )
     try:
         contract = contracts.create_contract(
             db,
@@ -1485,6 +1555,16 @@ def contract_send(
     _page_roles(db, context, *CONTRACT_ROLES)
     web.require_csrf(request, csrf_token, context.session)
     contract = _contract_for_page(db, context, contract_id)
+    project = db.get(models.Project, contract.project_id)
+    if project is not None and project.archived_at is not None:
+        return _render_contract(
+            request,
+            db,
+            context,
+            contract,
+            error="Проект в архиве",
+            status_code=409,
+        )
     previous = contract.status
     try:
         contract = contracts.send_contract(
@@ -1526,6 +1606,16 @@ def contract_remind(
     _page_roles(db, context, *CONTRACT_ROLES)
     web.require_csrf(request, csrf_token, context.session)
     contract = _contract_for_page(db, context, contract_id)
+    project = db.get(models.Project, contract.project_id)
+    if project is not None and project.archived_at is not None:
+        return _render_contract(
+            request,
+            db,
+            context,
+            contract,
+            error="Проект в архиве",
+            status_code=409,
+        )
     try:
         contract = contracts.remind_contract(
             db, contract, actor=_actor(context)
@@ -1566,6 +1656,16 @@ async def contract_signed(
     _page_roles(db, context, *CONTRACT_ROLES)
     web.require_csrf(request, csrf_token, context.session)
     contract = _contract_for_page(db, context, contract_id)
+    project = db.get(models.Project, contract.project_id)
+    if project is not None and project.archived_at is not None:
+        return _render_contract(
+            request,
+            db,
+            context,
+            contract,
+            error="Проект в архиве",
+            status_code=409,
+        )
     size = getattr(file, "size", None)
     if size is not None and size > contracts.max_signed_bytes():
         return _render_contract(
@@ -2168,7 +2268,7 @@ def project_rate_create(
             project,
             tab="team",
             month=month_value,
-            error="Ставка — положительная сумма в целых рублях",
+            error="Ставка — положительная сумма в рублях",
             status_code=422,
         )
 
@@ -2476,6 +2576,41 @@ def days_page(
         },
         auth_context=context,
     )
+
+
+def _render_legal(
+    request: Request,
+    db: Session,
+    context: web.AuthContext,
+) -> HTMLResponse:
+    tenant = _tenant(context)
+    rows = [
+        contracts.serialize(db, contract)
+        for contract in contracts.list_contracts(
+            db, tenant_id=tenant.tenant_id
+        )
+    ]
+    return web.render(
+        request,
+        "legal.html",
+        {
+            "active_section": "legal",
+            "contracts_rows": rows,
+            "status_labels": contracts.STATUS_LABELS,
+            "kinds": contracts.KIND_LABELS,
+        },
+        auth_context=context,
+    )
+
+
+@router.get("/app/legal", include_in_schema=False)
+def legal_registry_page(
+    request: Request,
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *CONTRACT_ROLES)
+    return _render_legal(request, db, context)
 
 
 def _render_documents(

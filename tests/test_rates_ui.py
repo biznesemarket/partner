@@ -250,6 +250,33 @@ def test_director_sets_individual_rate_and_sees_it(
     assert "Изменения сохранены." in landing.text
 
 
+def test_fractional_rate_survives_edit(client, legal_ready, factory):
+    director = make_director(factory)
+    make_developer(factory)
+    login(client, director.email)
+    csrf = api_csrf(client)
+    today = projects._local_today("Europe/Moscow")
+
+    created = client.post(
+        "/app/projects/partner/rates",
+        data={
+            **rate_form(rate_rub="750.55", effective_from=today),
+            "csrf_token": csrf,
+        },
+        follow_redirects=False,
+    )
+    assert created.status_code == 303, created.text
+    with factory() as s:
+        row = s.get(models.ParticipantRate, ("partner", "dev1", today))
+        assert row is not None
+        assert row.value_cents == 75_055
+
+    page = client.get(f"/app/projects/partner?tab=team&month={MONTH}")
+    assert page.status_code == 200, page.text
+    assert 'step="0.01"' in page.text
+    assert 'value="750.55"' in page.text
+
+
 def test_rate_rejects_backdate_duplicate_and_non_member(
     client, legal_ready, factory
 ):
