@@ -1141,8 +1141,9 @@ def project_page(
     if tab not in PROJECT_TABS:
         tab = "overview"
     if context.role == "developer" and tab in ("settings", "money"):
+        query = urlencode({"tab": "overview", "month": month_value})
         return RedirectResponse(
-            f"/app/projects/{project_id}?tab=overview&month={month_value}",
+            "/app/projects/" + project_id + "?" + query,
             status_code=303,
         )
     return _render_project(
@@ -1202,9 +1203,15 @@ def snapshot_create(
         tenant_id=project.tenant_id,
         project_id=project.project_id,
     )
+    query = urlencode(
+        {
+            "tab": "money",
+            "month": result["month"],
+            "snapshot": result["status"],
+        }
+    )
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=money&month={result['month']}"
-        f"&snapshot={result['status']}",
+        "/app/projects/" + project_id + "?" + query,
         status_code=303,
     )
 
@@ -1297,7 +1304,8 @@ def open_dispute_route(
     if context.role in MANAGER_ROLES:
         params["participant_id"] = target
     return RedirectResponse(
-        f"/app/projects/{project_id}/days/{date}?{urlencode(params)}",
+        "/app/projects/" + project_id + "/days/" + date + "?"
+        + urlencode(params),
         status_code=303,
     )
 
@@ -1343,8 +1351,11 @@ def resolve_dispute_route(
             error=err.message,
             status_code=_dispute_status(err.code),
         )
+    query = urlencode(
+        {"tab": "time", "month": month_value, "resolved": "1"}
+    )
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=time&month={month_value}&resolved=1",
+        "/app/projects/" + project_id + "?" + query,
         status_code=303,
     )
 
@@ -1365,6 +1376,7 @@ def project_update(
     _page_roles(db, context, *MANAGER_ROLES)
     web.require_csrf(request, csrf_token, context.session)
     project = _project_for_page(db, context, project_id)
+    month_value = _month_value(month, project) if month else None
     try:
         projects.update_project(
             db,
@@ -1382,14 +1394,16 @@ def project_update(
             context,
             project,
             tab="settings",
-            month=month,
+            month=month_value,
             error=err.message,
             status_code=err.status,
         )
     db.commit()
-    suffix = f"&month={month}" if month else ""
+    params = {"tab": "settings", "saved": "1"}
+    if month_value:
+        params["month"] = month_value
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=settings&saved=1{suffix}",
+        "/app/projects/" + project_id + "?" + urlencode(params),
         status_code=303,
     )
 
@@ -1438,6 +1452,7 @@ def project_member_add(
     _page_roles(db, context, *MANAGER_ROLES)
     web.require_csrf(request, csrf_token, context.session)
     project = _project_for_page(db, context, project_id)
+    month_value = _month_value(month, project) if month else None
     try:
         projects.add_project_member(
             db,
@@ -1458,13 +1473,16 @@ def project_member_add(
             context,
             project,
             tab="team",
-            month=month,
+            month=month_value,
             error=err.message,
             status_code=err.status,
         )
-    suffix = f"&month={month}" if month else ""
+    params = {"tab": "team"}
+    if month_value:
+        params["month"] = month_value
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=team{suffix}", status_code=303
+        "/app/projects/" + project_id + "?" + urlencode(params),
+        status_code=303,
     )
 
 
@@ -1485,6 +1503,7 @@ def project_member_update(
     _page_roles(db, context, *MANAGER_ROLES)
     web.require_csrf(request, csrf_token, context.session)
     project = _project_for_page(db, context, project_id)
+    month_value = _month_value(month, project) if month else None
     try:
         projects.update_project_member(
             db,
@@ -1501,13 +1520,16 @@ def project_member_update(
             context,
             project,
             tab="team",
-            month=month,
+            month=month_value,
             error=err.message,
             status_code=err.status,
         )
-    suffix = f"&month={month}" if month else ""
+    params = {"tab": "team"}
+    if month_value:
+        params["month"] = month_value
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=team{suffix}", status_code=303
+        "/app/projects/" + project_id + "?" + urlencode(params),
+        status_code=303,
     )
 
 
@@ -1527,6 +1549,7 @@ def project_member_remove(
     _page_roles(db, context, *MANAGER_ROLES)
     web.require_csrf(request, csrf_token, context.session)
     project = _project_for_page(db, context, project_id)
+    month_value = _month_value(month, project) if month else None
     try:
         projects.remove_project_member(
             db,
@@ -1542,13 +1565,16 @@ def project_member_remove(
             context,
             project,
             tab="team",
-            month=month,
+            month=month_value,
             error=err.message,
             status_code=err.status,
         )
-    suffix = f"&month={month}" if month else ""
+    params = {"tab": "team"}
+    if month_value:
+        params["month"] = month_value
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=team{suffix}", status_code=303
+        "/app/projects/" + project_id + "?" + urlencode(params),
+        status_code=303,
     )
 
 

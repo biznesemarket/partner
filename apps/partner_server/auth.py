@@ -5,7 +5,8 @@
 
 Безопасность:
 - пароль — scrypt (n=2^14, r=8, p=1) с 16-байтной солью;
-- cookie-токен и токены приглашения/сброса в БД хранятся только как sha256;
+- cookie-токен и токены приглашений в БД хранятся как sha256;
+- токены сброса пароля хешируются scrypt с фиксированной солью;
 - сравнение секретов — `hmac.compare_digest`;
 - лимит неудачных входов — в памяти процесса (ключи ip и ip|email).
 """
@@ -15,7 +16,6 @@ import hashlib
 import hmac
 import logging
 import os
-import re
 import secrets
 import threading
 import time
@@ -35,13 +35,12 @@ log = logging.getLogger("partner.auth")
 SESSION_COOKIE = "partner_session"
 CSRF_COOKIE = "partner_csrf"
 
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-
 _SCRYPT_N = 2**14
 _SCRYPT_R = 8
 _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 _SCRYPT_PREFIX = "scrypt"
+_RESET_TOKEN_SALT = b"partner-reset-token-v1"
 
 
 class AuthError(Exception):
@@ -183,7 +182,24 @@ def normalize_email(value: str | None) -> str:
 
 
 def valid_email(value: str) -> bool:
-    return len(value) <= 255 and EMAIL_RE.fullmatch(value) is not None
+    """Линейная проверка адреса без regex: до 255 символов, один `@`, домен с точкой."""
+    if not value or len(value) > 255:
+        return False
+    if any(
+        char.isspace() or ord(char) < 32 or ord(char) == 127
+        for char in value
+    ):
+        return False
+    if value.count("@") != 1:
+        return False
+    local, domain = value.split("@")
+    if not local or not domain:
+        return False
+    if local.startswith(".") or local.endswith(".") or ".." in local:
+        return False
+    if domain.startswith(".") or domain.endswith(".") or ".." in domain:
+        return False
+    return "." in domain
 
 
 def validate_password(password: str) -> None:
@@ -237,6 +253,18 @@ def new_token(nbytes: int = 32) -> str:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def hash_reset_token(token: str) -> str:
+    digest = hashlib.scrypt(
+        token.encode("utf-8"),
+        salt=_RESET_TOKEN_SALT,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        dklen=_SCRYPT_DKLEN,
+    )
+    return digest.hex()
 
 
 # Проверка неизвестной почты должна занимать столько же времени, сколько
@@ -530,7 +558,7 @@ def create_password_reset(
 ) -> str:
     row = db.get(models.User, user.user_id) or user
     raw = new_token()
-    row.reset_token_hash = hash_token(raw)
+    row.reset_token_hash = hash_reset_token(raw)
     row.reset_expires_at = _iso_after(
         minutes=settings.reset_ttl_minutes if ttl_minutes is None else ttl_minutes
     )
@@ -543,7 +571,7 @@ def find_password_reset(db: Session, raw_token: str | None) -> models.User | Non
         return None
     user = db.scalars(
         select(models.User).where(
-            models.User.reset_token_hash == hash_token(raw_token)
+            models.User.reset_token_hash == hash_reset_token(raw_token)
         )
     ).first()
     if user is None or _expired(user.reset_expires_at):
@@ -559,7 +587,7 @@ def consume_password_reset(
     validate_password(new_password)
     user = db.scalars(
         select(models.User).where(
-            models.User.reset_token_hash == hash_token(raw_token)
+            models.User.reset_token_hash == hash_reset_token(raw_token)
         )
     ).first()
     if user is None or _expired(user.reset_expires_at):

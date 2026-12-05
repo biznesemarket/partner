@@ -29,7 +29,7 @@ def _safe_next(value: str | None) -> str:
         return "/app"
     if not parts.path.startswith("/") or parts.path.startswith("//"):
         return "/app"
-    return value
+    return "/" + value[1:]
 
 
 def _login_page(

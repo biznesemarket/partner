@@ -226,7 +226,15 @@ def test_password_hash_and_email_normalization():
     assert auth.normalize_email("  Boss@Example.COM ") == "boss@example.com"
     assert auth.valid_email("boss@example.com") is True
     assert auth.valid_email("not-an-email") is False
+    assert auth.valid_email("a@b") is False
+    assert auth.valid_email("a..b@example.com") is False
+    assert auth.valid_email("a@b..example.com") is False
+    pathological = "!@!." + "!." * 100 + "@"
+    assert len(pathological) <= 255
+    assert auth.valid_email(pathological) is False
     assert auth.hash_token("abc") == auth.hash_token("abc")
+    assert auth.hash_reset_token("abc") == auth.hash_reset_token("abc")
+    assert auth.hash_reset_token("abc") != auth.hash_token("abc")
 
 
 def test_session_lifecycle(factory):
