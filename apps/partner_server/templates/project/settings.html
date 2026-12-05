@@ -1,0 +1,34 @@
+<section class="panel">
+  <h2>Настройки</h2>
+  <p class="muted">Название, описание и репозиторий. Часовой пояс, валюта, ставка и оценка меняются в следующих фазах.</p>
+  <form class="form" method="post" action="/app/projects/{{ project.project_id }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="month" value="{{ month }}">
+    <label class="field">
+      <span>Название</span>
+      <input type="text" name="name" value="{{ project.name }}" maxlength="255" required{% if project.archived_at %} disabled{% endif %}>
+    </label>
+    <label class="field">
+      <span>Описание</span>
+      <textarea name="description" maxlength="2000"{% if project.archived_at %} disabled{% endif %}>{{ project.description }}</textarea>
+    </label>
+    <label class="field">
+      <span>Репозиторий</span>
+      <input type="text" name="repo" value="{{ project.repo or '' }}" maxlength="255"{% if project.archived_at %} disabled{% endif %}>
+    </label>
+    {% if not project.archived_at %}
+    <div><button class="button" type="submit">Сохранить</button></div>
+    {% endif %}
+  </form>
+
+  <h2 class="section-title">Архив</h2>
+  {% if project.archived_at %}
+  <p class="muted">Проект в архиве. Изменения недоступны.</p>
+  {% else %}
+  <form method="post" action="/app/projects/{{ project.project_id }}/archive" onsubmit="return confirm('Архивировать проект?')">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="month" value="{{ month }}">
+    <button class="button button--ghost" type="submit">Архивировать проект</button>
+  </form>
+  {% endif %}
+</section>

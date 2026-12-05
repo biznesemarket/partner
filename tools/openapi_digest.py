@@ -34,6 +34,7 @@ TAG_TITLES = {
     "connectors": "Коннекторы",
     "projects": "Проекты",
     "people": "Люди",
+    "me": "Мои данные",
     "other": "Прочее",
 }
 TAG_ORDER = tuple(TAG_TITLES)
@@ -100,8 +101,9 @@ def render_digest(spec: dict) -> str:
         "  metrics-токена маршрут закрыт);",
         "- tenant-токены из `PARTNER_TENANT_TOKENS` — роли `director`, `participant`, `lawyer`;",
         "- вебхуки коннекторов аутентифицируются HMAC-подписью платформы, а не Bearer;",
-        "- `/v1/projects`, `/v1/people` и страницы `/app/*` используют cookie-сессию",
-        "  `partner_session`; мутации требуют заголовка `X-CSRF-Token`;",
+        "- `/v1/projects`, `/v1/people`, `/v1/me/*` и страницы `/app/*` используют",
+        "  cookie-сессию `partner_session`; мутации `/v1/projects*` и `/v1/people*`",
+        "  требуют заголовка `X-CSRF-Token`, у `/v1/me/*` мутаций нет (read-only);",
         "- без токена открыты `/healthz`, `/v1/healthz`, `/v1/license`.",
         "",
         "`/dashboard` — статическая страница; данные она запрашивает у `/v1`",

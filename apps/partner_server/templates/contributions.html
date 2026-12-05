@@ -1,0 +1,108 @@
+{% extends "shell.html" %}
+{% block title %}Мой вклад — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Мой вклад</h1>
+    <p class="muted">
+      Закрытые дни, начисления и доля по вашим проектам за {{ month }}.
+      Показаны только собственные суммы.
+    </p>
+  </div>
+</header>
+
+<form class="month-filter" method="get" action="/app/contributions">
+  <label class="field">
+    <span>Месяц</span>
+    <select name="month">
+      {% for option in month_options %}
+      <option value="{{ option }}"{% if option == month %} selected{% endif %}>{{ option }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+<section class="stats" aria-label="Итоги месяца">
+  <article class="card stat">
+    <p class="stat__label">Мои проекты</p>
+    <p class="stat__value">{{ totals.projects_count }}</p>
+    <p class="stat__hint">в команде</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Мои дни</p>
+    <p class="stat__value">{{ totals.days }}</p>
+    <p class="stat__hint">закрытые дни месяца</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Часы</p>
+    <p class="stat__value">{{ totals.paid_hours|num }}</p>
+    <p class="stat__hint">оплаченное время</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Начислено</p>
+    <p class="stat__value">{{ totals.amount_cents|rub_cents }}</p>
+    <p class="stat__hint">без корректировок</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Эффективно</p>
+    <p class="stat__value">{{ totals.effective_amount_cents|rub_cents }}</p>
+    <p class="stat__hint">с корректировками</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Доля за месяц</p>
+    <p class="stat__value">{{ totals.share_pct|pct4 }}</p>
+    <p class="stat__hint">по закрытым дням</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Pending</p>
+    <p class="stat__value">{{ totals.pending_pct|pct4 }}</p>
+    <p class="stat__hint">ожидает решения</p>
+  </article>
+</section>
+
+<section class="panel">
+  <h2>Проекты месяца</h2>
+  {% if projects %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Проект</th>
+          <th scope="col" class="num">Дни</th>
+          <th scope="col" class="num">Часы</th>
+          <th scope="col" class="num">Начислено</th>
+          <th scope="col" class="num">Эффективно</th>
+          <th scope="col" class="num">Доля</th>
+          <th scope="col" class="num">Pending</th>
+          <th scope="col" class="num">Текущая доля</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in projects %}
+        <tr>
+          <td>
+            <a href="/app/projects/{{ row.project_id }}?month={{ month }}">{{ row.name }}</a>
+            {% if row.archived_at %}<span class="badge badge--muted">архив</span>{% endif %}
+          </td>
+          <td class="num">{{ row.days }}</td>
+          <td class="num">{{ row.paid_hours|num }}</td>
+          <td class="num">{{ row.amount_cents|rub_cents }}</td>
+          <td class="num">{{ row.effective_amount_cents|rub_cents }}</td>
+          <td class="num">{{ row.share_pct|pct4 }}</td>
+          <td class="num">{{ row.pending_pct|pct4 }}</td>
+          <td class="num">{{ row.current_pct|pct4 }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">
+    За {{ month }} нет проектов и закрытых дней. Когда директор добавит
+    вас в команду, вклад появится здесь.
+  </p>
+  {% endif %}
+</section>
+{% endblock %}

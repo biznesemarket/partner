@@ -1,0 +1,233 @@
+{% extends "shell.html" %}
+{% block title %}День {{ date }} — {{ project.name }} — Партнер{% endblock %}
+{% block page %}
+{% if is_developer %}
+  {% set back_href = '/app/days' %}
+{% else %}
+  {% set back_href = '/app/projects/' ~ project.project_id ~ '?tab=time&month=' ~ month %}
+{% endif %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow"><a href="{{ back_href }}">← Назад</a></p>
+    <h1>День {{ date }}</h1>
+    <p class="muted">
+      {{ participant.display_name }} · {{ project.name }} · {{ project.timezone }}
+      {% if day.closed %}
+      <span class="badge badge--ok">закрыт</span>
+      {% else %}
+      <span class="badge badge--warn">предварительный расчёт</span>
+      {% endif %}
+    </p>
+  </div>
+</header>
+
+{% if opened %}<div class="alert alert--ok" role="status">Спор открыт.</div>{% endif %}
+{% if resolved %}<div class="alert alert--ok" role="status">Решение по спору сохранено.</div>{% endif %}
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+{% if day_error %}<div class="alert" role="alert">{{ day_error }}</div>{% endif %}
+
+<section class="day-grid">
+  <article class="card stat">
+    <p class="stat__label">Оплачиваемые часы</p>
+    <p class="stat__value">{{ day.paid_hours|num }}</p>
+    <p class="stat__hint">по классам ниже</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Начислено</p>
+    <p class="stat__value">{{ day.amount_cents|rub_cents }}</p>
+    <p class="stat__hint">без корректировок</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Эффективно</p>
+    <p class="stat__value">{{ day.get('effective_amount_cents', day.amount_cents)|rub_cents }}</p>
+    <p class="stat__hint">с корректировками</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Доля дня</p>
+    <p class="stat__value">{{ day.share_pct|pct4 }}</p>
+    <p class="stat__hint">зафиксированная</p>
+  </article>
+  {% if can_manage %}
+  <article class="card stat">
+    <p class="stat__label">Ставка</p>
+    <p class="stat__value">{{ day.rate_cents|rub_cents }}/ч</p>
+    <p class="stat__hint">версия {{ day.rate_version }}</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Оценка проекта</p>
+    <p class="stat__value">{{ day.valuation_rub|rub }}</p>
+    <p class="stat__hint">версия {{ day.valuation_version }}</p>
+  </article>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Breakdown по классам</h2>
+  {% if breakdown %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Класс</th>
+          <th scope="col">Код</th>
+          <th scope="col" class="num">Часы</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for cls, hours in breakdown.items() %}
+        <tr>
+          <td>
+            {% if cls == 'active_human' %}Человек
+            {% elif cls == 'supervised_agent' %}Агент под наблюдением
+            {% elif cls == 'autonomous_agent' %}Автономный агент
+            {% elif cls == 'idle' %}Простой
+            {% else %}{{ cls }}{% endif %}
+          </td>
+          <td><code>{{ cls }}</code></td>
+          <td class="num">{{ hours|num }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Нет оплачиваемых фрагментов.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Интервалы</h2>
+  {% if pieces %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Начало</th>
+          <th scope="col">Конец</th>
+          <th scope="col">Класс</th>
+          <th scope="col" class="num">Часы</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for piece in pieces %}
+        <tr>
+          <td>{{ piece.start_hm }}</td>
+          <td>{{ piece.end_hm }}</td>
+          <td><code>{{ piece.cls }}</code></td>
+          <td class="num">{{ (piece.seconds / 3600)|num }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Интервалов за день нет.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Как посчитано</h2>
+  <dl class="wizard__summary project-summary">
+    {% if can_manage %}
+    <div><dt>Политика</dt><dd>v{{ day.policy_version }}</dd></div>
+    <div><dt>Ставка</dt><dd>{{ day.rate_cents|rub_cents }}/ч (v{{ day.rate_version }})</dd></div>
+    <div><dt>Оценка</dt><dd>{{ day.valuation_rub|rub }} (v{{ day.valuation_version }})</dd></div>
+    <div><dt>Vmax</dt><dd>{{ day.get('vmax_rub', 0)|rub }}</dd></div>
+    {% endif %}
+    <div><dt>Pending доля</dt><dd>{{ day.pending_pct|pct4 }}</dd></div>
+    <div><dt>Cap unmet</dt><dd>{{ day.cap_unmet }}</dd></div>
+    <div><dt>SHA-256</dt><dd>{% if day.get('sha256') %}<code>{{ day.get('sha256') }}</code>{% else %}—{% endif %}</dd></div>
+  </dl>
+</section>
+
+<section class="panel">
+  <h2>Флаги</h2>
+  {% if day.get('flags') %}
+  <ul class="flag-list">
+    {% for flag in day.get('flags') %}
+    <li><span class="badge badge--warn">{{ flag }}</span></li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Флагов нет.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Корректировки</h2>
+  {% if day.get('adjustments') %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Причина</th>
+          <th scope="col">Кто</th>
+          <th scope="col" class="num">Δ</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for adjustment in day.get('adjustments') %}
+        <tr>
+          <td>{{ adjustment.reason }}</td>
+          <td>{{ adjustment.approved_by }}</td>
+          <td class="num">{{ adjustment.delta_cents|rub_cents }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Корректировок нет.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Споры</h2>
+  {% if disputes %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Статус</th>
+          <th scope="col">Причина</th>
+          <th scope="col">Дедлайн</th>
+          <th scope="col">Решение</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for dispute in disputes %}
+        <tr>
+          <td>
+            <span class="badge{% if dispute.status == 'open' %} badge--warn{% elif dispute.status == 'resolved' %} badge--ok{% elif dispute.status == 'rejected' %} badge--muted{% else %} badge--danger{% endif %}">{{ dispute.status }}</span>
+          </td>
+          <td>{{ dispute.reason }}</td>
+          <td>{{ dispute.window_deadline }}</td>
+          <td>{{ dispute.resolution or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Споров нет.</p>
+  {% endif %}
+
+  {% if is_developer %}
+    {% if not day.closed %}
+    <p class="muted">Спор можно открыть только по закрытому дню.</p>
+    {% elif has_open_dispute %}
+    <p class="muted">По дню уже есть открытый спор.</p>
+    {% else %}
+    <h3>Открыть спор</h3>
+    <form class="form" method="post" action="/app/projects/{{ project.project_id }}/days/{{ date }}/disputes">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label class="field">
+        <span>Причина</span>
+        <textarea name="reason" rows="3" required></textarea>
+      </label>
+      <button class="button" type="submit">Открыть спор</button>
+    </form>
+    {% endif %}
+  {% endif %}
+</section>
+{% endblock %}

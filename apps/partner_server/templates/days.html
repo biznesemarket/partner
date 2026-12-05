@@ -1,0 +1,91 @@
+{% extends "shell.html" %}
+{% block title %}Мои дни — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Мои дни</h1>
+    <p class="muted">
+      Закрытые дни за {{ month }}. В таблице только ваши строки.
+    </p>
+  </div>
+</header>
+
+<form class="month-filter" method="get" action="/app/days">
+  <label class="field">
+    <span>Месяц</span>
+    <select name="month">
+      {% for option in month_options %}
+      <option value="{{ option }}"{% if option == month %} selected{% endif %}>{{ option }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span>Проект</span>
+    <select name="project_id">
+      <option value=""{% if not project_id %} selected{% endif %}>Все проекты</option>
+      {% for item in projects_filter %}
+      <option value="{{ item.project_id }}"{% if item.project_id == project_id %} selected{% endif %}>{{ item.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+<section class="panel">
+  <h2>Дни месяца</h2>
+  {% if days %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Дата</th>
+          <th scope="col">Проект</th>
+          <th scope="col" class="num">Часы</th>
+          <th scope="col" class="num">Сумма</th>
+          <th scope="col" class="num">Эффективно</th>
+          <th scope="col" class="num">Доля</th>
+          <th scope="col">Флаги</th>
+          <th scope="col">Спор</th>
+          <th scope="col" class="actions">День</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in days %}
+        <tr>
+          <td>{{ row.date }}</td>
+          <td>{{ row.project_name }}</td>
+          <td class="num">{{ row.paid_hours|num }}</td>
+          <td class="num">{{ row.amount_cents|rub_cents }}</td>
+          <td class="num">{{ row.effective_amount_cents|rub_cents }}</td>
+          <td class="num">{{ row.share_pct|pct4 }}</td>
+          <td>
+            {% for flag in row.flags %}
+            <span class="badge badge--warn">{{ flag.code }}</span>
+            {% else %}
+            <span class="muted">—</span>
+            {% endfor %}
+          </td>
+          <td>
+            {% for dispute in row.disputes %}
+            <span class="badge{% if dispute.status == 'open' %} badge--warn{% elif dispute.status == 'resolved' %} badge--ok{% elif dispute.status == 'rejected' %} badge--muted{% else %} badge--danger{% endif %}">{{ dispute.status }}</span>
+            {% else %}
+            <span class="muted">—</span>
+            {% endfor %}
+          </td>
+          <td class="actions">
+            <a class="button button--ghost" href="/app/projects/{{ row.project_id }}/days/{{ row.date }}{% if participant_id %}?participant_id={{ participant_id }}{% endif %}">Открыть день</a>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">
+    За {{ month }} нет закрытых дней{% if project_id %} по выбранному проекту{% endif %}.
+    Выберите другой месяц или проект.
+  </p>
+  {% endif %}
+</section>
+{% endblock %}

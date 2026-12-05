@@ -361,6 +361,10 @@ a {
   margin-bottom: 24px;
 }
 
+.stats--five {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -433,7 +437,8 @@ a {
   font-weight: 600;
 }
 
-.field input {
+.field input,
+.field textarea {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid var(--border);
@@ -568,6 +573,15 @@ a {
   font-variant-numeric: tabular-nums;
 }
 
+.table .num {
+  text-align: right;
+}
+
+.table .actions {
+  text-align: right;
+  white-space: nowrap;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;
@@ -593,6 +607,46 @@ a {
 .badge--danger {
   background: var(--danger-soft);
   color: var(--danger);
+}
+
+.badge--warn {
+  background: #fff4d6;
+  border: 1px solid #f0d48a;
+  color: #7a5a00;
+}
+
+.day-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 16px;
+}
+
+.inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.inline-form input {
+  width: auto;
+  min-width: 90px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+
+.flag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .tabs {
@@ -792,6 +846,18 @@ a {
   flex: 1 1 260px;
 }
 
+.month-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.month-filter .field {
+  min-width: 160px;
+}
+
 .check-list {
   display: flex;
   flex-direction: column;
@@ -842,6 +908,10 @@ a {
 @media (max-width: 900px) {
   .shell {
     display: block;
+  }
+
+  .stats--five {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .sidebar {
@@ -913,6 +983,20 @@ a {
 
   .toolbar .field {
     min-width: 0;
+    width: 100%;
+  }
+}
+
+@media (max-width: 560px) {
+  .stats--five {
+    grid-template-columns: 1fr;
+  }
+
+  .month-filter {
+    align-items: stretch;
+  }
+
+  .month-filter .field {
     width: 100%;
   }
 }

@@ -1,0 +1,140 @@
+<section class="stats stats--five" aria-label="Показатели месяца">
+  {% if is_developer %}
+  <article class="card stat">
+    <p class="stat__label">Мои часы</p>
+    <p class="stat__value">{{ summary.totals.paid_hours|num }}</p>
+    <p class="stat__hint">закрытые дни</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Мой вклад</p>
+    <p class="stat__value">{{ summary.totals.effective_amount_cents|rub_cents }}</p>
+    <p class="stat__hint">начислено за месяц</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Моя доля</p>
+    <p class="stat__value">{{ own_equity.current_pct|pct4 }}</p>
+    <p class="stat__hint">в проекте</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Pending</p>
+    <p class="stat__value">{{ own_equity.pending_pct|pct4 }}</p>
+    <p class="stat__hint">ожидает решения</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Cap unmet</p>
+    <p class="stat__value">{{ own_equity.cap_unmet_pct|pct4 }}</p>
+    <p class="stat__hint">сверх лимита 100%</p>
+  </article>
+  {% else %}
+  <article class="card stat">
+    <p class="stat__label">Часы за месяц</p>
+    <p class="stat__value">{{ summary.totals.paid_hours|num }}</p>
+    <p class="stat__hint">закрытые дни</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Начислено</p>
+    <p class="stat__value">{{ summary.totals.effective_amount_cents|rub_cents }}</p>
+    <p class="stat__hint">за месяц</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Доля команды</p>
+    <p class="stat__value">{{ (summary.equity.developer_pct if summary.equity else '0')|pct4 }}</p>
+    <p class="stat__hint">в проекте</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Pending</p>
+    <p class="stat__value">{{ (summary.equity.pending_pct if summary.equity else '0')|pct4 }}</p>
+    <p class="stat__hint">ожидает решения</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Cap unmet</p>
+    <p class="stat__value">{{ (summary.equity.cap_unmet_pct if summary.equity else '0')|pct4 }}</p>
+    <p class="stat__hint">сверх лимита 100%</p>
+  </article>
+  {% endif %}
+</section>
+
+{% if is_developer %}
+<section class="panel">
+  <h2>Мои показатели месяца</h2>
+  {% if summary.participants %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Дни</th>
+          <th scope="col" class="num">Часы</th>
+          <th scope="col" class="num">Начислено</th>
+          <th scope="col" class="num">Доля</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in summary.participants %}
+        <tr>
+          <td>{{ row.days }}</td>
+          <td class="num">{{ row.paid_hours|num }}</td>
+          <td class="num">{{ row.effective_amount_cents|rub_cents }}</td>
+          <td class="num">{{ row.share_pct|pct4 }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">За выбранный месяц нет закрытых дней.</p>
+  {% endif %}
+</section>
+{% else %}
+<section class="panel">
+  <h2>Участники месяца</h2>
+  {% if summary.participants %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Участник</th>
+          <th scope="col" class="num">Дни</th>
+          <th scope="col" class="num">Часы</th>
+          <th scope="col" class="num">Начислено</th>
+          <th scope="col" class="num">Доля</th>
+          <th scope="col" class="num">Pending</th>
+          <th scope="col">Последняя активность</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in summary.participants %}
+        <tr>
+          <td>{{ row.display_name }}</td>
+          <td class="num">{{ row.days }}</td>
+          <td class="num">{{ row.paid_hours|num }}</td>
+          <td class="num">{{ row.effective_amount_cents|rub_cents }}</td>
+          <td class="num">{{ row.share_pct|pct4 }}</td>
+          <td class="num">{{ row.pending_pct|pct4 }}</td>
+          <td>{{ row.last_activity or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">За выбранный месяц нет закрытых дней.</p>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>Обзор</h2>
+  <p class="muted">{{ project.description or 'Описание пока не заполнено.' }}</p>
+  <dl class="wizard__summary project-summary">
+    <div><dt>Репозиторий</dt><dd>{{ project.repo or '—' }}</dd></div>
+    <div><dt>Платформа</dt><dd>{{ project.forge }}</dd></div>
+    <div><dt>Часовой пояс</dt><dd>{{ project.timezone }}</dd></div>
+    <div><dt>Валюта</dt><dd>{{ project.currency }}</dd></div>
+    {% if money_visible and policy %}
+    <div><dt>Политика</dt><dd>v{{ policy.policy_version }}</dd></div>
+    <div><dt>Ставка</dt><dd>{{ policy.rate_cents_per_hour|rub_cents }}/ч</dd></div>
+    <div><dt>Оценка</dt><dd>{{ policy.valuation_rub|rub }}</dd></div>
+    <div><dt>Cash share</dt><dd>{{ policy.cash_share_pct|pct }}</dd></div>
+    {% endif %}
+  </dl>
+</section>

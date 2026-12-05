@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import pathlib
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from urllib.parse import quote
 
 from fastapi import Depends, HTTPException, Request, Response
@@ -67,11 +68,31 @@ def _num(value) -> str:
         return "—"
 
 
+def _pct4(value) -> str:
+    """Проценты ровно с 4 знаками после запятой: 0.045 -> «0,0450 %»."""
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return "—"
+    if not number.is_finite():
+        return "—"
+    return f"{number.quantize(Decimal('0.0001'))}".replace(".", ",") + " %"
+
+
+def _date(value) -> str:
+    """Дата из ISO-строки без времени: «2026-12-04T…» -> «2026-12-04»."""
+    if not value:
+        return "—"
+    return str(value)[:10]
+
+
 templates.env.filters["initial"] = _initial
 templates.env.filters["rub"] = _rub
 templates.env.filters["rub_cents"] = _rub_cents
 templates.env.filters["pct"] = _pct
+templates.env.filters["pct4"] = _pct4
 templates.env.filters["num"] = _num
+templates.env.filters["date"] = _date
 
 
 @dataclass(frozen=True)

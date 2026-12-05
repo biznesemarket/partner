@@ -1,0 +1,75 @@
+<section class="panel">
+  <h2>Команда</h2>
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Имя</th>
+          <th scope="col">Роль</th>
+          {% if can_manage %}<th scope="col">Логин</th><th scope="col">Действия</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in members %}
+        <tr>
+          <td>{{ row.participant.display_name }}</td>
+          <td>{{ project_role_labels.get(row.member.role, row.member.role) }}</td>
+          {% if can_manage %}
+          <td>{{ row.user.email if row.user else '—' }}</td>
+          <td>
+            <div class="member-actions">
+              {% if not project.archived_at %}
+              <form method="post" action="/app/projects/{{ project.project_id }}/members/{{ row.participant.participant_id }}/update">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="month" value="{{ month }}">
+                <select name="role" aria-label="Роль {{ row.participant.display_name }}">
+                  {% for code, label in project_role_labels.items() %}
+                  <option value="{{ code }}"{% if row.member.role == code %} selected{% endif %}>{{ label }}</option>
+                  {% endfor %}
+                </select>
+                <button class="button button--ghost" type="submit">Сохранить</button>
+              </form>
+              <form method="post" action="/app/projects/{{ project.project_id }}/members/{{ row.participant.participant_id }}/remove" onsubmit="return confirm('Удалить участника из проекта?')">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="month" value="{{ month }}">
+                <button class="button button--ghost" type="submit">Удалить</button>
+              </form>
+              {% endif %}
+            </div>
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if can_manage and not project.archived_at %}
+  <h2 class="section-title">Добавить участника</h2>
+  {% if participants_available %}
+  <form class="toolbar" method="post" action="/app/projects/{{ project.project_id }}/members">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="month" value="{{ month }}">
+    <label class="field">
+      <span>Человек</span>
+      <select name="participant_id">
+        {% for person in participants_available %}
+        <option value="{{ person.participant.participant_id }}">{{ person.participant.display_name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field">
+      <span>Роль</span>
+      <select name="role">
+        {% for code, label in project_role_labels.items() %}
+        <option value="{{ code }}"{% if code == 'developer' %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button class="button" type="submit">Добавить</button>
+  </form>
+  {% else %}
+  <p class="muted">Все активные люди компании уже в команде.</p>
+  {% endif %}
+  {% endif %}
+</section>

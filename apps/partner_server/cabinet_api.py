@@ -1,4 +1,4 @@
-"""JSON API кабинетов (Фаза 2, Task 4): `/v1/projects` и `/v1/people`.
+"""JSON API кабинетов: `/v1/projects`, `/v1/people` и `/v1/me/*`.
 
 Маршруты используют cookie-сессию кабинета (`web.require_api_auth`), а не
 Bearer-токены агента. Мутации требуют `X-CSRF-Token` и проверяются через
@@ -7,17 +7,27 @@ Bearer-токены агента. Мутации требуют `X-CSRF-Token` �
 
 Изоляция tenant: обращение к проекту другой компании — инцидент
 `cross_tenant_denied` и 404 (чужой проект неотличим от несуществующего).
-Разработчик видит только проекты, где он участник команды; деньги и почта
-ему не отдаются.
+Разработчик видит только проекты, где он участник команды; чужие суммы,
+ставки, оценки и настройки ему не отдаются, почта скрыта. Свои суммы и долю
+он получает через `/v1/me/*` (read-only, без мутаций).
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from datetime import datetime, timezone
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+)
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import audit, models, notify, people, projects, web
+from . import audit, insights, models, notify, people, projects, service, web
 from .config import settings
 from .db import get_db
 
@@ -205,6 +215,28 @@ def _viewer_participant_id(
         db, context.tenant.tenant_id, context.user.user_id
     )
     return participant.participant_id if participant is not None else None
+
+
+def _developer_participant(
+    db: Session, context: web.AuthContext
+) -> models.Participant | None:
+    assert context.tenant is not None
+    return people.participant_for_user(
+        db, context.tenant.tenant_id, context.user.user_id
+    )
+
+
+def _me_month(
+    month: str | None, project: models.Project | None
+) -> str:
+    """Месяц YYYY-MM; None — текущий месяц проекта, иначе UTC."""
+    if month is not None:
+        if project is not None:
+            return insights.resolve_month(month, project)
+        return service.parse_month(month)
+    if project is not None:
+        return insights.resolve_month(None, project)
+    return datetime.now(timezone.utc).isoformat()[:7]
 
 
 def _include_money(context: web.AuthContext) -> bool:
@@ -415,7 +447,11 @@ def get_project_api(
     ),
     db: Session = Depends(get_db),
 ):
-    """Карточка проекта; разработчику — только свой проект и без денег."""
+    """Карточка проекта; разработчику — свой проект без ставок и чужих сумм.
+
+    Свои суммы и доля доступны отдельно через `/v1/me/*` и страницы
+    «Мой вклад»/«Мои дни».
+    """
     project = _project_for_context(db, context, project_id, allow_member=True)
     return {
         "project": projects.serialize_project(
@@ -708,3 +744,140 @@ def invite_person_api(
         "invitation_url": link,
         "email_queued": bool(settings.smtp_host),
     }
+
+
+# ---------- /v1/me: личный кабинет разработчика ----------
+
+
+def _empty_contribution_totals() -> dict:
+    return {
+        "projects_count": 0,
+        "days": 0,
+        "paid_hours": "0",
+        "amount_cents": 0,
+        "amount_rub": "0",
+        "adjustments_delta_cents": 0,
+        "effective_amount_cents": 0,
+        "effective_amount_rub": "0",
+        "share": "0",
+        "share_pct": "0.0000",
+        "pending_share": "0",
+        "pending_pct": "0.0000",
+        "cap_unmet": "0",
+    }
+
+
+@router.get("/me/projects", tags=["me"])
+def me_projects_api(
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    context: web.AuthContext = Depends(company_roles("developer")),
+    db: Session = Depends(get_db),
+):
+    """Свои проекты разработчика с месячными метриками и текущей долей."""
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    participant = _developer_participant(db, context)
+    rows = (
+        projects.list_projects(
+            db, tenant_id, participant_id=participant.participant_id
+        )
+        if participant is not None
+        else []
+    )
+    month = _me_month(month, rows[0] if rows else None)
+    if participant is None:
+        return {"month": month, "participant_id": None, "projects": []}
+
+    pid = participant.participant_id
+    contributions = insights.participant_contributions(
+        db, tenant_id, pid, month
+    )
+    own_by_project = {
+        row["project_id"]: row for row in contributions["projects"]
+    }
+    payloads: list[dict] = []
+    for project in rows:
+        payload = projects.serialize_project(
+            db,
+            project,
+            include_money=False,
+            viewer_participant_id=pid,
+        )
+        own = own_by_project.get(project.project_id)
+        payload["month_hours"] = own["paid_hours"] if own else "0"
+        payload["month_amount_cents"] = own["amount_cents"] if own else 0
+        payload["month_share"] = own["share"] if own else "0"
+        payload["current_share_pct"] = own["current_pct"] if own else "0.0000"
+        payload["current_rub"] = own["current_rub"] if own else "0.00"
+        payloads.append(payload)
+    return {"month": month, "participant_id": pid, "projects": payloads}
+
+
+@router.get("/me/contributions", tags=["me"])
+def me_contributions_api(
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    context: web.AuthContext = Depends(company_roles("developer")),
+    db: Session = Depends(get_db),
+):
+    """Вклад разработчика за месяц: только свои проекты и суммы."""
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    participant = _developer_participant(db, context)
+    rows = (
+        projects.list_projects(
+            db, tenant_id, participant_id=participant.participant_id
+        )
+        if participant is not None
+        else []
+    )
+    month = _me_month(month, rows[0] if rows else None)
+    if participant is None:
+        return {
+            "month": month,
+            "participant_id": None,
+            "totals": _empty_contribution_totals(),
+            "projects": [],
+        }
+    return insights.participant_contributions(
+        db, tenant_id, participant.participant_id, month
+    )
+
+
+@router.get("/me/days", tags=["me"])
+def me_days_api(
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    project_id: str | None = None,
+    context: web.AuthContext = Depends(company_roles("developer")),
+    db: Session = Depends(get_db),
+):
+    """Свои дни разработчика за месяц; чужой проект — 404 без раскрытия."""
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    participant = _developer_participant(db, context)
+    project = (
+        _project_for_context(db, context, project_id, allow_member=True)
+        if project_id is not None
+        else None
+    )
+    rows = (
+        projects.list_projects(
+            db, tenant_id, participant_id=participant.participant_id
+        )
+        if participant is not None
+        else []
+    )
+    month = _me_month(month, project or (rows[0] if rows else None))
+    if participant is None:
+        return {
+            "month": month,
+            "participant_id": None,
+            "project_id": project_id,
+            "days": [],
+        }
+    return insights.participant_days(
+        db,
+        tenant_id,
+        participant.participant_id,
+        month,
+        project_id=project_id,
+    )

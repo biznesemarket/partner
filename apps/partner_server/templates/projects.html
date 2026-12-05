@@ -24,6 +24,14 @@
     <input type="search" name="q" value="{{ q }}" placeholder="Например, Альфа">
   </label>
   <label class="field">
+    <span>Месяц</span>
+    <select name="month">
+      {% for option in month_options %}
+      <option value="{{ option }}"{% if option == month %} selected{% endif %}>{{ option }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
     <span>Показ</span>
     <select name="archived">
       <option value="0"{% if not archived %} selected{% endif %}>Активные</option>
@@ -40,22 +48,22 @@
       <tr>
         <th scope="col">Название</th>
         <th scope="col">Статус</th>
-        <th scope="col">Команда</th>
+        <th scope="col" class="num">Команда</th>
         {% if money_visible %}
-        <th scope="col">Ставка</th>
-        <th scope="col">Оценка</th>
-        <th scope="col">Начислено</th>
+        <th scope="col" class="num">Ставка</th>
+        <th scope="col" class="num">Оценка</th>
         {% endif %}
-        <th scope="col">Часы</th>
-        <th scope="col">Доля</th>
+        <th scope="col" class="num">{{ 'Мои часы' if is_developer else 'Часы за месяц' }}</th>
+        <th scope="col" class="num">{{ 'Мой вклад' if is_developer else 'Начислено' }}</th>
+        <th scope="col" class="num">{{ 'Моя доля' if is_developer else 'Доля' }}</th>
         <th scope="col">Создан</th>
-        <th scope="col">Действия</th>
+        <th scope="col" class="actions">Действия</th>
       </tr>
     </thead>
     <tbody>
       {% for project in projects %}
       <tr>
-        <td><a href="/app/projects/{{ project.project_id }}">{{ project.name }}</a></td>
+        <td><a href="/app/projects/{{ project.project_id }}?month={{ month }}">{{ project.name }}</a></td>
         <td>
           {% if project.archived_at %}
           <span class="badge badge--muted">архив</span>
@@ -63,16 +71,16 @@
           <span class="badge badge--ok">активен</span>
           {% endif %}
         </td>
-        <td>{{ project.members_count }}</td>
+        <td class="num">{{ project.members_count }}</td>
         {% if money_visible %}
-        <td>{{ project.policy.rate_cents_per_hour|rub_cents }}/ч</td>
-        <td>{{ project.policy.valuation_rub|rub }}</td>
-        <td><span title="Появится в Фазе 3">—</span></td>
+        <td class="num">{{ project.policy.rate_cents_per_hour|rub_cents }}/ч</td>
+        <td class="num">{{ project.policy.valuation_rub|rub }}</td>
         {% endif %}
-        <td><span title="Появится в Фазе 3">—</span></td>
-        <td><span title="Появится в Фазе 3">—</span></td>
+        <td class="num">{{ project.metrics.paid_hours|num }}</td>
+        <td class="num">{{ project.metrics.effective_amount_cents|rub_cents }}</td>
+        <td class="num">{{ (project.current.current_pct if is_developer and project.current else (project.current.developer_pct if project.current else '0'))|pct4 }}</td>
         <td>{{ project.created_at[:10] if project.created_at else '—' }}</td>
-        <td><a class="button button--ghost" href="/app/projects/{{ project.project_id }}">Открыть</a></td>
+        <td class="actions"><a class="button button--ghost" href="/app/projects/{{ project.project_id }}?month={{ month }}">Открыть</a></td>
       </tr>
       {% endfor %}
     </tbody>

@@ -19,6 +19,7 @@
   {% endfor %}
 </section>
 
+{% if show_empty %}
 <section class="panel empty-state">
   <div>
     <h2>{{ empty_title }}</h2>
@@ -28,4 +29,5 @@
   <a class="button button--ghost" href="{{ empty_href }}">{{ empty_label }}</a>
   {% endif %}
 </section>
+{% endif %}
 {% endblock %}

@@ -7,13 +7,27 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import audit, auth, cabinet_api, models, notify, people, projects, web
+from . import (
+    audit,
+    auth,
+    cabinet_api,
+    disputes,
+    insights,
+    legal,
+    models,
+    notify,
+    people,
+    projects,
+    service,
+    web,
+)
 from .config import settings
 from .db import get_db
 
@@ -22,7 +36,7 @@ router = APIRouter()
 MANAGER_ROLES = ("company_admin", "director")
 PEOPLE_ROLES = ("company_admin", "director")
 PROJECT_PAGE_ROLES = ("company_admin", "director", "developer")
-PROJECT_TABS = ("overview", "team", "settings")
+PROJECT_TABS = ("overview", "team", "time", "money", "settings")
 INVITE_ROLES = {
     code: models.MEMBERSHIP_ROLE_LABELS[code] for code in models.MEMBERSHIP_ROLES
 }
@@ -86,6 +100,76 @@ def _tenant(context: web.AuthContext) -> models.Tenant:
             },
         )
     return context.tenant
+
+
+def _month_value(
+    month: str | None, project: models.Project | None
+) -> str:
+    """YYYY-MM; None — текущий месяц проекта, без проекта — текущий UTC."""
+    try:
+        if project is not None:
+            return insights.resolve_month(month, project)
+        if month is None:
+            return datetime.now(timezone.utc).isoformat()[:7]
+        return service.parse_month(month)
+    except service.DomainError as err:
+        raise HTTPException(
+            400, {"code": "bad_month", "detail": err.message}
+        ) from err
+
+
+def _month_options(month: str) -> list[str]:
+    """Выбранный месяц и 5 предыдущих для селектора."""
+    year, number = (int(part) for part in month.split("-"))
+    options: list[str] = []
+    for _ in range(6):
+        options.append(f"{year:04d}-{number:02d}")
+        number -= 1
+        if number == 0:
+            number = 12
+            year -= 1
+    return options
+
+
+def _zero_equity() -> dict:
+    return {
+        "current_pct": "0.0000",
+        "current_rub": "0.00",
+        "pending_pct": "0.0000",
+        "cap_unmet_pct": "0.0000",
+    }
+
+
+def _zero_contribution_totals() -> dict:
+    return {
+        "projects_count": 0,
+        "days": 0,
+        "paid_hours": "0",
+        "amount_cents": 0,
+        "amount_rub": "0",
+        "adjustments_delta_cents": 0,
+        "effective_amount_cents": 0,
+        "effective_amount_rub": "0",
+        "share": "0",
+        "share_pct": "0.0000",
+        "pending_share": "0",
+        "pending_pct": "0.0000",
+        "cap_unmet": "0",
+    }
+
+
+def _rub_cents_text(cents: int) -> str:
+    rubles = int(round(Decimal(cents) / 100))
+    return f"{rubles:,}".replace(",", " ") + " ₽"
+
+
+def _pct_text(value: str) -> str:
+    try:
+        return f"{Decimal(str(value)).quantize(Decimal('0.0001'))}".replace(
+            ".", ","
+        ) + " %"
+    except (InvalidOperation, TypeError, ValueError):
+        return "—"
 
 
 def _project_for_page(
@@ -200,12 +284,16 @@ def _project_page_context(
     project: models.Project,
     *,
     tab: str = "overview",
+    month: str | None = None,
     created: int = 0,
     saved: int = 0,
+    resolved: int = 0,
     error: str | None = None,
+    snapshot: str | None = None,
 ) -> dict:
     tenant = _tenant(context)
     money_visible = context.role in MANAGER_ROLES
+    month_value = _month_value(month, project)
     payload = _serialized_project(db, context, project)
     members = projects.list_project_members(db, project)
     available: list[people.PeopleRow] = []
@@ -219,6 +307,44 @@ def _project_page_context(
             if row.participant.status == "active"
             and row.participant.participant_id not in member_ids
         ]
+    participant_id = _viewer_participant_id(db, context)
+    # developer видит только свои дни: participant_id фильтрует выборку.
+    summary = insights.project_month(
+        db,
+        project,
+        month_value,
+        participant_id=(
+            None if money_visible else (participant_id or "")
+        ),
+    )
+    if money_visible:
+        own_equity = None
+    elif participant_id is None:
+        own_equity = _zero_equity()
+    else:
+        own_equity = insights.participant_equity(db, project, participant_id)
+    time_data = None
+    if tab == "time":
+        time_data = insights.project_time(
+            db,
+            project,
+            month_value,
+            participant_id=(
+                None if money_visible else (participant_id or "")
+            ),
+        )
+    equity_data = summary["equity"] if money_visible else None
+    snapshots_data = (
+        insights.project_snapshots(db, project)
+        if tab == "money" and money_visible
+        else []
+    )
+    equity_names = {
+        row.participant.participant_id: row.participant.display_name
+        for row in members
+    }
+    for row in summary["participants"]:
+        equity_names.setdefault(row["participant_id"], row["display_name"])
     return {
         "active_section": "projects",
         "project": payload,
@@ -230,8 +356,18 @@ def _project_page_context(
         "is_developer": context.role == "developer",
         "project_role_labels": models.PROJECT_ROLE_LABELS,
         "tab": tab,
+        "month": month_value,
+        "month_options": _month_options(month_value),
+        "summary": summary,
+        "own_equity": own_equity,
+        "equity": equity_data,
+        "equity_names": equity_names,
+        "snapshots": snapshots_data,
+        "snapshot": snapshot,
+        "time_data": time_data,
         "created": bool(created),
         "saved": bool(saved),
+        "resolved": bool(resolved),
         "error": error,
     }
 
@@ -243,9 +379,12 @@ def _render_project(
     project: models.Project,
     *,
     tab: str = "overview",
+    month: str | None = None,
     created: int = 0,
     saved: int = 0,
+    resolved: int = 0,
     error: str | None = None,
+    snapshot: str | None = None,
     status_code: int = 200,
 ):
     return web.render(
@@ -256,9 +395,12 @@ def _render_project(
             context,
             project,
             tab=tab,
+            month=month,
             created=created,
             saved=saved,
+            resolved=resolved,
             error=error,
+            snapshot=snapshot,
         ),
         status_code=status_code,
         auth_context=context,
@@ -410,6 +552,182 @@ def _to_float(value: str, *, default: float = 0.0) -> float:
     return float(parsed)
 
 
+def _dispute_status(code: str) -> int:
+    """HTTP-статус для кода `DisputeError` (страница, а не 500)."""
+    if code in (
+        "day_not_closed",
+        "no_dispute",
+        "no_project",
+        "dispute_other_project",
+        "day_other_project",
+    ):
+        return 404
+    if code in (
+        "dispute_already_open",
+        "dispute_not_open",
+        "dispute_window_expired",
+    ):
+        return 409
+    if code in ("delta_required", "bad_decision", "unknown_intervals"):
+        return 422
+    return 400
+
+
+def _snapshot_status(code: str) -> int:
+    """HTTP-статус `LegalError` для страницы денег (без 500)."""
+    if code == "bad_month":
+        return 400
+    if code == "no_days":
+        return 404
+    if code == "snapshot_conflict":
+        return 409
+    return 422
+
+
+def _resolve_day_participant(
+    db: Session,
+    context: web.AuthContext,
+    project: models.Project,
+    participant_id: str | None,
+) -> str:
+    """Кого показывает страница дня/спора; чужие ссылки не раскрываются.
+
+    Manager обязан передать participant_id активного члена команды.
+    Developer всегда видит только своего participant, query игнорируется.
+    """
+    if context.role == "developer":
+        return _viewer_participant_id(db, context) or ""
+    if not participant_id:
+        raise HTTPException(
+            404,
+            {"code": "participant_not_found", "detail": "Участник не найден"},
+        )
+    tenant = _tenant(context)
+    participant = db.scalar(
+        select(models.Participant).where(
+            models.Participant.tenant_id == tenant.tenant_id,
+            models.Participant.participant_id == participant_id,
+        )
+    )
+    if participant is None:
+        # Чужой tenant или несуществующий ID: инцидент, но ответ одинаковый.
+        audit.incident(
+            db,
+            code="cross_tenant_denied",
+            entity="participants",
+            entity_id=participant_id,
+            tenant_id=tenant.tenant_id,
+            project_id=project.project_id,
+            meta={"reason": "day_participant"},
+        )
+        raise HTTPException(
+            404,
+            {"code": "participant_not_found", "detail": "Участник не найден"},
+        )
+    if participant.status != "active" or not projects.is_project_member(
+        db, project, participant_id
+    ):
+        audit.record(
+            db,
+            actor=_actor(context),
+            entity="participants",
+            entity_id=participant_id,
+            action="access.denied",
+            tenant_id=tenant.tenant_id,
+            project_id=project.project_id,
+            meta={"reason": "not_active_project_member"},
+        )
+        raise HTTPException(
+            404,
+            {"code": "participant_not_found", "detail": "Участник не найден"},
+        )
+    return participant_id
+
+
+def _day_page_context(
+    db: Session,
+    context: web.AuthContext,
+    project: models.Project,
+    participant_id: str,
+    date_iso: str,
+    *,
+    opened: int = 0,
+    resolved: int = 0,
+    error: str | None = None,
+) -> dict:
+    participant = db.get(models.Participant, participant_id)
+    if participant is None:
+        raise HTTPException(
+            404,
+            {"code": "participant_not_found", "detail": "Участник не найден"},
+        )
+    view = insights.day_view(db, project, participant_id, date_iso)
+    day_disputes: list[models.Dispute] = []
+    rec = service.find_day_record(db, project, participant_id, date_iso)
+    if rec is not None:
+        day_disputes = list(
+            db.scalars(
+                select(models.Dispute)
+                .where(models.Dispute.day_id == rec.day_id)
+                .order_by(models.Dispute.opened_at)
+            ).all()
+        )
+    return {
+        "active_section": "projects",
+        "project": _serialized_project(db, context, project),
+        "participant": participant,
+        "participant_id": participant_id,
+        "date": date_iso,
+        "month": date_iso[:7],
+        "view": view,
+        "day": view["day"],
+        "pieces": view["pieces"],
+        "breakdown": view["breakdown"],
+        "digest": view["digest"],
+        "day_error": view["error"],
+        "disputes": day_disputes,
+        "has_open_dispute": any(
+            dispute.status == "open" for dispute in day_disputes
+        ),
+        "is_developer": context.role == "developer",
+        "can_manage": context.role in MANAGER_ROLES,
+        "opened": bool(opened),
+        "resolved": bool(resolved),
+        "error": error,
+    }
+
+
+def _render_day(
+    request: Request,
+    db: Session,
+    context: web.AuthContext,
+    project: models.Project,
+    participant_id: str,
+    date_iso: str,
+    *,
+    opened: int = 0,
+    resolved: int = 0,
+    error: str | None = None,
+    status_code: int = 200,
+):
+    return web.render(
+        request,
+        "day.html",
+        _day_page_context(
+            db,
+            context,
+            project,
+            participant_id,
+            date_iso,
+            opened=opened,
+            resolved=resolved,
+            error=error,
+        ),
+        status_code=status_code,
+        auth_context=context,
+    )
+
+
 def _overview_for_superadmin(db: Session) -> dict:
     tenants = db.scalar(select(func.count()).select_from(models.Tenant)) or 0
     users = db.scalar(select(func.count()).select_from(models.User)) or 0
@@ -452,13 +770,14 @@ def _overview_for_superadmin(db: Session) -> dict:
         ),
         "empty_href": "/app/companies",
         "empty_label": "Компании",
+        "show_empty": True,
     }
 
 
 def _overview_for_company(db: Session, context: web.AuthContext) -> dict:
     assert context.tenant is not None
     tenant_id = context.tenant.tenant_id
-    projects = (
+    project_count = (
         db.scalar(
             select(func.count())
             .select_from(models.Project)
@@ -466,7 +785,7 @@ def _overview_for_company(db: Session, context: web.AuthContext) -> dict:
         )
         or 0
     )
-    people = (
+    people_count = (
         db.scalar(
             select(func.count())
             .select_from(models.Participant)
@@ -486,34 +805,79 @@ def _overview_for_company(db: Session, context: web.AuthContext) -> dict:
         or 0
     )
     role = context.role
+    show_empty = True
     if role in ("company_admin", "director"):
         stats = [
-            {"label": "Проекты", "value": projects, "hint": "в компании"},
-            {"label": "Люди", "value": people, "hint": "участники"},
+            {"label": "Проекты", "value": project_count, "hint": "в компании"},
+            {"label": "Люди", "value": people_count, "hint": "участники"},
             {"label": "Доступы", "value": members, "hint": "активные роли"},
             {"label": "Роль", "value": context.role_label, "hint": ""},
         ]
         empty = {
             "title": "Начните с проектов",
             "text": (
-                "Проекты, команда и деньги появятся здесь после Фазы 2. "
-                "Сейчас кабинет проверяет вход, роли и изоляцию компаний."
+                "Проекты, команда, время и деньги доступны в разделах проекта. "
+                "Начните с создания проекта или приглашения людей."
             ),
             "href": "/app/projects",
             "label": "Проекты",
         }
     elif role == "developer":
+        participant = people.participant_for_user(
+            db, tenant_id, context.user.user_id
+        )
+        member_projects = (
+            projects.list_projects(
+                db,
+                tenant_id,
+                include_archived=False,
+                participant_id=participant.participant_id,
+            )
+            if participant is not None
+            else []
+        )
+        month_value = _month_value(
+            None, member_projects[0] if member_projects else None
+        )
+        if participant is None:
+            contrib_totals = _zero_contribution_totals()
+        else:
+            contrib_totals = insights.participant_contributions(
+                db,
+                tenant_id,
+                participant.participant_id,
+                month_value,
+            )["totals"]
         stats = [
-            {"label": "Мои проекты", "value": 0, "hint": "после Фазы 3"},
-            {"label": "Мои дни", "value": 0, "hint": "в этом месяце"},
-            {"label": "Мой вклад", "value": "0 ₽", "hint": "начислено"},
-            {"label": "Роль", "value": context.role_label, "hint": ""},
+            {
+                "label": "Мои проекты",
+                "value": contrib_totals["projects_count"],
+                "hint": "в команде",
+            },
+            {
+                "label": "Мои дни",
+                "value": contrib_totals["days"],
+                "hint": "в этом месяце",
+            },
+            {
+                "label": "Мой вклад",
+                "value": _rub_cents_text(
+                    contrib_totals["effective_amount_cents"]
+                ),
+                "hint": "с корректировками",
+            },
+            {
+                "label": "Pending",
+                "value": _pct_text(contrib_totals["pending_pct"]),
+                "hint": "ожидает решения",
+            },
         ]
+        show_empty = contrib_totals["projects_count"] == 0
         empty = {
             "title": "Мои проекты появятся здесь",
             "text": (
-                "Вклад в рублях и процентах, дни и документы будут "
-                "доступны после подключения проекта в следующих фазах."
+                "Пока нет проектов и закрытых дней. Когда директор добавит "
+                "вас в команду, здесь появятся часы, вклад и доля."
             ),
             "href": "/app/projects",
             "label": "Мои проекты",
@@ -567,6 +931,7 @@ def _overview_for_company(db: Session, context: web.AuthContext) -> dict:
         "empty_text": empty["text"],
         "empty_href": empty["href"],
         "empty_label": empty["label"],
+        "show_empty": show_empty,
     }
 
 
@@ -600,14 +965,19 @@ def projects_page(
     request: Request,
     archived: int = 0,
     q: str = "",
+    month: str | None = None,
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
 ):
     _page_roles(db, context, *PROJECT_PAGE_ROLES)
     tenant = _tenant(context)
+    viewer_participant_id: str | None = None
     if context.role == "developer":
         participant = people.participant_for_user(
             db, tenant.tenant_id, context.user.user_id
+        )
+        viewer_participant_id = (
+            participant.participant_id if participant is not None else None
         )
         if participant is None:
             rows = []
@@ -630,18 +1000,41 @@ def projects_page(
         rows = [
             project for project in rows if project.archived_at is not None
         ]
+    month_value = _month_value(month, rows[0] if rows else None)
+    money_visible = context.role in MANAGER_ROLES
+    items = []
+    for project in rows:
+        summary = insights.project_month(
+            db,
+            project,
+            month_value,
+            participant_id=(
+                None if money_visible else viewer_participant_id
+            ),
+        )
+        payload = _serialized_project(db, context, project)
+        payload["metrics"] = summary["totals"]
+        if money_visible:
+            payload["current"] = summary["equity"]
+        elif viewer_participant_id is None:
+            payload["current"] = _zero_equity()
+        else:
+            payload["current"] = insights.participant_equity(
+                db, project, viewer_participant_id
+            )
+        items.append(payload)
     return web.render(
         request,
         "projects.html",
         {
             "active_section": "projects",
-            "projects": [
-                _serialized_project(db, context, project) for project in rows
-            ],
+            "projects": items,
             "archived": int(bool(archived)),
             "q": q,
-            "can_manage": context.role in MANAGER_ROLES,
-            "money_visible": context.role in MANAGER_ROLES,
+            "month": month_value,
+            "month_options": _month_options(month_value),
+            "can_manage": money_visible,
+            "money_visible": money_visible,
             "is_developer": context.role == "developer",
         },
         auth_context=context,
@@ -732,8 +1125,11 @@ def project_page(
     project_id: str,
     request: Request,
     tab: str = "overview",
+    month: str | None = None,
     created: int = 0,
     saved: int = 0,
+    resolved: int = 0,
+    snapshot: str | None = None,
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
 ):
@@ -741,11 +1137,13 @@ def project_page(
     project = _project_for_page(
         db, context, project_id, allow_member=True
     )
+    month_value = _month_value(month, project)
     if tab not in PROJECT_TABS:
         tab = "overview"
-    if context.role == "developer" and tab == "settings":
+    if context.role == "developer" and tab in ("settings", "money"):
         return RedirectResponse(
-            f"/app/projects/{project_id}?tab=overview", status_code=303
+            f"/app/projects/{project_id}?tab=overview&month={month_value}",
+            status_code=303,
         )
     return _render_project(
         request,
@@ -753,8 +1151,201 @@ def project_page(
         context,
         project,
         tab=tab,
+        month=month_value,
         created=created,
         saved=saved,
+        resolved=resolved,
+        snapshot=snapshot,
+    )
+
+
+@router.post(
+    "/app/projects/{project_id}/snapshots", include_in_schema=False
+)
+def snapshot_create(
+    project_id: str,
+    request: Request,
+    month: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *MANAGER_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    project = _project_for_page(db, context, project_id)
+    try:
+        result = legal.build_month_snapshot(
+            db, project, month, actor=_actor(context)
+        )
+    except legal.LegalError as err:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="money",
+            month=None if err.code == "bad_month" else month,
+            error=err.message,
+            status_code=_snapshot_status(err.code),
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="snapshots",
+        entity_id=result["snapshot_id"],
+        action=f"snapshot.{result['status']}",
+        new_value={
+            "month": result["month"],
+            "sha256": result["sha256"],
+            "git_ref": result.get("git_ref"),
+        },
+        tenant_id=project.tenant_id,
+        project_id=project.project_id,
+    )
+    return RedirectResponse(
+        f"/app/projects/{project_id}?tab=money&month={result['month']}"
+        f"&snapshot={result['status']}",
+        status_code=303,
+    )
+
+
+@router.get(
+    "/app/projects/{project_id}/days/{date}", include_in_schema=False
+)
+def day_page(
+    project_id: str,
+    date: str,
+    request: Request,
+    participant_id: str | None = None,
+    opened: int = 0,
+    resolved: int = 0,
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *PROJECT_PAGE_ROLES)
+    project = _project_for_page(
+        db, context, project_id, allow_member=True
+    )
+    target = _resolve_day_participant(db, context, project, participant_id)
+    try:
+        service.parse_date(date)
+    except service.DomainError as err:
+        raise HTTPException(
+            400, {"code": err.code, "detail": err.message}
+        ) from err
+    return _render_day(
+        request,
+        db,
+        context,
+        project,
+        target,
+        date,
+        opened=opened,
+        resolved=resolved,
+    )
+
+
+@router.post(
+    "/app/projects/{project_id}/days/{date}/disputes",
+    include_in_schema=False,
+)
+def open_dispute_route(
+    project_id: str,
+    date: str,
+    request: Request,
+    reason: str = Form(default=""),
+    participant_id: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *PROJECT_PAGE_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    project = _project_for_page(
+        db, context, project_id, allow_member=True
+    )
+    target = _resolve_day_participant(
+        db, context, project, participant_id or None
+    )
+    try:
+        service.parse_date(date)
+    except service.DomainError as err:
+        raise HTTPException(
+            400, {"code": err.code, "detail": err.message}
+        ) from err
+    try:
+        disputes.open_dispute(
+            db,
+            project,
+            target,
+            date,
+            opened_by=_actor(context),
+            reason=reason,
+        )
+    except disputes.DisputeError as err:
+        return _render_day(
+            request,
+            db,
+            context,
+            project,
+            target,
+            date,
+            error=err.message,
+            status_code=_dispute_status(err.code),
+        )
+    params = {"opened": 1}
+    if context.role in MANAGER_ROLES:
+        params["participant_id"] = target
+    return RedirectResponse(
+        f"/app/projects/{project_id}/days/{date}?{urlencode(params)}",
+        status_code=303,
+    )
+
+
+@router.post(
+    "/app/projects/{project_id}/disputes/{dispute_id}/resolve",
+    include_in_schema=False,
+)
+def resolve_dispute_route(
+    project_id: str,
+    dispute_id: str,
+    request: Request,
+    decision: str = Form(default=""),
+    delta_rub: str = Form(default=""),
+    resolution: str = Form(default=""),
+    month: str | None = Form(default=None),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *MANAGER_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    project = _project_for_page(db, context, project_id)
+    month_value = _month_value(month, project)
+    try:
+        disputes.resolve_dispute(
+            db,
+            dispute_id,
+            decided_by=_actor(context),
+            decision=decision,
+            delta_cents=_to_int(delta_rub, scale=100),
+            resolution=resolution or None,
+            project=project,
+        )
+    except disputes.DisputeError as err:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="time",
+            month=month_value,
+            error=err.message,
+            status_code=_dispute_status(err.code),
+        )
+    return RedirectResponse(
+        f"/app/projects/{project_id}?tab=time&month={month_value}&resolved=1",
+        status_code=303,
     )
 
 
@@ -766,6 +1357,7 @@ def project_update(
     description: str = Form(default=""),
     repo: str = Form(default=""),
     forge: str | None = Form(default=None),
+    month: str | None = Form(default=None),
     csrf_token: str = Form(default=""),
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
@@ -790,12 +1382,15 @@ def project_update(
             context,
             project,
             tab="settings",
+            month=month,
             error=err.message,
             status_code=err.status,
         )
     db.commit()
+    suffix = f"&month={month}" if month else ""
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=settings&saved=1", status_code=303
+        f"/app/projects/{project_id}?tab=settings&saved=1{suffix}",
+        status_code=303,
     )
 
 
@@ -803,6 +1398,7 @@ def project_update(
 def project_archive(
     project_id: str,
     request: Request,
+    month: str | None = Form(default=None),
     csrf_token: str = Form(default=""),
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
@@ -819,6 +1415,7 @@ def project_archive(
             db,
             context,
             project,
+            month=month,
             error=err.message,
             status_code=err.status,
         )
@@ -833,6 +1430,7 @@ def project_member_add(
     request: Request,
     participant_id: str = Form(default=""),
     role: str = Form(default="developer"),
+    month: str | None = Form(default=None),
     csrf_token: str = Form(default=""),
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
@@ -860,11 +1458,13 @@ def project_member_add(
             context,
             project,
             tab="team",
+            month=month,
             error=err.message,
             status_code=err.status,
         )
+    suffix = f"&month={month}" if month else ""
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=team", status_code=303
+        f"/app/projects/{project_id}?tab=team{suffix}", status_code=303
     )
 
 
@@ -877,6 +1477,7 @@ def project_member_update(
     participant_id: str,
     request: Request,
     role: str = Form(default="developer"),
+    month: str | None = Form(default=None),
     csrf_token: str = Form(default=""),
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
@@ -900,11 +1501,13 @@ def project_member_update(
             context,
             project,
             tab="team",
+            month=month,
             error=err.message,
             status_code=err.status,
         )
+    suffix = f"&month={month}" if month else ""
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=team", status_code=303
+        f"/app/projects/{project_id}?tab=team{suffix}", status_code=303
     )
 
 
@@ -916,6 +1519,7 @@ def project_member_remove(
     project_id: str,
     participant_id: str,
     request: Request,
+    month: str | None = Form(default=None),
     csrf_token: str = Form(default=""),
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
@@ -938,11 +1542,13 @@ def project_member_remove(
             context,
             project,
             tab="team",
+            month=month,
             error=err.message,
             status_code=err.status,
         )
+    suffix = f"&month={month}" if month else ""
     return RedirectResponse(
-        f"/app/projects/{project_id}?tab=team", status_code=303
+        f"/app/projects/{project_id}?tab=team{suffix}", status_code=303
     )
 
 
@@ -1057,6 +1663,118 @@ def people_invite(
         context,
         invite_result=invite_result,
         values=_people_values(),
+    )
+
+
+@router.get("/app/contributions", include_in_schema=False)
+def contributions_page(
+    request: Request,
+    month: str | None = None,
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, "developer")
+    tenant = _tenant(context)
+    participant = people.participant_for_user(
+        db, tenant.tenant_id, context.user.user_id
+    )
+    member_projects = (
+        projects.list_projects(
+            db,
+            tenant.tenant_id,
+            include_archived=False,
+            participant_id=participant.participant_id,
+        )
+        if participant is not None
+        else []
+    )
+    month_value = _month_value(
+        month, member_projects[0] if member_projects else None
+    )
+    if participant is None:
+        totals = _zero_contribution_totals()
+        project_rows: list[dict] = []
+    else:
+        data = insights.participant_contributions(
+            db,
+            tenant.tenant_id,
+            participant.participant_id,
+            month_value,
+        )
+        totals = data["totals"]
+        project_rows = data["projects"]
+    return web.render(
+        request,
+        "contributions.html",
+        {
+            "active_section": "contributions",
+            "month": month_value,
+            "month_options": _month_options(month_value),
+            "totals": totals,
+            "projects": project_rows,
+        },
+        auth_context=context,
+    )
+
+
+@router.get("/app/days", include_in_schema=False)
+def days_page(
+    request: Request,
+    month: str | None = None,
+    project_id: str | None = None,
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, "developer")
+    tenant = _tenant(context)
+    project = None
+    if project_id:
+        project = _project_for_page(
+            db, context, project_id, allow_member=True
+        )
+    participant = people.participant_for_user(
+        db, tenant.tenant_id, context.user.user_id
+    )
+    member_projects = (
+        projects.list_projects(
+            db,
+            tenant.tenant_id,
+            include_archived=False,
+            participant_id=participant.participant_id,
+        )
+        if participant is not None
+        else []
+    )
+    month_project = (
+        project
+        if project is not None
+        else (member_projects[0] if member_projects else None)
+    )
+    month_value = _month_value(month, month_project)
+    day_rows: list[dict] = []
+    if participant is not None:
+        day_rows = insights.participant_days(
+            db,
+            tenant.tenant_id,
+            participant.participant_id,
+            month_value,
+            project_id=project.project_id if project is not None else None,
+        )["days"]
+    return web.render(
+        request,
+        "days.html",
+        {
+            "active_section": "days",
+            "month": month_value,
+            "month_options": _month_options(month_value),
+            "projects_filter": member_projects,
+            "project_id": project.project_id if project is not None else "",
+            "participant_id": (
+                participant.participant_id if participant is not None else None
+            ),
+            "days": day_rows,
+        },
+        auth_context=context,
     )
 
 
