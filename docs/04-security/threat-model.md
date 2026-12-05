@@ -99,12 +99,15 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
   инцидент), с `Content-Type: application/pdf`,
   `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`; файлы лежат
   вне `static` и не раздаются статикой.
-- Договоры: жизненный цикл `sent → viewed → signed|declined|expired`
-  проверяется серверно; терминальные статусы неизменяемы, история
+- Договоры: жизненный цикл `sent → viewed → signed|declined|expired`,
+  а также прямая подпись/отказ/истечение из `sent`, проверяется серверно;
+  терминальные статусы неизменяемы, история
   `contract_events` append-only, все действия и отказы — в аудите.
   Побочный эффект просмотра: скачивание черновика разработчиком в статусе
-  `sent` переводит договор в `viewed` (событие + аудит); повторный
-  просмотр — no-op, в других статусах — 409.
+  `sent` переводит договор в `viewed` (событие + аудит); вне `sent`
+  побочный эффект — no-op, файл отдается без смены статуса. Сам
+  `mark_viewed` вернул бы 409 вне `sent`/`viewed`, но файловые маршруты
+  вызывают его только для `sent`.
 - Аудит (M5.4): append-only журнал audit_logs — кто, когда, старое/новое
   значение; инциденты (replay, duplicate_seq, cross_tenant_denied,
   rate_backdated) пишутся тем же механизмом; просмотр — GET /v1/audit.
@@ -127,7 +130,7 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
 | Последний директор проекта | 409 `last_director` | ★ test_project_members_and_last_director_guard |
 | Вывод имени проекта | HTML экранируется | ★ test_project_name_is_escaped |
 | Подписанный PDF: не-PDF/oversized | 422/413, файл не сохранен | ★ тесты договоров (Фаза 4) |
-| Чужой договор/файл | 404 + аудит (не 403) | ★ test_contracts_owner_only / tenant isolation |
+| Чужой договор/файл | 404 + аудит (не 403) | ★ test_contract_api_tenant_isolation, test_developer_declines_and_cannot_touch_foreign |
 | Терминальный/повторно подписанный договор | 409, повтор не меняет файл | ★ тесты state machine |
 
 ## 6. Остаточные риски (приняты)

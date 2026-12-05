@@ -147,11 +147,15 @@
 Статусы и переходы:
 
 ```text
-draft ──send──▶ sent ──view──▶ viewed ──signed──▶ signed
-                 │  │                ├──decline──▶ declined
-                 │  └──decline───────┘
-                 ├──expire──▶ expired
-                 └──resend──▶ sent  (событие resent)
+draft ──send──▶ sent ──view──▶ viewed
+                 │  │             │
+                 │  │             ├──signed──▶ signed
+                 │  │             ├──decline─▶ declined
+                 │  │             └──expire──▶ expired
+                 │  ├──signed─────▶ signed
+                 │  ├──decline────▶ declined
+                 │  ├──expire─────▶ expired
+                 │  └──resend─────▶ sent  (событие resent)
 ```
 
 - `draft` — создан черновик и PDF по утвержденному шаблону.

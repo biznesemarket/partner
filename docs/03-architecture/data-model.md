@@ -262,7 +262,7 @@ decline_reason, created_by, created_at, updated_at
 | /v1/projects/{id}/archive | POST | архивация проекта (идемпотентно) |
 | /v1/projects/{id}/members, /v1/projects/{id}/members/{ref} | GET/POST/PATCH/DELETE | команда проекта: список, добавление, смена роли, soft-remove |
 | /v1/people, /v1/people/invite | GET/POST | люди компании, карточка без аккаунта, приглашение |
-| /v1/contracts, /v1/contracts/{id} | GET/POST | реестр договоров с фильтрами и создание черновика (cookie+CSRF) |
+| /v1/contracts | GET/POST | реестр договоров с фильтрами и создание черновика (cookie+CSRF); детальная карточка — HTML `/app/contracts/{contract_id}` |
 | /v1/contracts/{id}/send, /v1/contracts/{id}/remind | POST | отправка/повторная отправка и напоминание |
 | /v1/contracts/{id}/signed, /v1/contracts/{id}/file | POST/GET | загрузка подписанного PDF и выдача PDF черновика/подписанного |
 | /v1/me/documents, /v1/me/documents/{id}/file | GET | свои договоры разработчика и скачивание PDF (просмотр → viewed) |
