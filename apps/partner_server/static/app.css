@@ -615,6 +615,57 @@ a {
   color: #7a5a00;
 }
 
+.badge--info {
+  background: #e4eefb;
+  border: 1px solid #b9cfec;
+  color: #1f4f82;
+}
+
+.timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.timeline__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding-left: 4px;
+}
+
+.timeline__item code {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.status-dot {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.file-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
 .day-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));

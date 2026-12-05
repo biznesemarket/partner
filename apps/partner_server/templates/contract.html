@@ -1,0 +1,106 @@
+{% extends "shell.html" %}
+{% block title %}{{ contract.participant_name }} — договор — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">Договор · {{ contract.project_name }}</p>
+    <h1>
+      {{ contract.participant_name }}
+      <span class="badge{% if contract.status == 'draft' %} badge--muted{% elif contract.status == 'sent' %} badge--info{% elif contract.status == 'viewed' %} badge--warn{% elif contract.status == 'signed' %} badge--ok{% elif contract.status == 'declined' %} badge--danger{% else %} badge--muted{% endif %}">{{ contract.status_label }}</span>
+    </h1>
+    <p class="muted">{{ contract.kind_label }} · {{ contract.project_id }}</p>
+  </div>
+  <div class="toolbar">
+    <a class="button button--ghost" href="{{ back_url }}">К реестру</a>
+    {% if is_owner_developer %}
+    <a class="button button--ghost" href="/app/documents">Мои документы</a>
+    {% endif %}
+    {% if can_manage_contract %}
+    {% if contract.status in ('draft', 'sent') %}
+    <form method="post" action="/app/contracts/{{ contract.contract_id }}/send">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="button" type="submit">{% if contract.status == 'sent' %}Отправить снова{% else %}Отправить{% endif %}</button>
+    </form>
+    {% endif %}
+    {% if contract.status in ('sent', 'viewed') %}
+    <form method="post" action="/app/contracts/{{ contract.contract_id }}/remind">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="button button--ghost" type="submit">Напомнить</button>
+    </form>
+    <form method="post" action="/app/contracts/{{ contract.contract_id }}/signed" enctype="multipart/form-data">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="file" name="file" accept="application/pdf" aria-label="Подписанный PDF">
+      <button class="button button--ghost" type="submit">Загрузить подписанный</button>
+    </form>
+    {% endif %}
+    {% endif %}
+  </div>
+</header>
+
+{% if saved %}<div class="alert alert--ok" role="status">Сохранено.</div>{% endif %}
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+<section class="panel">
+  <h2>Реквизиты</h2>
+  <dl class="wizard__summary project-summary">
+    <div><dt>Проект</dt><dd>{{ contract.project_name }}</dd></div>
+    <div><dt>Участник</dt><dd>{{ contract.participant_name }}</dd></div>
+    <div><dt>Вид</dt><dd>{{ contract.kind_label }}</dd></div>
+    <div><dt>Получатель</dt><dd>{{ contract.recipient or '—' }}</dd></div>
+    <div><dt>Создан</dt><dd>{{ contract.created_at[:10] if contract.created_at else '—' }}</dd></div>
+    <div><dt>Отправлен</dt><dd>{{ contract.sent_at[:10] if contract.sent_at else '—' }}</dd></div>
+    <div><dt>Просмотрен</dt><dd>{{ contract.viewed_at[:10] if contract.viewed_at else '—' }}</dd></div>
+    <div><dt>Подписан</dt><dd>{{ contract.signed_at[:10] if contract.signed_at else '—' }}</dd></div>
+    <div><dt>Напоминание</dt><dd>{{ contract.reminder_at[:10] if contract.reminder_at else '—' }}</dd></div>
+    <div><dt>Действует до</dt><dd>{{ contract.expires_at[:10] if contract.expires_at else '—' }}</dd></div>
+    <div><dt>Версия шаблона</dt><dd>{{ contract.template_version }}</dd></div>
+    <div><dt>Создал</dt><dd>{{ contract.created_by }}</dd></div>
+  </dl>
+</section>
+
+<section class="panel">
+  <h2>Файлы</h2>
+  <div class="file-row">
+    <div>
+      <strong>Черновик</strong>
+      <div class="muted">PDF по утверждённому шаблону</div>
+    </div>
+    {% if draft_available %}
+    <a class="button button--ghost" href="/app/contracts/{{ contract.contract_id }}/file?variant=draft">Скачать PDF</a>
+    {% else %}
+    <span class="muted">Файл недоступен</span>
+    {% endif %}
+  </div>
+  <div class="file-row">
+    <div>
+      <strong>Подписанный</strong>
+      <div class="muted">Загруженная подписанная копия</div>
+    </div>
+    {% if signed_available %}
+    <a class="button button--ghost" href="/app/contracts/{{ contract.contract_id }}/file?variant=signed">Скачать PDF</a>
+    {% else %}
+    <span class="muted">Файл не загружен</span>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel">
+  <h2>История</h2>
+  {% if events %}
+  <ul class="timeline">
+    {% for event in events %}
+    <li class="timeline__item">
+      <span class="status-dot" aria-hidden="true"></span>
+      <div>
+        <strong>{{ event.type_label }}</strong>
+        <code>{{ event.type }}</code>
+        <div class="muted">{{ event.actor }} · {{ event.created_at }}</div>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Событий пока нет.</p>
+  {% endif %}
+</section>
+{% endblock %}

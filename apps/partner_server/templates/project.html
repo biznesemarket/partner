@@ -35,6 +35,7 @@
 {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
 
 <nav class="tabs" aria-label="Разделы проекта">
+  {% if not contracts_only %}
   <a class="tab{% if tab == 'overview' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=overview&month={{ month }}"{% if tab == 'overview' %} aria-current="page"{% endif %}>Обзор</a>
   <a class="tab{% if tab == 'team' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=team&month={{ month }}"{% if tab == 'team' %} aria-current="page"{% endif %}>Команда</a>
   <a class="tab{% if tab == 'time' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=time&month={{ month }}"{% if tab == 'time' %} aria-current="page"{% endif %}>Время и флаги</a>
@@ -42,7 +43,10 @@
   <a class="tab{% if tab == 'money' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=money&month={{ month }}"{% if tab == 'money' %} aria-current="page"{% endif %}>Деньги</a>
   <a class="tab{% if tab == 'settings' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=settings&month={{ month }}"{% if tab == 'settings' %} aria-current="page"{% endif %}>Настройки</a>
   {% endif %}
-  <span class="tab" aria-disabled="true" title="следующая фаза">Договоры</span>
+  {% endif %}
+  {% if contracts_visible %}
+  <a class="tab{% if tab == 'contracts' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=contracts&month={{ month }}"{% if tab == 'contracts' %} aria-current="page"{% endif %}>Договоры</a>
+  {% endif %}
   <span class="tab" aria-disabled="true" title="следующая фаза">Бухгалтерия</span>
 </nav>
 
@@ -69,5 +73,7 @@
 {% include "project/money.html" %}
 {% elif tab == 'settings' and can_manage %}
 {% include "project/settings.html" %}
+{% elif tab == 'contracts' and contracts_visible %}
+{% include "project/contracts.html" %}
 {% endif %}
 {% endblock %}

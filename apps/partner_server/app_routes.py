@@ -9,8 +9,17 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+)
+from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -18,6 +27,7 @@ from . import (
     audit,
     auth,
     cabinet_api,
+    contracts,
     disputes,
     insights,
     legal,
@@ -35,8 +45,20 @@ router = APIRouter()
 
 MANAGER_ROLES = ("company_admin", "director")
 PEOPLE_ROLES = ("company_admin", "director")
-PROJECT_PAGE_ROLES = ("company_admin", "director", "developer")
-PROJECT_TABS = ("overview", "team", "time", "money", "settings")
+CONTRACT_ROLES = ("company_admin", "director", "lawyer")
+PROJECT_PAGE_ROLES = ("company_admin", "director", "developer", "lawyer")
+PROJECT_MEMBER_ROLES = ("company_admin", "director", "developer")
+PROJECT_TABS = ("overview", "team", "time", "money", "contracts", "settings")
+CONTRACT_EVENT_LABELS = {
+    "created": "Создан",
+    "sent": "Отправлен",
+    "resent": "Отправлен повторно",
+    "reminded": "Напоминание",
+    "viewed": "Просмотрен",
+    "signed": "Подписан",
+    "declined": "Отклонён",
+    "expired": "Истёк",
+}
 INVITE_ROLES = {
     code: models.MEMBERSHIP_ROLE_LABELS[code] for code in models.MEMBERSHIP_ROLES
 }
@@ -222,6 +244,77 @@ def _project_for_page(
     return project
 
 
+def _contract_for_page(
+    db: Session,
+    context: web.AuthContext,
+    contract_id: str,
+    *,
+    owner_only: bool = False,
+) -> models.Contract:
+    """Договор компании или договор владельца-разработчика; иначе 404/403."""
+    tenant = _tenant(context)
+    contract = db.get(models.Contract, contract_id)
+    if contract is None:
+        raise HTTPException(
+            404, {"code": "contract_not_found", "detail": "Договор не найден"}
+        )
+    if contract.tenant_id != tenant.tenant_id:
+        audit.incident(
+            db,
+            code="cross_tenant_denied",
+            entity="contracts",
+            entity_id=contract_id,
+            meta={
+                "tenant": tenant.tenant_id,
+                "contract_tenant": contract.tenant_id,
+            },
+            tenant_id=tenant.tenant_id,
+            project_id=contract.project_id,
+        )
+        raise HTTPException(
+            404, {"code": "contract_not_found", "detail": "Договор не найден"}
+        )
+    participant = db.get(models.Participant, contract.participant_id)
+    owned = (
+        participant is not None
+        and participant.user_id == context.user.user_id
+    )
+    if owner_only:
+        if not owned:
+            audit.record(
+                db,
+                actor=_actor(context),
+                entity="contracts",
+                entity_id=contract_id,
+                action="access.denied",
+                tenant_id=tenant.tenant_id,
+                project_id=contract.project_id,
+                meta={"reason": "contract_not_owned"},
+            )
+            raise HTTPException(
+                404,
+                {"code": "contract_not_found", "detail": "Договор не найден"},
+            )
+        return contract
+    if context.role in CONTRACT_ROLES:
+        return contract
+    if context.role == "developer" and owned:
+        return contract
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract_id,
+        action="access.denied",
+        tenant_id=tenant.tenant_id,
+        project_id=contract.project_id,
+        meta={"reason": "contract_access_denied", "role": context.role},
+    )
+    raise HTTPException(
+        404, {"code": "contract_not_found", "detail": "Договор не найден"}
+    )
+
+
 def _participant_in_tenant(
     db: Session, tenant_id: str, participant_id: str
 ) -> bool:
@@ -290,9 +383,13 @@ def _project_page_context(
     resolved: int = 0,
     error: str | None = None,
     snapshot: str | None = None,
+    contract_status: str | None = None,
+    contract_participant: str | None = None,
 ) -> dict:
     tenant = _tenant(context)
     money_visible = context.role in MANAGER_ROLES
+    contracts_visible = context.role in CONTRACT_ROLES
+    contracts_only = context.role == "lawyer"
     month_value = _month_value(month, project)
     payload = _serialized_project(db, context, project)
     members = projects.list_project_members(db, project)
@@ -307,25 +404,18 @@ def _project_page_context(
             if row.participant.status == "active"
             and row.participant.participant_id not in member_ids
         ]
-    participant_id = _viewer_participant_id(db, context)
-    # developer видит только свои дни: participant_id фильтрует выборку.
-    summary = insights.project_month(
-        db,
-        project,
-        month_value,
-        participant_id=(
-            None if money_visible else (participant_id or "")
-        ),
-    )
-    if money_visible:
+    if contracts_only:
+        # Юрист не должен видеть метрики проекта даже в контексте шаблона.
+        summary = None
         own_equity = None
-    elif participant_id is None:
-        own_equity = _zero_equity()
+        time_data = None
+        equity_data = None
+        snapshots_data: list[dict] = []
+        equity_names: dict[str, str] = {}
     else:
-        own_equity = insights.participant_equity(db, project, participant_id)
-    time_data = None
-    if tab == "time":
-        time_data = insights.project_time(
+        participant_id = _viewer_participant_id(db, context)
+        # developer видит только свои дни: participant_id фильтрует выборку.
+        summary = insights.project_month(
             db,
             project,
             month_value,
@@ -333,18 +423,50 @@ def _project_page_context(
                 None if money_visible else (participant_id or "")
             ),
         )
-    equity_data = summary["equity"] if money_visible else None
-    snapshots_data = (
-        insights.project_snapshots(db, project)
-        if tab == "money" and money_visible
-        else []
-    )
-    equity_names = {
-        row.participant.participant_id: row.participant.display_name
-        for row in members
-    }
-    for row in summary["participants"]:
-        equity_names.setdefault(row["participant_id"], row["display_name"])
+        if money_visible:
+            own_equity = None
+        elif participant_id is None:
+            own_equity = _zero_equity()
+        else:
+            own_equity = insights.participant_equity(
+                db, project, participant_id
+            )
+        time_data = None
+        if tab == "time":
+            time_data = insights.project_time(
+                db,
+                project,
+                month_value,
+                participant_id=(
+                    None if money_visible else (participant_id or "")
+                ),
+            )
+        equity_data = summary["equity"] if money_visible else None
+        snapshots_data = (
+            insights.project_snapshots(db, project)
+            if tab == "money" and money_visible
+            else []
+        )
+        equity_names = {
+            row.participant.participant_id: row.participant.display_name
+            for row in members
+        }
+        for row in summary["participants"]:
+            equity_names.setdefault(
+                row["participant_id"], row["display_name"]
+            )
+    contract_rows: list[dict] = []
+    if tab == "contracts" and contracts_visible:
+        if contract_status not in contracts.STATUS_LABELS:
+            contract_status = None
+        rows = contracts.list_contracts(
+            db,
+            tenant_id=tenant.tenant_id,
+            project_id=project.project_id,
+            status=contract_status or None,
+            participant_id=contract_participant or None,
+        )
+        contract_rows = [contracts.serialize(db, row) for row in rows]
     return {
         "active_section": "projects",
         "project": payload,
@@ -353,6 +475,13 @@ def _project_page_context(
         "participants_available": available,
         "can_manage": money_visible,
         "money_visible": money_visible,
+        "contracts_visible": contracts_visible,
+        "contracts_only": contracts_only,
+        "contracts_rows": contract_rows,
+        "contracts_statuses": contracts.STATUS_LABELS,
+        "contracts_kinds": contracts.KIND_LABELS,
+        "contract_status": contract_status,
+        "contract_participant": contract_participant,
         "is_developer": context.role == "developer",
         "project_role_labels": models.PROJECT_ROLE_LABELS,
         "tab": tab,
@@ -385,6 +514,8 @@ def _render_project(
     resolved: int = 0,
     error: str | None = None,
     snapshot: str | None = None,
+    contract_status: str | None = None,
+    contract_participant: str | None = None,
     status_code: int = 200,
 ):
     return web.render(
@@ -401,7 +532,87 @@ def _render_project(
             resolved=resolved,
             error=error,
             snapshot=snapshot,
+            contract_status=contract_status,
+            contract_participant=contract_participant,
         ),
+        status_code=status_code,
+        auth_context=context,
+    )
+
+
+def _contract_events(
+    db: Session, contract: models.Contract
+) -> list[models.ContractEvent]:
+    return list(
+        db.scalars(
+            select(models.ContractEvent)
+            .where(models.ContractEvent.contract_id == contract.contract_id)
+            .order_by(
+                models.ContractEvent.created_at,
+                models.ContractEvent.event_id,
+            )
+        ).all()
+    )
+
+
+def _contract_file_available(
+    db: Session, contract: models.Contract, variant: str
+) -> bool:
+    try:
+        if variant == "signed":
+            contracts.signed_path(contract)
+        else:
+            contracts.draft_path(
+                contract, contracts.draft_document(db, contract)
+            )
+    except contracts.ContractError:
+        return False
+    return True
+
+
+def _render_contract(
+    request: Request,
+    db: Session,
+    context: web.AuthContext,
+    contract: models.Contract,
+    *,
+    saved: int = 0,
+    error: str | None = None,
+    status_code: int = 200,
+):
+    data = contracts.serialize(db, contract)
+    events = [
+        {
+            "type": event.type,
+            "type_label": CONTRACT_EVENT_LABELS.get(
+                event.type, event.type
+            ),
+            "actor": event.actor,
+            "created_at": event.created_at,
+        }
+        for event in _contract_events(db, contract)
+    ]
+    return web.render(
+        request,
+        "contract.html",
+        {
+            "active_section": "projects",
+            "contract": data,
+            "events": events,
+            "draft_available": _contract_file_available(
+                db, contract, "draft"
+            ),
+            "signed_available": _contract_file_available(
+                db, contract, "signed"
+            ),
+            "can_manage_contract": context.role in CONTRACT_ROLES,
+            "is_owner_developer": context.role == "developer",
+            "back_url": (
+                f"/app/projects/{contract.project_id}?tab=contracts"
+            ),
+            "saved": bool(saved),
+            "error": error,
+        },
         status_code=status_code,
         auth_context=context,
     )
@@ -969,7 +1180,7 @@ def projects_page(
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
 ):
-    _page_roles(db, context, *PROJECT_PAGE_ROLES)
+    _page_roles(db, context, *PROJECT_MEMBER_ROLES)
     tenant = _tenant(context)
     viewer_participant_id: str | None = None
     if context.role == "developer":
@@ -1130,6 +1341,8 @@ def project_page(
     saved: int = 0,
     resolved: int = 0,
     snapshot: str | None = None,
+    contract_status: str | None = None,
+    contract_participant: str | None = None,
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
 ):
@@ -1138,8 +1351,20 @@ def project_page(
         db, context, project_id, allow_member=True
     )
     month_value = _month_value(month, project)
+    if context.role == "lawyer" and tab != "contracts":
+        query = urlencode({"tab": "contracts", "month": month_value})
+        return RedirectResponse(
+            "/app/projects/" + project_id + "?" + query,
+            status_code=303,
+        )
     if tab not in PROJECT_TABS:
         tab = "overview"
+    if context.role not in CONTRACT_ROLES and tab == "contracts":
+        query = urlencode({"tab": "overview", "month": month_value})
+        return RedirectResponse(
+            "/app/projects/" + project_id + "?" + query,
+            status_code=303,
+        )
     if context.role == "developer" and tab in ("settings", "money"):
         query = urlencode({"tab": "overview", "month": month_value})
         return RedirectResponse(
@@ -1157,7 +1382,283 @@ def project_page(
         saved=saved,
         resolved=resolved,
         snapshot=snapshot,
+        contract_status=contract_status,
+        contract_participant=contract_participant,
     )
+
+
+@router.post("/app/projects/{project_id}/contracts", include_in_schema=False)
+def contract_create(
+    project_id: str,
+    request: Request,
+    participant_id: str = Form(default=""),
+    kind: str = Form(default="contract"),
+    organization: str = Form(default=""),
+    legal_entity: str = Form(default=""),
+    jurisdiction: str = Form(default=""),
+    payment_terms: str = Form(default=""),
+    tax_terms: str = Form(default=""),
+    fixation_terms: str = Form(default=""),
+    appendix_ref: str = Form(default=""),
+    month: str | None = Form(default=None),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *CONTRACT_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    project = _project_for_page(db, context, project_id)
+    month_value = _month_value(month, project)
+    data = {
+        "organization": organization,
+        "legal_entity": legal_entity,
+        "jurisdiction": jurisdiction,
+        "payment_terms": payment_terms,
+        "tax_terms": tax_terms,
+        "fixation_terms": fixation_terms,
+        "appendix_ref": appendix_ref,
+    }
+    try:
+        contract = contracts.create_contract(
+            db,
+            project,
+            participant_id=participant_id,
+            kind=kind,
+            data=data,
+            actor=_actor(context),
+        )
+    except contracts.ContractError as err:
+        return _render_project(
+            request,
+            db,
+            context,
+            project,
+            tab="contracts",
+            month=month_value,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.create",
+        new_value={"status": contract.status, "kind": contract.kind},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    query = urlencode(
+        {"tab": "contracts", "month": month_value, "created": "1"}
+    )
+    return RedirectResponse(
+        "/app/projects/" + project_id + "?" + query,
+        status_code=303,
+    )
+
+
+@router.post("/app/contracts/{contract_id}/send", include_in_schema=False)
+def contract_send(
+    contract_id: str,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *CONTRACT_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    contract = _contract_for_page(db, context, contract_id)
+    previous = contract.status
+    try:
+        contract = contracts.send_contract(
+            db, contract, actor=_actor(context)
+        )
+    except contracts.ContractError as err:
+        return _render_contract(
+            request,
+            db,
+            context,
+            contract,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.resent" if previous == "sent" else "contract.send",
+        old_value={"status": previous},
+        new_value={"status": contract.status},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return RedirectResponse(
+        f"/app/contracts/{contract_id}?saved=1", status_code=303
+    )
+
+
+@router.post("/app/contracts/{contract_id}/remind", include_in_schema=False)
+def contract_remind(
+    contract_id: str,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *CONTRACT_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    contract = _contract_for_page(db, context, contract_id)
+    try:
+        contract = contracts.remind_contract(
+            db, contract, actor=_actor(context)
+        )
+    except contracts.ContractError as err:
+        return _render_contract(
+            request,
+            db,
+            context,
+            contract,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.remind",
+        new_value={"status": contract.status},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return RedirectResponse(
+        f"/app/contracts/{contract_id}?saved=1", status_code=303
+    )
+
+
+@router.post("/app/contracts/{contract_id}/signed", include_in_schema=False)
+async def contract_signed(
+    contract_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *CONTRACT_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    contract = _contract_for_page(db, context, contract_id)
+    size = getattr(file, "size", None)
+    if size is not None and size > contracts.max_signed_bytes():
+        return _render_contract(
+            request,
+            db,
+            context,
+            contract,
+            error="Файл превышает допустимый размер",
+            status_code=413,
+        )
+    content = await file.read()
+    try:
+        contract = contracts.upload_signed(
+            db,
+            contract,
+            content=content,
+            filename=file.filename or "",
+            actor=_actor(context),
+        )
+    except contracts.ContractError as err:
+        return _render_contract(
+            request,
+            db,
+            context,
+            contract,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="contracts",
+        entity_id=contract.contract_id,
+        action="contract.signed",
+        new_value={"status": "signed"},
+        tenant_id=contract.tenant_id,
+        project_id=contract.project_id,
+    )
+    return RedirectResponse(
+        f"/app/contracts/{contract_id}?saved=1", status_code=303
+    )
+
+
+@router.get("/app/contracts/{contract_id}", include_in_schema=False)
+def contract_page(
+    contract_id: str,
+    request: Request,
+    saved: int = 0,
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *PROJECT_PAGE_ROLES)
+    contract = _contract_for_page(db, context, contract_id)
+    return _render_contract(request, db, context, contract, saved=saved)
+
+
+@router.get("/app/contracts/{contract_id}/file", include_in_schema=False)
+def contract_file(
+    contract_id: str,
+    request: Request,
+    variant: str = "draft",
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *PROJECT_PAGE_ROLES)
+    contract = _contract_for_page(db, context, contract_id)
+    if variant not in ("draft", "signed"):
+        raise HTTPException(
+            404,
+            {"code": "contract_file_missing", "detail": "Файл не найден"},
+        )
+    try:
+        if variant == "signed":
+            path = contracts.signed_path(contract)
+        else:
+            path = contracts.draft_path(
+                contract, contracts.draft_document(db, contract)
+            )
+    except contracts.ContractError as err:
+        raise HTTPException(
+            err.status, {"code": err.code, "detail": err.message}
+        ) from err
+    response = FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=f"{contract.kind}-{contract.contract_id}.pdf",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+    if (
+        context.role == "developer"
+        and variant == "draft"
+        and contract.status == "sent"
+    ):
+        contract = contracts.mark_viewed(
+            db, contract, actor=_actor(context)
+        )
+        audit.record(
+            db,
+            actor=_actor(context),
+            entity="contracts",
+            entity_id=contract.contract_id,
+            action="contract.viewed",
+            new_value={"status": contract.status},
+            tenant_id=contract.tenant_id,
+            project_id=contract.project_id,
+        )
+    return response
 
 
 @router.post(
@@ -1229,7 +1730,7 @@ def day_page(
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
 ):
-    _page_roles(db, context, *PROJECT_PAGE_ROLES)
+    _page_roles(db, context, *PROJECT_MEMBER_ROLES)
     project = _project_for_page(
         db, context, project_id, allow_member=True
     )
@@ -1266,7 +1767,7 @@ def open_dispute_route(
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
 ):
-    _page_roles(db, context, *PROJECT_PAGE_ROLES)
+    _page_roles(db, context, *PROJECT_MEMBER_ROLES)
     web.require_csrf(request, csrf_token, context.session)
     project = _project_for_page(
         db, context, project_id, allow_member=True
