@@ -2,10 +2,10 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 3.2 |
-| Дата | 2026-12-01 |
-| Заменяет | 3.1 (без изменений расчетных таблиц) |
-| Связанные | ADR-0027, ADR-0026, equity-model, apps/partner_server/models.py, migrations/versions/0010_project_equity.py, 0011_legal_documents.py, 0012_auth_users.py, 0013_projects_team.py |
+| Версия | 3.3 |
+| Дата | 2026-12-05 |
+| Заменяет | 3.2 (без изменений расчетных таблиц) |
+| Связанные | ADR-0027, ADR-0026, equity-model, apps/partner_server/models.py, migrations/versions/0010_project_equity.py, 0011_legal_documents.py, 0012_auth_users.py, 0013_projects_team.py, 0014_contracts.py |
 | Статус | Реализовано: ORM + Alembic; SQLite (demo) и PostgreSQL (prod) |
 
 ## 1. Реализация и единицы
@@ -48,7 +48,9 @@ INTEGER, доля — `Decimal` в TEXT (18 знаков; в отчетах — 
 | connector_events | вебхуки git-платформ | delivery_id, forge, project_id |
 | repo_facts | факты веток/коммитов/PR | fact_id, project_id, kind |
 | devices | устройства с публичным ключом Ed25519 | device_id, participant_id, public_key, status |
-| legal_documents | сгенерированные PDF по утвержденным шаблонам | document_id, project_id, kind, template_version, sha256 |
+| legal_documents | сгенерированные PDF по утвержденным шаблонам | document_id, project_id, kind, template_version, sha256, contract_id (NULL) |
+| contracts | договоры с участниками (Фаза 4) | contract_id, FK project/participant, kind, status, document_id, signed_file, signed_sha256 |
+| contract_events | append-only журнал событий договора | event_id, FK contract, type, actor, payload_json |
 | users | вход в кабинеты по почте/паролю | user_id, email (unique), password_hash, is_superadmin |
 | user_sessions | cookie-сессии кабинетов | session_id, token_hash (unique), csrf_token, expires_at |
 | tenant_memberships | роль пользователя в компании | membership_id, user_id, tenant_id, role |
@@ -179,6 +181,45 @@ member_id, project_id, participant_id, role, created_at, created_by, removed_at
 после чего человек появляется в «Людях» и может быть добавлен в команду
 проекта.
 
+### 2.6 Договоры (Фаза 4)
+
+`contracts` — единица жизненного цикла договора:
+
+```text
+contract_id, tenant_id, project_id, participant_id, kind, status,
+template_version, document_id, recipient, sent_at, viewed_at, signed_at,
+declined_at, expires_at, reminder_at, signed_file, signed_sha256,
+decline_reason, created_by, created_at, updated_at
+```
+
+- `kind` ∈ `contract`, `amendment` (`ck_contracts_kind`);
+  `status` ∈ `draft`, `sent`, `viewed`, `signed`, `declined`, `expired`
+  (`ck_contracts_status`). Разрешенные переходы: `draft → sent`;
+  `sent → sent` (повторная отправка/resent), `sent → viewed|signed|
+  declined|expired`; `viewed → signed|declined|expired`. `signed`,
+  `declined`, `expired` — терминальные, исходящих переходов нет.
+- `document_id` ссылается на `legal_documents` (PDF черновика по
+  утвержденному шаблону); `legal_documents.contract_id` — логическая
+  обратная связь без FK (документ может предшествовать договору).
+- Отметки `sent_at`, `viewed_at`, `signed_at`, `declined_at`,
+  `expires_at`, `reminder_at` — ISO UTC. `expires_at` и `reminder_at`
+  выставляются при отправке (`PARTNER_CONTRACT_TTL_DAYS` 14 дней,
+  `PARTNER_CONTRACT_REMIND_DAYS` 3 дня).
+- Подписанный файл: `signed_file` — относительный путь
+  `signed/<contract_id>-signed.pdf` внутри `PARTNER_LEGAL_DOCS_DIR`;
+  `signed_sha256` — sha256 содержимого; загрузка только `sent/viewed`,
+  повторная — 409. Имя файла генерирует сервер, пользовательское не
+  используется.
+- `decline_reason` — причина отказа 5…2000 символов.
+- Индексы `(tenant_id, status)`, `(project_id, status)`,
+  `(participant_id, status)` ускоряют реестр и фильтры.
+
+`contract_events` — append-only журнал: `event_id`, `contract_id`,
+`tenant_id`, `project_id`, `type` (`created`, `sent`, `resent`, `viewed`,
+`signed`, `declined`, `expired`, `reminded`), `actor`, `payload_json`,
+`created_at`. События не редактируются и не удаляются; индексы
+`(contract_id, created_at)` и `(tenant_id, project_id)`.
+
 ## 3. HTTP API
 
 | Эндпоинт | Метод | Назначение |
@@ -221,8 +262,14 @@ member_id, project_id, participant_id, role, created_at, created_by, removed_at
 | /v1/projects/{id}/archive | POST | архивация проекта (идемпотентно) |
 | /v1/projects/{id}/members, /v1/projects/{id}/members/{ref} | GET/POST/PATCH/DELETE | команда проекта: список, добавление, смена роли, soft-remove |
 | /v1/people, /v1/people/invite | GET/POST | люди компании, карточка без аккаунта, приглашение |
-| /app/projects, /app/projects/new, /app/projects/{id} | GET/POST | страницы проектов: список, создание, карточка (обзор/команда/настройки) |
+| /v1/contracts, /v1/contracts/{id} | GET/POST | реестр договоров с фильтрами и создание черновика (cookie+CSRF) |
+| /v1/contracts/{id}/send, /v1/contracts/{id}/remind | POST | отправка/повторная отправка и напоминание |
+| /v1/contracts/{id}/signed, /v1/contracts/{id}/file | POST/GET | загрузка подписанного PDF и выдача PDF черновика/подписанного |
+| /v1/me/documents, /v1/me/documents/{id}/file | GET | свои договоры разработчика и скачивание PDF (просмотр → viewed) |
+| /v1/me/documents/{id}/signed, /v1/me/documents/{id}/decline | POST | загрузка подписанного PDF и отказ с причиной |
+| /app/projects, /app/projects/new, /app/projects/{id} | GET/POST | страницы проектов: список, создание, карточка (обзор/команда/договоры/настройки) |
 | /app/people | GET/POST | страница людей: список, создание карточки, приглашение |
+| /app/documents | GET | документы разработчика: свои договоры, скачивание, подпись, отказ |
 | /app, /app/{section} | GET | кабинеты ролей (Jinja2, cookie-сессия) |
 
 Аутентификация: Bearer при заданном `PARTNER_API_TOKEN`; tenant-токены
@@ -230,7 +277,8 @@ member_id, project_id, participant_id, role, created_at, created_by, removed_at
 Кабинеты `/app` используют httpOnly cookie-сессию (в БД sha256 токена),
 CSRF double-submit и серверные проверки ролей. Те же cookie-сессия и
 CSRF-заголовок `X-CSRF-Token` действуют для ролевых JSON-эндпоинтов
-`/v1/projects*` и `/v1/people*`; Bearer-токены и `/dashboard` остаются без
+`/v1/projects*`, `/v1/people*`, `/v1/contracts*` и мутаций
+`/v1/me/documents*`; Bearer-токены и `/dashboard` остаются без
 изменений.
 Подпись heartbeat — Ed25519: устройство хранит приватный ключ, сервер —
 публичный. HMAC-секрет устройства в БД не хранится.
@@ -253,6 +301,9 @@ tenants 1──n projects 1──n policies
 participants 1──n identities
 participants 1──n devices (public_key, status)
 projects 1──n project_members n──1 participants
+projects 1──n contracts n──1 participants
+contracts 1──n contract_events
+contracts 1──0..1 legal_documents (document_id FK; обратный contract_id — логический)
 participants 0──1 users (user_id, NULL без аккаунта)
 users 1──n user_sessions
 users 1──n tenant_memberships n──1 tenants
@@ -287,6 +338,11 @@ audit_logs (tenant/project)
 | Один участник — одна роль в проекте | unique `(project_id, participant_id)`; soft-remove через `removed_at` |
 | Последний директор проекта | нельзя понизить/удалить (`last_director`, 409) |
 | Архив вместо удаления проекта | `archived_at`; список скрывает, прямой просмотр и аудит работают |
+| Статус договора из белого списка | `ck_contracts_status` + проверка переходов в `contracts.can_transition` |
+| Вид договора из белого списка | `ck_contracts_kind` (`contract`/`amendment`) |
+| Терминальные статусы договора | `signed`/`declined`/`expired` без исходящих переходов |
+| История договора неизменяема | `contract_events` append-only, без UPDATE/DELETE |
+| Подписанный файл только из docs dir | путь резолвится и проверяется на вложенность в `PARTNER_LEGAL_DOCS_DIR` |
 
 ## 6. Миграция
 
@@ -307,6 +363,10 @@ audit_logs (tenant/project)
 идемпотентны (проверка наличия колонок/индексов/таблиц). Дубликаты имен без
 учета регистра автоматически не чинятся: до выката данные нужно почистить,
 иначе создание уникального индекса упадет. Расчетные таблицы не меняются.
+`0014_contracts.py` создает `contracts` и `contract_events` с CHECK-статусами
+и индексами, добавляет `legal_documents.contract_id` и индекс
+`ix_legal_documents_contract`; шаги идемпотентны, на исторических БД без
+`legal_documents` связь не добавляется. Расчетные таблицы не меняются.
 Старые данные не мигрируются: в эксплуатации нет старых устройств
 и начислений (ADR-0027 §1).
 
@@ -346,3 +406,4 @@ devices: dev-…, participant=dev1, public_key=ed25519:…, status=active
 | 3.0 | 2026-11-28 | ADR-0027: проектные ставки/оценки, share/Vmax/pending/cap_unmet, Ed25519, миграция 0010 |
 | 3.1 | 2026-12-01 | Фаза 1 кабинетов: users, user_sessions, tenant_memberships, invitations (/app, /auth, cookie+CSRF), миграция 0012 |
 | 3.2 | 2026-12-01 | Фаза 2: projects (name_key, archived_at, created_*), participants.user_id, project_members, эндпоинты /v1/projects и /v1/people, миграция 0013 |
+| 3.3 | 2026-12-05 | Фаза 4: contracts, contract_events, legal_documents.contract_id, статусы и подписанный файл, миграция 0014 |
