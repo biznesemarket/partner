@@ -1591,7 +1591,7 @@ def contract_send(
         project_id=contract.project_id,
     )
     return RedirectResponse(
-        f"/app/contracts/{contract_id}?saved=1", status_code=303
+        "/app/contracts/" + contract_id + "?saved=1", status_code=303
     )
 
 
@@ -1640,7 +1640,7 @@ def contract_remind(
         project_id=contract.project_id,
     )
     return RedirectResponse(
-        f"/app/contracts/{contract_id}?saved=1", status_code=303
+        "/app/contracts/" + contract_id + "?saved=1", status_code=303
     )
 
 
@@ -1705,7 +1705,7 @@ async def contract_signed(
         project_id=contract.project_id,
     )
     return RedirectResponse(
-        f"/app/contracts/{contract_id}?saved=1", status_code=303
+        "/app/contracts/" + contract_id + "?saved=1", status_code=303
     )
 
 
