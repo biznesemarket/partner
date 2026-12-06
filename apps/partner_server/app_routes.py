@@ -791,7 +791,7 @@ def _to_cents(value: str) -> int:
                 Decimal("1"), rounding=ROUND_HALF_UP
             )
         )
-    except (ValueError, OverflowError):
+    except (InvalidOperation, ValueError, OverflowError):
         return 0
 
 
