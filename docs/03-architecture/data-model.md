@@ -263,6 +263,13 @@ paid_by, paid_at, cancelled_by, cancelled_at, cancel_reason
   получает `snapshot_share_pct`, `snapshot_amount_cents` и
   `snapshot_share_delta_pct = live share_pct − snapshot share_pct`
   (4 знака). Снапшот и закрытые дни не перезаписываются.
+- Экспорт (`export_table`) отдает 14 колонок без итоговой строки:
+  «Месяц», «Проект», «Участник», «Дней», «Часов», «Начислено» (полное
+  эффективное, cash + equity), «Денежная часть» (`cash_accrued`),
+  «Доля, %», «Снапшот, %», «Δ доли, п.п.», «Запланировано»,
+  «Утверждено», «Выплачено», «К выплате»
+  (`unpaid = cash_accrued − paid`, не `due`). Итоги остаются в
+  `/v1/accounting/summary|accruals`.
 
 ## 3. HTTP API
 
@@ -327,10 +334,12 @@ paid_by, paid_at, cancelled_by, cancelled_at, cancel_reason
 Кабинеты `/app` используют httpOnly cookie-сессию (в БД sha256 токена),
 CSRF double-submit и серверные проверки ролей. Те же cookie-сессия и
 CSRF-заголовок `X-CSRF-Token` действуют для ролевых JSON-эндпоинтов
-`/v1/projects*`, `/v1/people*`, `/v1/contracts*`, `/v1/accounting/*`,
-`/v1/payouts*` и мутаций `/v1/me/documents*`; экспорт начислений — GET,
-поэтому без CSRF, но с проверкой роли/tenant и записью в аудит.
-Bearer-токены и `/dashboard` остаются без изменений.
+`/v1/projects*`, `/v1/people*`, `/v1/contracts*`, `/v1/payouts*` и
+мутаций `/v1/me/documents*`; в `/v1/payouts*` CSRF обязателен только для
+POST, а GET-эндпоинты `/v1/accounting/*` (сводка, начисления, экспорт)
+только читают и CSRF не требуют. Экспорт дополнительно проверяет
+роль/tenant и пишется в аудит. Bearer-токены и `/dashboard` остаются без
+изменений.
 Подпись heartbeat — Ed25519: устройство хранит приватный ключ, сервер —
 публичный. HMAC-секрет устройства в БД не хранится.
 

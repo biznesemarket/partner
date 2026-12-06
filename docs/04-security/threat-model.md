@@ -124,12 +124,16 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
   Excel/LibreOffice; числовые колонки остаются числами, порядок строк
   детерминирован.
 - Выплаты: создание проверяет
-  `due = cash_accrued − (planned + approved + paid)` под блокировкой
-  проекта; переплата → 422 `payout_exceeds_due`, запись не создается;
-  отмена освобождает сумму. Переходы `planned→approved|cancelled`,
-  `approved→paid|cancelled` проверяются серверно, `paid`/`cancelled`
-  терминальны; `approve`/`paid` — только manager-роли, бухгалтер может
-  создавать и отменять только `planned`; все действия и отказы в аудите.
+  `due = max(cash_accrued − (planned + approved + paid), 0)` под
+  блокировкой проекта; переплата → 422 `payout_exceeds_due`, запись не
+  создается; отмена освобождает сумму. Переходы
+  `planned→approved|cancelled`, `approved→paid|cancelled` проверяются
+  серверно, `paid`/`cancelled` терминальны; `approve`/`paid` — только
+  manager-роли, бухгалтер может создавать и отменять только `planned`.
+  В аудит пишутся успешные `create/approve/paid/cancel`, экспорт,
+  роль/tenant-отказы и попытка бухгалтера отменить не-`planned`;
+  доменные отказы валидации (переплата, недопустимый переход, причина
+  отмены) возвращаются до `audit.record` и отдельной записи не создают.
   Выплаты и экспорт не изменяют закрытые дни, корректировки и снапшоты.
 - Аудит (M5.4): append-only журнал audit_logs — кто, когда, старое/новое
   значение; инциденты (replay, duplicate_seq, cross_tenant_denied,

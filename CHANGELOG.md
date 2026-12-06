@@ -17,11 +17,15 @@
   `snapshot_share_delta_pct`.
 - **Выплаты**: `planned→approved→paid` или `cancelled`, `paid`/
   `cancelled` терминальны; guard переплаты
-  `due = cash_accrued − (planned + approved + paid)` под блокировкой
-  проекта; причина отмены 5…1000 символов; все переходы и отказы в аудите.
-- **API**: cookie-эндпоинты `/v1/accounting/summary|accruals|export`,
-  `/v1/payouts*` (POST с `X-CSRF-Token`) и `/v1/me/payments`; роли
-  company_admin/director/accountant, чужой tenant → 404 + аудит.
+  `due = max(cash_accrued − (planned + approved + paid), 0)` под
+  блокировкой проекта; причина отмены 5…1000 символов. В аудит пишутся
+  успешные `create/approve/paid/cancel`, экспорт, роль/tenant-отказы и
+  попытка бухгалтера отменить не-`planned`; доменные отказы валидации
+  возвращаются без отдельной записи.
+- **API**: cookie-эндпоинты `/v1/accounting/summary|accruals|export` и
+  `/v1/payouts*` (POST с `X-CSRF-Token`) для ролей
+  company_admin/director/accountant; `/v1/me/payments` — только для
+  developer; чужой tenant → 404 + аудит.
 - **Экспорт**: CSV (UTF-8 BOM, `;`) и XLSX (`openpyxl`) из тех же строк;
   защита от formula injection, `no-store`/`nosniff`, аудит
   `accounting.export`.
