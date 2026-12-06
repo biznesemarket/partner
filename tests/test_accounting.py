@@ -16,10 +16,12 @@ def _add_day(
     date="2026-11-12",
     amount_cents=100_000,
     cash_cents=30_000,
-    equity_cents=70_000,
+    equity_cents=None,
     share="0.001",
     paid_seconds=3600,
 ):
+    if equity_cents is None:
+        equity_cents = amount_cents - cash_cents
     session.add(
         models.DayRecord(
             day_id=day_id,
@@ -47,13 +49,15 @@ def _add_day(
     )
 
 
-def _add_adjustment(session, day_id, delta_cents, adjustment_id="adj-1"):
+def _add_adjustment(
+    session, day_id, delta_cents, adjustment_id="adj-1", delta_share="0"
+):
     session.add(
         models.Adjustment(
             adjustment_id=adjustment_id,
             day_id=day_id,
             delta_cents=delta_cents,
-            delta_share="0",
+            delta_share=delta_share,
             reason="корректировка",
             approved_by="директор",
             created_at="2026-12-01T00:00:00+00:00",
@@ -79,14 +83,23 @@ def _add_snapshot(session, project_id, month, participants):
     )
 
 
-def _add_payout(session, payout_id, amount_cents, status):
+def _add_payout(
+    session,
+    payout_id,
+    amount_cents,
+    status,
+    *,
+    project_id="partner",
+    participant_id="dev1",
+    month="2026-11",
+):
     session.add(
         models.Payout(
             payout_id=payout_id,
             tenant_id="fonii",
-            project_id="partner",
-            participant_id="dev1",
-            month="2026-11",
+            project_id=project_id,
+            participant_id=participant_id,
+            month=month,
             amount_cents=amount_cents,
             status=status,
             note="",
@@ -246,6 +259,7 @@ def test_month_accruals_filters_and_snapshot_delta(factory):
 
     assert [row["participant_id"] for row in by_project["rows"]] == ["dev1", "dev2"]
     assert by_project["totals"]["share_pct"] == "0.6000"
+    assert by_project["totals"]["snapshot_amount_cents"] == 200_000
     assert by_project["rows"][0]["snapshot_share_pct"] == "0.5000"
     assert by_project["rows"][0]["snapshot_share_delta_pct"] == "-0.1000"
 
@@ -258,9 +272,11 @@ def test_month_accruals_filters_and_snapshot_delta(factory):
     assert other_project["rows"][0]["snapshot_share_delta_pct"] is None
     assert other_project["totals"]["amount_cents"] == 100_000
     assert other_project["totals"]["days"] == 1
+    assert other_project["totals"]["snapshot_amount_cents"] is None
 
     assert both["rows"] == []
     assert both["totals"]["days"] == 0
+    assert both["totals"]["snapshot_amount_cents"] is None
 
 
 def test_month_accruals_payout_sums_due_and_unpaid(factory):
@@ -301,3 +317,168 @@ def test_default_month_uses_project_timezone(factory, monkeypatch):
     assert accounting.default_month(None) == "2026-01"
     with factory() as s:
         assert accounting.default_month(s, "partner") == "2026-02"
+
+
+def test_default_month_unknown_project_not_found(factory):
+    with factory() as s:
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.default_month(s, "missing")
+
+    assert exc.value.code == "project_not_found"
+    assert exc.value.status == 404
+
+
+def test_share_includes_adjustment_delta_share(factory):
+    with factory() as s:
+        _add_day(s, share="0.005")
+        _add_adjustment(s, "d1", 0, delta_share="0.001")
+        _add_snapshot(
+            s,
+            "partner",
+            "2026-11",
+            [
+                {
+                    "participant_id": "dev1",
+                    "share_pct": "0.5000",
+                    "amount_cents": 100_000,
+                }
+            ],
+        )
+        s.commit()
+
+        row = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="partner"
+        )["rows"][0]
+
+    assert row["share_pct"] == "0.6000"
+    assert row["snapshot_share_pct"] == "0.5000"
+    assert row["snapshot_share_delta_pct"] == "0.1000"
+
+
+def test_totals_snapshot_amount_partial(factory):
+    with factory() as s:
+        s.add(
+            models.Participant(
+                participant_id="dev2", tenant_id="fonii", display_name="Яков"
+            )
+        )
+        _add_day(s, "d1", amount_cents=100_000)
+        _add_day(s, "d2", participant_id="dev2", amount_cents=50_000)
+        _add_snapshot(
+            s,
+            "partner",
+            "2026-11",
+            [
+                {
+                    "participant_id": "dev1",
+                    "share_pct": "0.5000",
+                    "amount_cents": 100_000,
+                }
+            ],
+        )
+        s.commit()
+
+        result = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="partner"
+        )
+
+    assert result["rows"][0]["snapshot_amount_cents"] == 100_000
+    assert result["rows"][1]["snapshot_amount_cents"] is None
+    assert result["totals"]["snapshot_amount_cents"] == 100_000
+
+
+def test_zero_amount_adjustment_goes_to_equity(factory):
+    with factory() as s:
+        _add_day(s, amount_cents=0, cash_cents=0, share="0")
+        _add_adjustment(s, "d1", 5_000)
+        s.commit()
+
+        row = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="partner"
+        )["rows"][0]
+
+    assert row["cash_accrued_cents"] == 0
+    assert row["equity_accrued_cents"] == 5_000
+    assert row["effective_amount_cents"] == 5_000
+
+
+def test_negative_adjustment_splits_proportionally(factory):
+    with factory() as s:
+        _add_day(s, amount_cents=100_000, cash_cents=30_000)
+        _add_adjustment(s, "d1", -10_000)
+        s.commit()
+
+        row = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="partner"
+        )["rows"][0]
+
+    assert row["cash_accrued_cents"] == 27_000
+    assert row["equity_accrued_cents"] == 63_000
+    assert row["effective_amount_cents"] == 90_000
+    assert row["cash_accrued_cents"] + row["equity_accrued_cents"] == 90_000
+
+
+def test_multiple_adjustments_summed_before_rounding(factory):
+    with factory() as s:
+        _add_day(s, amount_cents=1000, cash_cents=500, share="0.001")
+        _add_adjustment(s, "d1", 1, adjustment_id="adj-1")
+        _add_adjustment(s, "d1", 1, adjustment_id="adj-2")
+        s.commit()
+
+        row = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="partner"
+        )["rows"][0]
+
+    assert row["adjustments_delta_cents"] == 2
+    assert row["cash_accrued_cents"] == 501
+    assert row["equity_accrued_cents"] == 501
+
+
+def test_payout_sums_filter_project_and_participant(factory):
+    with factory() as s:
+        s.add(
+            models.Project(
+                project_id="alpha",
+                tenant_id="fonii",
+                name="Альфа",
+                timezone="Europe/Moscow",
+                forge="github",
+            )
+        )
+        s.add(
+            models.Participant(
+                participant_id="dev2", tenant_id="fonii", display_name="Яков"
+            )
+        )
+        _add_day(s, "d1")
+        _add_day(s, "d2", participant_id="dev2")
+        _add_day(s, "d3", project_id="alpha", participant_id="dev2")
+        _add_payout(s, "p1", 1_000, "planned")
+        _add_payout(s, "p2", 2_000, "approved", participant_id="dev2")
+        _add_payout(
+            s, "p3", 3_000, "paid", project_id="alpha", participant_id="dev2"
+        )
+        s.commit()
+
+        partner_result = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="partner"
+        )
+        alpha_result = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="alpha"
+        )
+        dev2_result = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", participant_id="dev2"
+        )
+
+    partner = {row["participant_id"]: row for row in partner_result["rows"]}
+    assert partner["dev1"]["planned_cents"] == 1_000
+    assert partner["dev1"]["approved_cents"] == 0
+    assert partner["dev2"]["planned_cents"] == 0
+    assert partner["dev2"]["approved_cents"] == 2_000
+
+    assert alpha_result["rows"][0]["paid_cents"] == 3_000
+    assert alpha_result["rows"][0]["approved_cents"] == 0
+
+    dev2 = {row["project_id"]: row for row in dev2_result["rows"]}
+    assert dev2["partner"]["approved_cents"] == 2_000
+    assert dev2["alpha"]["paid_cents"] == 3_000

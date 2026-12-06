@@ -50,7 +50,7 @@ def can_transition(current: str, target: str) -> bool:
 
 
 def default_month(db: Session, project_id: str | None = None) -> str:
-    """Текущий месяц YYYY-MM: в поясе проекта либо в UTC (ADR-0029)."""
+    """Текущий месяц YYYY-MM: в поясе проекта либо в UTC."""
     if project_id is None:
         return datetime.now(timezone.utc).strftime("%Y-%m")
     project = db.get(models.Project, project_id)
@@ -206,7 +206,7 @@ def _accrual_totals(rows: list[dict]) -> dict:
         "equity_accrued_cents": sum(row["equity_accrued_cents"] for row in rows),
         "share": insights._share_text(share),
         "share_pct": insights._quantize_pct(share),
-        "snapshot_amount_cents": sum(snapshots),
+        "snapshot_amount_cents": sum(snapshots) if snapshots else None,
         "planned_cents": sum(row["planned_cents"] for row in rows),
         "approved_cents": sum(row["approved_cents"] for row in rows),
         "paid_cents": sum(row["paid_cents"] for row in rows),
@@ -256,15 +256,23 @@ def month_accruals(
     ).all()
 
     deltas: dict[str, int] = {}
+    share_deltas: dict[str, Decimal] = {}
     day_ids = [rec.day_id for rec, _, _ in day_rows]
     if day_ids:
         adjustments = db.execute(
-            select(models.Adjustment.day_id, models.Adjustment.delta_cents).where(
-                models.Adjustment.day_id.in_(day_ids)
-            )
+            select(
+                models.Adjustment.day_id,
+                models.Adjustment.delta_cents,
+                models.Adjustment.delta_share,
+            ).where(models.Adjustment.day_id.in_(day_ids))
         ).all()
-        for day_id, delta_cents in adjustments:
+        for day_id, delta_cents, delta_share in adjustments:
             deltas[day_id] = deltas.get(day_id, 0) + (delta_cents or 0)
+            try:
+                share_delta = Decimal(str(delta_share or "0"))
+            except ArithmeticError:
+                share_delta = ZERO
+            share_deltas[day_id] = share_deltas.get(day_id, ZERO) + share_delta
 
     payouts = _payout_sums(
         db,
@@ -304,7 +312,9 @@ def month_accruals(
         bucket["cash_cents"] += rec.cash_cents or 0
         bucket["cash_accrued_cents"] += cash_cents
         bucket["equity_accrued_cents"] += effective_cents - cash_cents
-        bucket["share"] += insights._share_dec(rec)
+        bucket["share"] += insights._share_dec(rec) + share_deltas.get(
+            rec.day_id, ZERO
+        )
 
     rows = [
         _accrual_row(
