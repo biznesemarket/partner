@@ -35,6 +35,8 @@ TAG_TITLES = {
     "projects": "Проекты",
     "people": "Люди",
     "contracts": "Договоры",
+    "accounting": "Бухгалтерия",
+    "payouts": "Выплаты",
     "me": "Мои данные",
     "other": "Прочее",
 }

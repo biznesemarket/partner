@@ -172,12 +172,31 @@
 | GET | `/v1/me/documents/{contract_id}/file` | PDF своего договора; скачивание черновика sent → viewed. |
 | POST | `/v1/me/documents/{contract_id}/signed` | Загрузить подписанный PDF своего договора. |
 
+### Бухгалтерия
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/v1/accounting/accruals` | Строки и итоги начислений месяца с фильтрами проекта/участника. |
+| GET | `/v1/accounting/export` | Выгрузка начислений CSV/XLSX; GET не мутирует, поэтому без CSRF. |
+| GET | `/v1/accounting/summary` | Сводные начисления месяца; чужой проект — 404 и инцидент. |
+
+### Выплаты
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/v1/payouts` | Реестр выплат компании с фильтрами месяца, проекта и участника. |
+| POST | `/v1/payouts` | Создать запланированную выплату в пределах доступного начисления. |
+| POST | `/v1/payouts/{payout_id}/approve` | Утвердить плановую выплату (только company_admin/director). |
+| POST | `/v1/payouts/{payout_id}/cancel` | Отменить выплату; бухгалтер может отменять только плановую. |
+| POST | `/v1/payouts/{payout_id}/paid` | Отметить утверждённую выплату выплаченной (только manager-роли). |
+
 ### Мои данные
 
 | Метод | Путь | Назначение |
 |---|---|---|
 | GET | `/v1/me/contributions` | Вклад разработчика за месяц: только свои проекты и суммы. |
 | GET | `/v1/me/days` | Свои дни разработчика за месяц; чужой проект — 404 без раскрытия. |
+| GET | `/v1/me/payments` | Свои начисления и выплаты разработчика; без карточки — пусто. |
 | GET | `/v1/me/projects` | Свои проекты разработчика с месячными метриками и текущей долей. |
 
 ### Прочее
@@ -209,6 +228,8 @@
 | `InviteIn` | `email`, `role` | `email`, `role`, `name` |
 | `LegalDocumentIn` | `project_id`, `kind`, `recipient`, `actor` | `project_id`, `kind`, `recipient`, `data`, `actor` |
 | `ParticipantRateIn` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by`, `participant_id` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by`, `participant_id` |
+| `PayoutCancelIn` | `reason` | `reason` |
+| `PayoutCreateIn` | `project_id`, `participant_id`, `month`, `amount_cents` | `project_id`, `participant_id`, `month`, `amount_cents`, `note` |
 | `PersonIn` | `display_name` | `display_name` |
 | `PolicyIn` | `project_id`, `params_json`, `approved_by` | `project_id`, `params_json`, `approved_by`, `reason` |
 | `ProjectCreateIn` | `name`, `rate_cents_per_hour`, `valuation_rub`, `start_date` | `name`, `description`, `timezone`, `currency`, `repo`, `forge`, `rate_cents_per_hour`, `valuation_rub`, `start_date`, `daily_cap_hours`, `cash_share_pct`, `member_participant_ids` |
