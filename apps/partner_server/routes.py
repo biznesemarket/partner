@@ -33,6 +33,7 @@ from . import audit
 from . import digest
 from . import disputes
 from . import legal
+from . import projects
 from . import service
 from .config import settings
 from .db import get_db
@@ -1628,30 +1629,21 @@ def create_participant_rate(
     ensure_project_tenant(db, project, principal)
     participant = get_participant_or_404(db, payload.participant_id)
     ensure_participant_tenant(db, participant, principal)
-    _ensure_not_backdated(project, payload.effective_from)
-    existing = db.get(
-        models.ParticipantRate,
-        (payload.project_id, payload.participant_id, payload.effective_from),
-    )
-    if existing is not None:
-        return {"status": "duplicate", "project_id": payload.project_id,
-                "participant_id": payload.participant_id,
-                "effective_from": payload.effective_from}
-    db.add(
-        models.ParticipantRate(
-            project_id=payload.project_id,
+    try:
+        row = projects.create_participant_rate(
+            db,
+            project,
             participant_id=payload.participant_id,
             effective_from=payload.effective_from,
             value_cents=payload.value_cents,
             reason=payload.reason,
             approved_by=payload.approved_by,
-            created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
-    )
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
+    except projects.ProjectError as err:
+        raise HTTPException(
+            err.status, {"code": err.code, "detail": err.message}
+        ) from err
+    if row is None:
         return {"status": "duplicate", "project_id": payload.project_id,
                 "participant_id": payload.participant_id,
                 "effective_from": payload.effective_from}

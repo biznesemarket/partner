@@ -1,0 +1,72 @@
+{% extends "shell.html" %}
+{% block title %}Документы — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Документы</h1>
+    <p class="muted">Договоры и дополнения по вашим проектам</p>
+  </div>
+</header>
+
+{% if saved %}<div class="alert alert--ok" role="status">Сохранено.</div>{% endif %}
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+<section class="panel">
+  {% if contracts_rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Проект</th>
+          <th scope="col">Тип</th>
+          <th scope="col">Статус</th>
+          <th scope="col">Отправлен</th>
+          <th scope="col">Подписан</th>
+          <th scope="col">Действия</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in contracts_rows %}
+        <tr>
+          <td>{{ row.project_name }}</td>
+          <td>{{ row.kind_label }}</td>
+          <td>
+            <span class="badge{% if row.status == 'draft' %} badge--muted{% elif row.status == 'sent' %} badge--info{% elif row.status == 'viewed' %} badge--warn{% elif row.status == 'signed' %} badge--ok{% elif row.status == 'declined' %} badge--danger{% else %} badge--muted{% endif %}">{{ row.status_label }}</span>
+            {% if row.decline_reason %}<div class="muted">Причина: {{ row.decline_reason }}</div>{% endif %}
+          </td>
+          <td>{{ row.sent_at[:10] if row.sent_at else '—' }}</td>
+          <td>{{ row.signed_at[:10] if row.signed_at else '—' }}</td>
+          <td>
+            <div class="toolbar">
+              {% if row.document_id %}
+              <a class="button button--ghost" href="/app/documents/{{ row.contract_id }}/file?variant=draft">Скачать черновик</a>
+              {% endif %}
+              {% if row.has_signed_file %}
+              <a class="button button--ghost" href="/app/documents/{{ row.contract_id }}/file?variant=signed">Скачать подписанный</a>
+              {% endif %}
+              {% if row.status in ('sent', 'viewed') and not row.project_archived %}
+              <form method="post" action="/app/documents/{{ row.contract_id }}/signed" enctype="multipart/form-data">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="file" name="file" accept="application/pdf" aria-label="Подписанный PDF">
+                <button class="button" type="submit">Загрузить подписанный</button>
+              </form>
+              <form method="post" action="/app/documents/{{ row.contract_id }}/decline">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="text" name="reason" placeholder="Причина отказа" aria-label="Причина отказа" required>
+                <button class="button button--ghost" type="submit">Отказаться</button>
+              </form>
+              {% endif %}
+              {% if row.project_archived %}<span class="muted">Проект в архиве</span>{% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Документов пока нет.</p>
+  {% endif %}
+</section>
+{% endblock %}

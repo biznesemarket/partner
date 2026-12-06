@@ -455,6 +455,7 @@ class LegalDocument(Base):
     __tablename__ = "legal_documents"
     __table_args__ = (
         Index("ix_legal_documents_project_created", "project_id", "created_at"),
+        Index("ix_legal_documents_contract", "contract_id"),
     )
 
     document_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -469,6 +470,88 @@ class LegalDocument(Base):
     pdf_path: Mapped[str] = mapped_column(String(512), nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     notification_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Логическая связь с договором (без FK): документ может предшествовать
+    # записи contracts и переживать ее.
+    contract_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class Contract(Base):
+    """Договор с участником (Фаза 4): черновик → отправка → подпись.
+
+    kind — contract | amendment; status — статусная машина
+    partner_server.contracts. Жизненный цикл append-only фиксируется в
+    ContractEvent, сами договоры не удаляются.
+    """
+
+    __tablename__ = "contracts"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('draft','sent','viewed','signed','declined','expired')",
+            name="ck_contracts_status",
+        ),
+        CheckConstraint(
+            "kind IN ('contract','amendment')",
+            name="ck_contracts_kind",
+        ),
+        Index("ix_contracts_tenant_status", "tenant_id", "status"),
+        Index("ix_contracts_project_status", "project_id", "status"),
+        Index("ix_contracts_participant_status", "participant_id", "status"),
+    )
+
+    contract_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.project_id"), nullable=False
+    )
+    participant_id: Mapped[str] = mapped_column(
+        ForeignKey("participants.participant_id"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(32), default="contract")
+    status: Mapped[str] = mapped_column(String(16), default="draft")
+    template_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    document_id: Mapped[str | None] = mapped_column(
+        ForeignKey("legal_documents.document_id"), nullable=True
+    )
+    recipient: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sent_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    viewed_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    signed_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    declined_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    expires_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reminder_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    signed_file: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    signed_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decline_reason: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    updated_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class ContractEvent(Base):
+    """Append-only журнал событий договора (Фаза 4).
+
+    События не редактируются и не удаляются; тип — created/sent/viewed/
+    signed/declined/expired/reminded и т.п.
+    """
+
+    __tablename__ = "contract_events"
+    __table_args__ = (
+        Index(
+            "ix_contract_events_contract_created", "contract_id", "created_at"
+        ),
+        Index("ix_contract_events_tenant_project", "tenant_id", "project_id"),
+    )
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    contract_id: Mapped[str] = mapped_column(
+        ForeignKey("contracts.contract_id"), nullable=False
+    )
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    type: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload_json: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)
 
 

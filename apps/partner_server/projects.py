@@ -856,6 +856,57 @@ def remove_project_member(
     )
 
 
+# ---------- индивидуальные ставки ----------
+
+
+def create_participant_rate(
+    db: Session,
+    project: models.Project,
+    *,
+    participant_id: str,
+    effective_from: str,
+    value_cents: int,
+    reason: str,
+    approved_by: str,
+) -> models.ParticipantRate | None:
+    """Создать индивидуальную ставку; None — такая дата уже задана.
+
+    Заднее число запрещено (V-04): дата сравнивается с сегодняшним днем по
+    часовому поясу проекта. Уникальность `(project_id, participant_id,
+    effective_from)` проверяется до вставки и ловится на IntegrityError.
+    """
+    today = _local_today(project.timezone)
+    if effective_from < today:
+        raise ProjectError(
+            "version_backdated",
+            f"effective_from {effective_from} раньше сегодня ({today}): "
+            "заднее число запрещено (V-04)",
+            422,
+        )
+    existing = db.get(
+        models.ParticipantRate,
+        (project.project_id, participant_id, effective_from),
+    )
+    if existing is not None:
+        return None
+    row = models.ParticipantRate(
+        project_id=project.project_id,
+        participant_id=participant_id,
+        effective_from=effective_from,
+        value_cents=value_cents,
+        reason=reason,
+        approved_by=approved_by,
+        created_at=_now_iso(),
+    )
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return None
+    return row
+
+
 # ---------- сериализация ----------
 
 

@@ -1,0 +1,168 @@
+{% if saved %}<div class="alert alert--ok" role="status">Договор создан.</div>{% endif %}
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+{% if project.archived_at %}<p class="archived-note">Проект в архиве: создание и изменение договоров недоступны.</p>{% endif %}
+
+<section class="panel">
+  <h2>Договоры</h2>
+  <form class="toolbar" method="get" action="/app/projects/{{ project.project_id }}">
+    <input type="hidden" name="tab" value="contracts">
+    <input type="hidden" name="month" value="{{ month }}">
+    <label class="field">
+      <span>Статус</span>
+      <select name="contract_status">
+        <option value="">Все статусы</option>
+        {% for code, label in contracts_statuses.items() %}
+        <option value="{{ code }}"{% if code == contract_status %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field">
+      <span>Участник</span>
+      <select name="contract_participant">
+        <option value="">Все участники</option>
+        {% for row in members %}
+        <option value="{{ row.participant.participant_id }}"{% if row.participant.participant_id == contract_participant %} selected{% endif %}>{{ row.participant.display_name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button class="button button--ghost" type="submit">Показать</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2 class="section-title">Создать договор</h2>
+  {% if project.archived_at %}
+  <p class="muted">Создание договоров в архиве недоступно.</p>
+  {% else %}
+  <form class="form" method="post" action="/app/projects/{{ project.project_id }}/contracts">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="month" value="{{ month }}">
+    <div class="day-grid">
+      <label class="field">
+        <span>Участник</span>
+        <select name="participant_id">
+          {% for row in members %}
+          <option value="{{ row.participant.participant_id }}">{{ row.participant.display_name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span>Вид</span>
+        <select name="kind">
+          {% for code, label in contracts_kinds.items() %}
+          <option value="{{ code }}">{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span>Организация</span>
+        <input type="text" name="organization" value="{{ project.name }}">
+      </label>
+      <label class="field">
+        <span>Юридическое лицо</span>
+        <input type="text" name="legal_entity">
+      </label>
+      <label class="field">
+        <span>Юрисдикция</span>
+        <input type="text" name="jurisdiction">
+      </label>
+      <label class="field">
+        <span>Условия оплаты</span>
+        <input type="text" name="payment_terms">
+      </label>
+      <label class="field">
+        <span>Налоговые условия</span>
+        <input type="text" name="tax_terms">
+      </label>
+      <label class="field">
+        <span>Условия фиксации</span>
+        <input type="text" name="fixation_terms">
+      </label>
+      <label class="field">
+        <span>Приложение</span>
+        <input type="text" name="appendix_ref">
+      </label>
+      <label class="field">
+        <span>Действует с (для дополнения)</span>
+        <input type="date" name="effective_from">
+      </label>
+      <label class="field">
+        <span>Оценка проекта, ₽ (для дополнения)</span>
+        <input type="number" name="valuation_rub" min="0" step="1">
+      </label>
+      <label class="field">
+        <span>Основание (для дополнения)</span>
+        <input type="text" name="reason">
+      </label>
+      <label class="field">
+        <span>Утвердил (для дополнения)</span>
+        <input type="text" name="approved_by">
+      </label>
+    </div>
+    <div class="toolbar">
+      <button class="button" type="submit">Создать договор</button>
+    </div>
+  </form>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2 class="section-title">Реестр</h2>
+  {% if contracts_rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Участник</th>
+          <th scope="col">Вид</th>
+          <th scope="col">Статус</th>
+          <th scope="col">Отправлен</th>
+          <th scope="col">Подписан</th>
+          <th scope="col">Напоминание</th>
+          <th scope="col" class="actions">Действия</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in contracts_rows %}
+        <tr>
+          <td>{{ row.participant_name }}</td>
+          <td>{{ row.kind_label }}</td>
+          <td>
+            <span class="badge{% if row.status == 'draft' %} badge--muted{% elif row.status == 'sent' %} badge--info{% elif row.status == 'viewed' %} badge--warn{% elif row.status == 'signed' %} badge--ok{% elif row.status == 'declined' %} badge--danger{% else %} badge--muted{% endif %}">{{ row.status_label }}</span>
+          </td>
+          <td>{{ row.sent_at[:10] if row.sent_at else '—' }}</td>
+          <td>{{ row.signed_at[:10] if row.signed_at else '—' }}</td>
+          <td>{{ row.reminder_at[:10] if row.reminder_at else '—' }}</td>
+          <td class="actions">
+            <div class="member-actions">
+              <a class="button button--ghost" href="/app/contracts/{{ row.contract_id }}">Карточка</a>
+              {% if not project.archived_at %}
+              {% if row.status in ('draft', 'sent') %}
+              <form method="post" action="/app/contracts/{{ row.contract_id }}/send">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="button button--ghost" type="submit">{% if row.status == 'sent' %}Отправить снова{% else %}Отправить{% endif %}</button>
+              </form>
+              {% endif %}
+              {% if row.status in ('sent', 'viewed') %}
+              <form method="post" action="/app/contracts/{{ row.contract_id }}/remind">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="button button--ghost" type="submit">Напомнить</button>
+              </form>
+              <form method="post" action="/app/contracts/{{ row.contract_id }}/signed" enctype="multipart/form-data">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="file" name="file" accept="application/pdf" aria-label="Подписанный PDF">
+                <button class="button button--ghost" type="submit">Загрузить</button>
+              </form>
+              {% endif %}
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Договоров пока нет.</p>
+  {% endif %}
+</section>

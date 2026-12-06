@@ -2,12 +2,12 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 3.3 |
-| Дата | 2026-12-03 |
+| Версия | 3.4 |
+| Дата | 2026-12-05 |
 | Назначение | Полное описание архитектуры по модели C4: контекст, контейнеры, компоненты, ключевые потоки, API |
 | Аудитория | разработчик клиента и продукта |
-| Статус | approved — C4 L1–L3 сверен с кодом; добавлены Фазы 1–3 (кабинеты, проекты и люди, сводки и `/v1/me/*`) |
-| Связанные | data-model.md, connectors.md, agent-kit.md, time-accounting.md, ADR-0016, ADR-0017, ADR-0021, installation.md |
+| Статус | approved — C4 L1–L3 сверен с кодом; добавлены Фазы 1–4 (кабинеты, проекты и люди, сводки, договоры) |
+| Связанные | data-model.md, connectors.md, agent-kit.md, time-accounting.md, legal-module.md, ADR-0016, ADR-0017, ADR-0021, installation.md |
 | Заменяет | overview.md 1.0 (сокращенный обзор) |
 
 ## 1. Назначение и принципы
@@ -116,7 +116,8 @@ HTTP API: routes.py, connector_routes.py
    ├─ digests ─────────────▶ digest.py ──▶ day_records, adjustments, flags, repo_facts
    ├─ disputes ────────────▶ disputes.py ─▶ adjustments
    ├─ connectors ──────────▶ connectors.py ─▶ connector_events, repo_facts
-   └─ legal ───────────────▶ legal.py ──────▶ snapshots, gates, export
+   ├─ legal ───────────────▶ legal.py ──────▶ snapshots, gates, export
+   └─ contracts ───────────▶ contracts.py ──▶ contracts, contract_events, legal_documents
 ```
 
 | Компонент | Модуль | Ответственность и инварианты |
@@ -136,6 +137,8 @@ HTTP API: routes.py, connector_routes.py
 | Кабинеты ролей | `auth.py`, `web.py`, `auth_routes.py`, `app_routes.py`, `templates/` | `/app` — Jinja2 + HTMX + Alpine; cookie-сессия httpOnly (в БД sha256), CSRF, роли company_admin/director/developer/lawyer/accountant и флаг superadmin; `/auth/*` — вход, выход, приглашения, сброс; Bearer `/v1` не меняется |
 | Проекты и люди | `projects.py`, `people.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/projects*` и `/v1/people*` — cookie-сессия + CSRF; создание проекта одной транзакцией (политика v1, ставка, оценка, директор); команда `project_members`; приглашения; страницы `/app/projects*`, `/app/people` |
 | Сводки и мои данные (Фаза 3) | `insights.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | read-модели только агрегируют закрытые `day_records` и append-only `adjustments`, формулы/ставки/долю не пересчитывают; месячные метрики проекта, вкладки «Время и флаги» и «Деньги», страница дня с explain и спорами, «Мой вклад»/«Мои дни», `/v1/me/*` для роли `developer` |
+| Договоры (Фаза 4) | `contracts.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/contracts*` и `/v1/me/documents*` — cookie-сессия, мутации с CSRF; статусы `draft→sent→viewed→signed/declined/expired`, повторная отправка `sent→sent` и подпись напрямую из `sent`; PDF черновика и подписанный файл только из `PARTNER_LEGAL_DOCS_DIR`; история `contract_events` append-only и аудит; вкладка «Договоры» у manager/lawyer, карточка договора, `/app/documents` разработчика |
+| Индивидуальные ставки (Фаза 4) | `projects.py`, `app_routes.py`, `templates/` | редактор в «Команде»: текущая ставка участника, создание новой с даты, запрет заднего числа и дубликата, права manager и аудит; Bearer `/v1/participant-rates` не меняется |
 
 ## 5. Ключевые потоки
 
@@ -263,6 +266,41 @@ HTTP API: routes.py, connector_routes.py
    Архив (`POST /v1/projects/{id}/archive`) скрывает проект из списка по
    умолчанию; прямой просмотр и аудит работают, мутации запрещены.
 
+### 5.10 Договоры (Фаза 4)
+
+1. Manager/lawyer создает договор из карточки проекта; участник должен
+   входить в команду. По утвержденному шаблону рендерится PDF-черновик и
+   пишется `legal_documents` (связь `contract_id`); договор — `draft`.
+2. `POST /v1/contracts/{contract_id}/send` отправляет письмо, ставит статус `sent`,
+   `expires_at = now + PARTNER_CONTRACT_TTL_DAYS` (14) и
+   `reminder_at = now + PARTNER_CONTRACT_REMIND_DAYS` (3); повторная
+   отправка `sent → sent` пишет событие `resent`.
+3. Разработчик открывает `/app/documents`; скачивание черновика в статусе
+   `sent` переводит договор в `viewed` (побочный эффект просмотра) с
+   событием и записью в аудит.
+4. Напоминание допустимо только для `sent/viewed` и повторяет письмо со
+   ссылкой на `/app/documents`.
+5. Разработчик загружает подписанный PDF: расширение `.pdf`, magic
+   `%PDF-`, размер ≤ `PARTNER_CONTRACT_SIGNED_MAX_MB` (10 МБ); сервер сам
+   называет файл `signed/<contract_id>-signed.pdf` в каталоге документов и
+   хранит `signed_sha256`. Статус → `signed`; повторная загрузка → 409.
+6. Отказ (`declined`) требует причину 5…2000 символов. Просроченные
+   `sent/viewed` лениво переводятся в `expired` системным событием при
+   чтении реестра/карточки, отправке, напоминании и скачивании PDF; при
+   скачивании истечение применяется до отметки просмотра. Терминальные
+   статусы неизменяемы.
+7. Все переходы проверяются сервером, пишутся в `contract_events`
+   (append-only) и в аудит; PDF отдается с `nosniff` и `no-store` и
+   никогда не из `static`.
+
+### 5.11 Индивидуальные ставки (Фаза 4)
+
+1. На вкладке «Команда» manager видит текущую ставку участника и создает
+   новую с даты (`effective_from`); ставка действует только на новые дни.
+2. Заднее число и дубликат отклоняются; изменение проходит серверную
+   проверку роли, пишется в аудит, прежние начисления не меняются.
+3. Bearer-эндпоинт `/v1/participant-rates` остается без изменений.
+
 ## 6. API v1.3
 
 Краткая выжимка для клиента — [`api-reference.md`](api-reference.md)
@@ -286,16 +324,19 @@ HTTP API: routes.py, connector_routes.py
 | Коннекторы | `POST /v1/connectors/{forge}/webhook`, `POST /v1/connectors/{forge}/import`, `GET /v1/connectors/facts`, `GET /v1/connectors/events` |
 | Проекты | `GET/POST /v1/projects`, `GET/PATCH /v1/projects/{id}`, `POST /v1/projects/{id}/archive`, `GET/POST /v1/projects/{id}/members`, `PATCH/DELETE /v1/projects/{id}/members/{ref}` |
 | Люди | `GET/POST /v1/people`, `POST /v1/people/invite` |
-| Мои данные | `GET /v1/me/projects`, `GET /v1/me/contributions`, `GET /v1/me/days` |
+| Договоры | `GET/POST /v1/contracts`, `POST /v1/contracts/{contract_id}/send`, `POST /v1/contracts/{contract_id}/remind`, `POST /v1/contracts/{contract_id}/signed`, `GET /v1/contracts/{contract_id}/file` |
+| Мои данные | `GET /v1/me/projects`, `GET /v1/me/contributions`, `GET /v1/me/days`, `GET /v1/me/documents`, `POST /v1/me/documents/{contract_id}/signed`, `POST /v1/me/documents/{contract_id}/decline`, `GET /v1/me/documents/{contract_id}/file` |
 
 Все данные-эндпоинты требуют Bearer, кроме перечисленных открытых и
-ролевых cookie-эндпоинтов `/v1/projects*`, `/v1/people*`, `/v1/me/*`
-(см. ниже); вебхук коннектора аутентифицируется HMAC-подписью платформы,
-а не Bearer. `/auth/*` и страницы `/app/*` используют cookie-сессию
-кабинета и CSRF; ролевые JSON-эндпоинты `/v1/projects*`, `/v1/people*` и
-`/v1/me/*` также используют cookie-сессию; мутации `/v1/projects*` и
-`/v1/people*` требуют `X-CSRF-Token`, у `/v1/me/*` мутаций нет; остальной
-`/v1` продолжает требовать Bearer и не принимает cookie.
+ролевых cookie-эндпоинтов `/v1/projects*`, `/v1/people*`,
+`/v1/contracts*`, `/v1/me/*` (см. ниже); вебхук коннектора
+аутентифицируется HMAC-подписью платформы, а не Bearer. `/auth/*` и
+страницы `/app/*` используют cookie-сессию кабинета и CSRF; ролевые
+JSON-эндпоинты `/v1/projects*`, `/v1/people*`, `/v1/contracts*` и
+`/v1/me/documents*` также используют cookie-сессию; мутации
+`/v1/projects*`, `/v1/people*`, `/v1/contracts*` и
+`/v1/me/documents*` требуют `X-CSRF-Token`; остальной `/v1` продолжает
+требовать Bearer и не принимает cookie.
 Статическая страница `/dashboard` не содержит данных: она запрашивает их
 у `/v1` с токеном из `sessionStorage`.
 `project_id` в query сужает запрос до проекта tenant; без него берется
@@ -343,3 +384,4 @@ HTTP API: routes.py, connector_routes.py
 | 3.1 | 2026-12-01 | Фаза 1 кабинетов: `/app`, `/auth`, cookie-сессии, CSRF, приглашения, роли company_admin/developer/accountant, superadmin |
 | 3.2 | 2026-12-01 | Фаза 2: проекты и люди (`/v1/projects*`, `/v1/people*`, `/app/projects*`, `/app/people`), команда проекта, приглашение → принятие → participant |
 | 3.3 | 2026-12-03 | Фаза 3: месячные метрики, вкладки «Время и флаги»/«Деньги», день и explain, споры из UI, «Мой вклад»/«Мои дни», `/v1/me/*` |
+| 3.4 | 2026-12-05 | Фаза 4: договоры (`/v1/contracts*`, `/v1/me/documents*`), статусы и подписанный PDF, вкладка «Договоры», `/app/documents`, редактор индивидуальных ставок |

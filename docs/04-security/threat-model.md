@@ -2,10 +2,10 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 2.4 |
-| Дата | 2026-12-01 |
+| Версия | 2.5 |
+| Дата | 2026-12-05 |
 | Адаптирует | D7-threat-model прежней версии |
-| Связанные | time-accounting §9, data-model, ADR-0016, apps/partner_server/antifraud.py (реализация M5) |
+| Связанные | time-accounting §9, data-model, ADR-0016, apps/partner_server/antifraud.py (реализация M5), apps/partner_server/contracts.py (договоры, Фаза 4) |
 | Статус | Детекты M5 реализованы и покрыты красными тестами tests/test_antifraud.py (16 шт.); подпись устройств реализована в M9 (таблица devices, HMAC по heartbeat, PARTNER_REQUIRE_DEVICE_SIGN) |
 
 ## 1. Что защищаем
@@ -89,6 +89,25 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
   удалить (`last_director`, 409); проект не удаляется, а архивируется
   (`archived_at`), мутации архивного проекта запрещены, прямой просмотр и
   аудит сохраняются.
+- Договоры (Фаза 4): подписанный PDF принимается только от `sent/viewed`;
+  проверяются расширение `.pdf`, magic `%PDF-`, размер ≤
+  `PARTNER_CONTRACT_SIGNED_MAX_MB` (10 МБ) и непустое тело. Имя файла
+  генерирует сервер (`signed/<contract_id>-signed.pdf`) внутри
+  `PARTNER_LEGAL_DOCS_DIR`; путь резолвится и проверяется на вложенность в
+  каталог, поэтому traversal и произвольное имя невозможны. Выдача PDF —
+  только после проверки tenant и роли/владельца (чужой договор → 404 +
+  инцидент), с `Content-Type: application/pdf`,
+  `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`; файлы лежат
+  вне `static` и не раздаются статикой.
+- Договоры: жизненный цикл `sent → viewed → signed|declined|expired`,
+  а также прямая подпись/отказ/истечение из `sent`, проверяется серверно;
+  терминальные статусы неизменяемы, история
+  `contract_events` append-only, все действия и отказы — в аудите.
+  Побочный эффект просмотра: скачивание черновика разработчиком сначала
+  применяет ленивое истечение (`expire_due`); если договор всё ещё `sent`,
+  он переходит в `viewed` (событие + аудит), иначе файл отдаётся без смены
+  статуса. Сам `mark_viewed` вернул бы 409 вне `sent`/`viewed`, поэтому
+  файловые маршруты вызывают его только для `sent` после истечения.
 - Аудит (M5.4): append-only журнал audit_logs — кто, когда, старое/новое
   значение; инциденты (replay, duplicate_seq, cross_tenant_denied,
   rate_backdated) пишутся тем же механизмом; просмотр — GET /v1/audit.
@@ -110,6 +129,9 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
 | Мутация `/v1/projects` без CSRF | 403 `csrf_missing` | ★ test_create_project_api_duplicate_csrf_and_validation |
 | Последний директор проекта | 409 `last_director` | ★ test_project_members_and_last_director_guard |
 | Вывод имени проекта | HTML экранируется | ★ test_project_name_is_escaped |
+| Подписанный PDF: не-PDF/oversized | 422/413, файл не сохранен | ★ тесты договоров (Фаза 4) |
+| Чужой договор/файл | 404 + аудит (не 403) | ★ test_contract_api_tenant_isolation, test_developer_declines_and_cannot_touch_foreign |
+| Терминальный/повторно подписанный договор | 409, повтор не меняет файл | ★ тесты state machine |
 
 ## 6. Остаточные риски (приняты)
 
@@ -134,3 +156,4 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
 | 1.0 | 2026-11-13 | Адаптация D7: + атаки на время, красные тесты MVP |
 | 2.2 | 2026-11-14 | v1.2 tenant/RBAC: PARTNER_TENANT_TOKENS, project-scoped day records, фильтры списков (issue #4) |
 | 2.4 | 2026-12-01 | Фаза 2: cookie+CSRF для `/v1/projects*` и `/v1/people*`, 404 вместо 403 для чужих ID, приглашения, XSS autoescape, последний директор и архив |
+| 2.5 | 2026-12-05 | Фаза 4: контроль загрузки подписанного PDF (magic/размер/серверное имя/docs-dir), авторизация выдачи, `nosniff`/`no-store`, побочный эффект просмотра, append-only события |

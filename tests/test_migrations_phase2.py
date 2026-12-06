@@ -98,6 +98,15 @@ def test_sqlite_upgrade_from_0012_keeps_constraints(tmp_path, monkeypatch):
         }
         assert "user_id" in participant_columns
 
+        # Искусственная legacy-БД без legal_documents: contracts создается,
+        # но без FK на отсутствующую таблицу (иначе PostgreSQL отвергнет).
+        assert "contracts" in inspector.get_table_names()
+        contract_fks = {
+            fk["referred_table"]
+            for fk in inspector.get_foreign_keys("contracts")
+        }
+        assert "legal_documents" not in contract_fks
+
         with engine.connect() as conn:
             name_key = conn.execute(
                 sa.text(
