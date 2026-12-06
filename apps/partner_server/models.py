@@ -860,3 +860,48 @@ class Invitation(Base):
     invited_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)
     accepted_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class Payout(Base):
+    """Выплата участнику за месяц (Фаза 5).
+
+    Append/status-запись: planned → approved | cancelled, approved →
+    paid | cancelled; paid/cancelled терминальны. Статусная машина —
+    partner_server.accounting; удаление не предусмотрено, история
+    восстанавливается по timestamps и аудиту.
+    """
+
+    __tablename__ = "payouts"
+    __table_args__ = (
+        CheckConstraint("amount_cents > 0", name="ck_payouts_amount"),
+        CheckConstraint(
+            "status IN ('planned','approved','paid','cancelled')",
+            name="ck_payouts_status",
+        ),
+        Index("ix_payouts_tenant_status", "tenant_id", "status"),
+        Index("ix_payouts_project_month", "project_id", "month"),
+        Index("ix_payouts_participant_month", "participant_id", "month"),
+    )
+
+    payout_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # tenant без FK — как у прочих tenant-колонок; изоляция на API/UI.
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.project_id"), nullable=False
+    )
+    participant_id: Mapped[str] = mapped_column(
+        ForeignKey("participants.participant_id"), nullable=False
+    )
+    month: Mapped[str] = mapped_column(String(7), nullable=False)  # YYYY-MM
+    amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="planned")
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    approved_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    approved_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    paid_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    paid_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    cancelled_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    cancelled_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    cancel_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
