@@ -361,11 +361,24 @@ def _validate_amount(amount_cents: int) -> int:
 def _normalize_note(note: str | None) -> str:
     if note is None:
         return ""
-    if not isinstance(note, str) or len(note) > 1000:
+    if not isinstance(note, str):
         raise AccountingError(
             "payout_note_invalid", "Примечание — строка до 1000 символов", 422
         )
-    return note
+    text = note.strip()
+    if len(text) > 1000:
+        raise AccountingError(
+            "payout_note_invalid", "Примечание — строка до 1000 символов", 422
+        )
+    return text
+
+
+def _payout_month(month: str) -> str:
+    """Месяц YYYY-MM в едином контракте ошибок выплат (422)."""
+    try:
+        return service.parse_month(month)
+    except service.DomainError as err:
+        raise AccountingError(err.code, err.message, 422) from err
 
 
 def _require_transition(payout: models.Payout, target: str) -> None:
@@ -392,12 +405,16 @@ def create_payout(
 
     due считается по закрытым дням, корректировкам и уже созданным выплатам
     (planned/approved/paid). Отмененная выплата освобождает сумму.
+
+    Строка проекта блокируется на время проверки due: на PostgreSQL
+    параллельные создания в одном проекте сериализуются, SQLite
+    `FOR UPDATE` игнорирует.
     """
-    month = service.parse_month(month)
+    month = _payout_month(month)
     amount_cents = _validate_amount(amount_cents)
     note = _normalize_note(note)
 
-    project = db.get(models.Project, project_id)
+    project = db.get(models.Project, project_id, with_for_update=True)
     if project is None or project.tenant_id != tenant_id:
         raise AccountingError("project_not_found", "Проект не найден", 404)
     participant = db.get(models.Participant, participant_id)
@@ -456,6 +473,9 @@ def create_payout(
 def approve_payout(
     db: Session, payout: models.Payout, *, actor: str
 ) -> models.Payout:
+    payout = db.get(models.Payout, payout.payout_id, with_for_update=True)
+    if payout is None:
+        raise AccountingError("payout_not_found", "Выплата не найдена", 404)
     _require_transition(payout, "approved")
     now = _now_iso()
     payout.status = "approved"
@@ -466,6 +486,9 @@ def approve_payout(
 
 
 def mark_paid(db: Session, payout: models.Payout, *, actor: str) -> models.Payout:
+    payout = db.get(models.Payout, payout.payout_id, with_for_update=True)
+    if payout is None:
+        raise AccountingError("payout_not_found", "Выплата не найдена", 404)
     _require_transition(payout, "paid")
     now = _now_iso()
     payout.status = "paid"
@@ -478,6 +501,9 @@ def mark_paid(db: Session, payout: models.Payout, *, actor: str) -> models.Payou
 def cancel_payout(
     db: Session, payout: models.Payout, *, reason: str, actor: str
 ) -> models.Payout:
+    payout = db.get(models.Payout, payout.payout_id, with_for_update=True)
+    if payout is None:
+        raise AccountingError("payout_not_found", "Выплата не найдена", 404)
     _require_transition(payout, "cancelled")
     text = reason.strip() if isinstance(reason, str) else ""
     if not 5 <= len(text) <= 1000:
@@ -504,6 +530,14 @@ def list_payouts(
     participant_id: str | None = None,
     status: str | None = None,
 ) -> list[models.Payout]:
+    if month is not None:
+        month = _payout_month(month)
+    if status is not None and status not in PAYOUT_STATUSES:
+        raise AccountingError(
+            "payout_status_invalid",
+            f"недопустимый статус выплаты {status!r}",
+            422,
+        )
     stmt = select(models.Payout).where(models.Payout.tenant_id == tenant_id)
     if month is not None:
         stmt = stmt.where(models.Payout.month == month)

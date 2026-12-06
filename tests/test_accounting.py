@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from partner_server import accounting, models, service
+from partner_server import accounting, models
 
 
 def _add_day(
@@ -626,6 +626,17 @@ def test_payout_status_transitions(factory):
             )
         assert exc.value.code == "payout_status_invalid"
 
+        for action in (
+            lambda: accounting.approve_payout(
+                s, cancelled, actor="user:dir-1"
+            ),
+            lambda: accounting.mark_paid(s, cancelled, actor="user:dir-1"),
+        ):
+            with pytest.raises(accounting.AccountingError) as exc:
+                action()
+            assert exc.value.code == "payout_status_invalid"
+            assert exc.value.status == 409
+
         approved_then_cancelled = accounting.cancel_payout(
             s,
             accounting.approve_payout(
@@ -649,6 +660,17 @@ def test_payout_status_transitions(factory):
                 s, short, reason="x" * 1001, actor="user:acc-1"
             )
         assert exc.value.code == "payout_reason_invalid"
+
+        # Точные границы причины: 5 и 1000 символов допустимы.
+        min_reason = accounting.cancel_payout(
+            s, short, reason="x" * 5, actor="user:acc-1"
+        )
+        assert min_reason.cancel_reason == "x" * 5
+
+        max_reason = accounting.cancel_payout(
+            s, _create_payout(s, 1_000), reason="x" * 1000, actor="user:acc-1"
+        )
+        assert max_reason.cancel_reason == "x" * 1000
 
 
 def test_payout_rejects_foreign_non_member_and_zero_cash(factory):
@@ -680,10 +702,22 @@ def test_payout_rejects_foreign_non_member_and_zero_cash(factory):
                 participant_id="dev4", tenant_id="fonii", display_name="Без дней"
             )
         )
+        s.add(
+            models.Participant(
+                participant_id="dev5",
+                tenant_id="fonii",
+                display_name="Удалён из команды",
+            )
+        )
         _add_project(s, "nocash", "Без наличных")
         _add_member(s)
         _add_member(s, "dev3")
         _add_member(s, "dev4")
+        _add_member(
+            s,
+            "dev5",
+            removed_at="2026-11-01T00:00:00+00:00",
+        )
         _add_member(s, "dev1", project_id="nocash")
         _add_day(s)
         _add_day(
@@ -724,6 +758,11 @@ def test_payout_rejects_foreign_non_member_and_zero_cash(factory):
         assert exc.value.code == "participant_inactive"
         assert exc.value.status == 422
 
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 1_000, participant_id="dev5")
+        assert exc.value.code == "participant_not_in_project"
+        assert exc.value.status == 422
+
         # Участник в команде, но без закрытых дней: начислений нет.
         with pytest.raises(accounting.AccountingError) as exc:
             _create_payout(s, 1_000, participant_id="dev4")
@@ -751,9 +790,10 @@ def test_payout_validates_month_amount_and_note(factory):
         _add_day(s)
         s.commit()
 
-        with pytest.raises(service.DomainError) as exc:
+        with pytest.raises(accounting.AccountingError) as exc:
             _create_payout(s, 1_000, month="2026-13")
         assert exc.value.code == "bad_month"
+        assert exc.value.status == 422
 
         for bad_amount in (0, -1, "1000", True):
             with pytest.raises(accounting.AccountingError) as exc:
@@ -765,6 +805,13 @@ def test_payout_validates_month_amount_and_note(factory):
             _create_payout(s, 1_000, note="x" * 1001)
         assert exc.value.code == "payout_note_invalid"
         assert exc.value.status == 422
+
+        # Точная граница 1000 символов и обрезка пробелов.
+        max_note = _create_payout(s, 1_000, note="x" * 1000)
+        assert max_note.note == "x" * 1000
+
+        spaced = _create_payout(s, 1_000, note="  заметка  ")
+        assert spaced.note == "заметка"
 
         stored = _create_payout(s, 1_000, note=None)
         assert stored.note == ""
@@ -900,6 +947,43 @@ def test_list_payouts_filters_and_order(factory):
             "pay-tie-a",
         ]
 
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.list_payouts(s, tenant_id="fonii", month="2026-13")
+        assert exc.value.code == "bad_month"
+        assert exc.value.status == 422
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.list_payouts(s, tenant_id="fonii", status="bogus")
+        assert exc.value.code == "payout_status_invalid"
+        assert exc.value.status == 422
+
+        assert accounting.list_payouts(
+            s, tenant_id="fonii", status="planned"
+        )
+
+
+def test_approved_and_paid_payouts_consume_due(factory):
+    with factory() as s:
+        _add_member(s)
+        _add_day(s)
+        s.commit()
+
+        approved = _create_payout(s, 10_000)
+        accounting.approve_payout(s, approved, actor="user:dir-1")
+
+        paid = _create_payout(s, 10_000)
+        accounting.approve_payout(s, paid, actor="user:dir-1")
+        accounting.mark_paid(s, paid, actor="user:dir-1")
+
+        # planned/approved/paid вместе занимают 20_000 из 30_000.
+        remaining = _create_payout(s, 10_000)
+        assert remaining.status == "planned"
+        assert remaining.amount_cents == 10_000
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 1)
+        assert exc.value.code == "payout_exceeds_due"
+
 
 def test_serialize_payout_names_labels_and_rub(factory):
     with factory() as s:
@@ -921,7 +1005,7 @@ def test_serialize_payout_names_labels_and_rub(factory):
         assert data["amount_cents"] == 12_345
         assert data["amount_rub"] == "123.45"
         assert data["status"] == "paid"
-        assert data["status_label"] == accounting.PAYOUT_STATUS_LABELS["paid"]
+        assert data["status_label"] == "Выплачена"
         assert data["note"] == "заметка"
         assert data["created_by"] == "user:acc-1"
         assert data["created_at"]
@@ -941,7 +1025,25 @@ def test_serialize_payout_names_labels_and_rub(factory):
         )
         data = accounting.serialize_payout(s, cancelled)
         assert data["status"] == "cancelled"
-        assert data["status_label"] == accounting.PAYOUT_STATUS_LABELS["cancelled"]
+        assert data["status_label"] == "Отменена"
         assert data["cancelled_by"] == "user:dir-1"
         assert data["cancelled_at"]
         assert data["cancel_reason"] == "участник ушёл"
+
+        # Fallback имён, если строк проекта/участника уже нет в БД.
+        orphan = models.Payout(
+            payout_id="pay-orphan",
+            tenant_id="fonii",
+            project_id="missing-project",
+            participant_id="missing-participant",
+            month="2026-11",
+            amount_cents=500,
+            status="planned",
+            note="",
+            created_by="user:acc-1",
+            created_at="2026-12-06T00:00:00+00:00",
+        )
+        data = accounting.serialize_payout(s, orphan)
+        assert data["project_name"] == "missing-project"
+        assert data["participant_name"] == "missing-participant"
+        assert data["amount_rub"] == "5"
