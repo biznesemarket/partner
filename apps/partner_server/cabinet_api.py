@@ -25,12 +25,13 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import (
+    accounting,
     audit,
     contracts,
     insights,
@@ -45,12 +46,17 @@ from .config import settings
 from .db import get_db
 
 DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
+MONTH_PATTERN = r"^\d{4}-\d{2}$"
 PROJECT_ROLE_PATTERN = r"^(director|developer|lawyer|accountant)$"
 MEMBERSHIP_ROLE_PATTERN = (
     r"^(company_admin|director|developer|lawyer|accountant)$"
 )
 MANAGER_ROLES = ("company_admin", "director")
+ACCOUNTING_ROLES = ("company_admin", "director", "accountant")
 CONTRACT_ROLES = ("company_admin", "director", "lawyer")
+PAYOUT_STATUS_PATTERN = (
+    r"^(" + "|".join(accounting.PAYOUT_STATUSES) + r")$"
+)
 CONTRACT_STATUS_PATTERN = (
     r"^(" + "|".join(contracts.CONTRACT_STATUSES) + r")$"
 )
@@ -112,6 +118,18 @@ class ContractCreateIn(BaseModel):
 
 class ContractDeclineIn(BaseModel):
     reason: str = Field(min_length=5, max_length=2000)
+
+
+class PayoutCreateIn(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    participant_id: str = Field(min_length=1, max_length=64)
+    month: str = Field(pattern=r"^\d{4}-\d{2}$")
+    amount_cents: int = Field(gt=0)
+    note: str = Field(default="", max_length=1000)
+
+
+class PayoutCancelIn(BaseModel):
+    reason: str = Field(min_length=5, max_length=1000)
 
 
 # ---------- зависимости и ошибки ----------
@@ -296,6 +314,60 @@ def _raise_contract_error(err: contracts.ContractError):
     raise HTTPException(
         err.status, {"code": err.code, "detail": err.message}
     ) from err
+
+
+def _raise_accounting_error(err: accounting.AccountingError):
+    raise HTTPException(
+        err.status, {"code": err.code, "detail": err.message}
+    ) from err
+
+
+def _accounting_month(
+    db: Session, month: str | None, project: models.Project | None
+) -> str:
+    """Явный месяц или текущий: в поясе проекта, иначе UTC."""
+    if month is not None:
+        return month
+    return accounting.default_month(
+        db, project.project_id if project is not None else None
+    )
+
+
+def _check_participant_filter(
+    db: Session, context: web.AuthContext, participant_id: str | None
+) -> None:
+    """Чужой участник в фильтре — 404 и access.denied, до запроса данных."""
+    if participant_id is not None:
+        _ensure_members_in_tenant(db, context, [participant_id])
+
+
+def _payout_or_404(
+    db: Session, context: web.AuthContext, payout_id: str
+) -> models.Payout:
+    """Выплата компании; чужой tenant — инцидент и 404."""
+    assert context.tenant is not None
+    payout = db.get(models.Payout, payout_id)
+    if payout is None:
+        raise HTTPException(
+            404, {"code": "payout_not_found", "detail": "Выплата не найдена"}
+        )
+    if payout.tenant_id != context.tenant.tenant_id:
+        audit.incident(
+            db,
+            code="cross_tenant_denied",
+            entity="payouts",
+            entity_id=payout_id,
+            meta={
+                "tenant": context.tenant.tenant_id,
+                "payout_tenant": payout.tenant_id,
+            },
+            tenant_id=context.tenant.tenant_id,
+            project_id=payout.project_id,
+        )
+        raise HTTPException(
+            404, {"code": "payout_not_found", "detail": "Выплата не найдена"}
+        )
+    return payout
 
 
 def _contract_or_404(
@@ -1049,6 +1121,365 @@ def me_days_api(
         month,
         project_id=project_id,
     )
+
+# ---------- бухгалтерия: начисления и выплаты ----------
+
+
+@router.get("/accounting/summary", tags=["accounting"])
+def accounting_summary_api(
+    month: str | None = Query(default=None, pattern=MONTH_PATTERN),
+    project_id: str | None = None,
+    context: web.AuthContext = Depends(company_roles(*ACCOUNTING_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Сводные начисления месяца; чужой проект — 404 и инцидент."""
+    assert context.tenant is not None
+    project = (
+        _project_for_context(db, context, project_id)
+        if project_id is not None
+        else None
+    )
+    try:
+        month = _accounting_month(db, month, project)
+        result = accounting.month_accruals(
+            db,
+            tenant_id=context.tenant.tenant_id,
+            month=month,
+            project_id=project_id,
+        )
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    return {"month": month, "project_id": project_id, "totals": result["totals"]}
+
+
+@router.get("/accounting/accruals", tags=["accounting"])
+def accounting_accruals_api(
+    month: str | None = Query(default=None, pattern=MONTH_PATTERN),
+    project_id: str | None = None,
+    participant_id: str | None = None,
+    context: web.AuthContext = Depends(company_roles(*ACCOUNTING_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Строки и итоги начислений месяца с фильтрами проекта/участника."""
+    assert context.tenant is not None
+    project = (
+        _project_for_context(db, context, project_id)
+        if project_id is not None
+        else None
+    )
+    _check_participant_filter(db, context, participant_id)
+    try:
+        month = _accounting_month(db, month, project)
+        result = accounting.month_accruals(
+            db,
+            tenant_id=context.tenant.tenant_id,
+            month=month,
+            project_id=project_id,
+            participant_id=participant_id,
+        )
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    return {
+        "month": month,
+        "project_id": project_id,
+        "participant_id": participant_id,
+        "rows": result["rows"],
+        "totals": result["totals"],
+    }
+
+
+@router.get("/accounting/export", tags=["accounting"])
+def accounting_export_api(
+    format: str = Query(default="csv", pattern=r"^(csv|xlsx)$"),
+    month: str | None = Query(default=None, pattern=MONTH_PATTERN),
+    project_id: str | None = None,
+    context: web.AuthContext = Depends(company_roles(*ACCOUNTING_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Выгрузка начислений CSV/XLSX; GET не мутирует, поэтому без CSRF."""
+    assert context.tenant is not None
+    project = (
+        _project_for_context(db, context, project_id)
+        if project_id is not None
+        else None
+    )
+    try:
+        month = _accounting_month(db, month, project)
+        result = accounting.month_accruals(
+            db,
+            tenant_id=context.tenant.tenant_id,
+            month=month,
+            project_id=project_id,
+        )
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    table = accounting.export_table(result)
+    if format == "xlsx":
+        content = accounting.xlsx_bytes(table)
+        media_type = (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    else:
+        content = accounting.csv_bytes(table)
+        media_type = "text/csv"
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="accounting",
+        entity_id=f"{month}:{format}",
+        action="accounting.export",
+        meta={"month": month, "format": format, "project_id": project_id},
+        tenant_id=context.tenant.tenant_id,
+        project_id=project_id,
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="accounting-{month}.{format}"'
+            ),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/payouts", tags=["payouts"])
+def list_payouts_api(
+    month: str | None = Query(default=None, pattern=MONTH_PATTERN),
+    project_id: str | None = None,
+    participant_id: str | None = None,
+    status: str | None = Query(default=None, pattern=PAYOUT_STATUS_PATTERN),
+    context: web.AuthContext = Depends(company_roles(*ACCOUNTING_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Реестр выплат компании с фильтрами месяца, проекта и участника."""
+    assert context.tenant is not None
+    project = (
+        _project_for_context(db, context, project_id)
+        if project_id is not None
+        else None
+    )
+    _check_participant_filter(db, context, participant_id)
+    try:
+        month = _accounting_month(db, month, project)
+        rows = accounting.list_payouts(
+            db,
+            tenant_id=context.tenant.tenant_id,
+            month=month,
+            project_id=project_id,
+            participant_id=participant_id,
+            status=status,
+        )
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    return {"payouts": [accounting.serialize_payout(db, row) for row in rows]}
+
+
+@router.post("/payouts", tags=["payouts"], status_code=201)
+def create_payout_api(
+    payload: PayoutCreateIn,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*ACCOUNTING_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Создать запланированную выплату в пределах доступного начисления."""
+    _csrf(request, context)
+    assert context.tenant is not None
+    _project_for_context(db, context, payload.project_id)
+    _ensure_members_in_tenant(db, context, [payload.participant_id])
+    try:
+        payout = accounting.create_payout(
+            db,
+            tenant_id=context.tenant.tenant_id,
+            project_id=payload.project_id,
+            participant_id=payload.participant_id,
+            month=payload.month,
+            amount_cents=payload.amount_cents,
+            note=payload.note,
+            actor=_actor(context),
+        )
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="payouts",
+        entity_id=payout.payout_id,
+        action="payout.create",
+        new_value={
+            "status": payout.status,
+            "amount_cents": payout.amount_cents,
+            "month": payout.month,
+        },
+        tenant_id=payout.tenant_id,
+        project_id=payout.project_id,
+    )
+    return {"payout": accounting.serialize_payout(db, payout)}
+
+
+@router.post("/payouts/{payout_id}/approve", tags=["payouts"])
+def approve_payout_api(
+    payout_id: str,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Утвердить плановую выплату (только company_admin/director)."""
+    _csrf(request, context)
+    payout = _payout_or_404(db, context, payout_id)
+    previous = payout.status
+    try:
+        payout = accounting.approve_payout(
+            db, payout, actor=_actor(context)
+        )
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="payouts",
+        entity_id=payout.payout_id,
+        action="payout.approve",
+        old_value={"status": previous},
+        new_value={"status": payout.status},
+        tenant_id=payout.tenant_id,
+        project_id=payout.project_id,
+    )
+    return {"payout": accounting.serialize_payout(db, payout)}
+
+
+@router.post("/payouts/{payout_id}/paid", tags=["payouts"])
+def pay_payout_api(
+    payout_id: str,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*MANAGER_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Отметить утверждённую выплату выплаченной (только manager-роли)."""
+    _csrf(request, context)
+    payout = _payout_or_404(db, context, payout_id)
+    previous = payout.status
+    try:
+        payout = accounting.mark_paid(db, payout, actor=_actor(context))
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="payouts",
+        entity_id=payout.payout_id,
+        action="payout.paid",
+        old_value={"status": previous},
+        new_value={"status": payout.status},
+        tenant_id=payout.tenant_id,
+        project_id=payout.project_id,
+    )
+    return {"payout": accounting.serialize_payout(db, payout)}
+
+
+@router.post("/payouts/{payout_id}/cancel", tags=["payouts"])
+def cancel_payout_api(
+    payout_id: str,
+    payload: PayoutCancelIn,
+    request: Request,
+    context: web.AuthContext = Depends(company_roles(*ACCOUNTING_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Отменить выплату; бухгалтер может отменять только плановую."""
+    _csrf(request, context)
+    payout = _payout_or_404(db, context, payout_id)
+    if context.role == "accountant" and payout.status != "planned":
+        assert context.tenant is not None
+        audit.record(
+            db,
+            actor=_actor(context),
+            entity="payouts",
+            entity_id=payout.payout_id,
+            action="access.denied",
+            tenant_id=context.tenant.tenant_id,
+            project_id=payout.project_id,
+            meta={
+                "role": context.role,
+                "reason": "accountant_cancel_non_planned",
+                "status": payout.status,
+            },
+        )
+        raise HTTPException(
+            403,
+            {
+                "code": "role_denied",
+                "detail": "Бухгалтер может отменить только плановую выплату",
+            },
+        )
+    previous = payout.status
+    try:
+        payout = accounting.cancel_payout(
+            db, payout, reason=payload.reason, actor=_actor(context)
+        )
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="payouts",
+        entity_id=payout.payout_id,
+        action="payout.cancel",
+        old_value={"status": previous},
+        new_value={"status": payout.status},
+        tenant_id=payout.tenant_id,
+        project_id=payout.project_id,
+    )
+    return {"payout": accounting.serialize_payout(db, payout)}
+
+
+@router.get("/me/payments", tags=["me"])
+def me_payments_api(
+    month: str | None = Query(default=None, pattern=MONTH_PATTERN),
+    context: web.AuthContext = Depends(developer_access),
+    db: Session = Depends(get_db),
+):
+    """Свои начисления и выплаты разработчика; без карточки — пусто."""
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    participant = _developer_participant(db, context)
+    try:
+        month = _accounting_month(db, month, None)
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    if participant is None:
+        return {
+            "month": month,
+            "participant_id": None,
+            "rows": [],
+            "totals": accounting._accrual_totals([]),
+            "payouts": [],
+        }
+    participant_id = participant.participant_id
+    try:
+        result = accounting.month_accruals(
+            db,
+            tenant_id=tenant_id,
+            month=month,
+            participant_id=participant_id,
+        )
+        payouts = accounting.list_payouts(
+            db,
+            tenant_id=tenant_id,
+            month=month,
+            participant_id=participant_id,
+        )
+    except accounting.AccountingError as err:
+        _raise_accounting_error(err)
+    return {
+        "month": month,
+        "participant_id": participant_id,
+        "rows": result["rows"],
+        "totals": result["totals"],
+        "payouts": [accounting.serialize_payout(db, row) for row in payouts],
+    }
+
 
 # ---------- договоры: API менеджеров и юриста ----------
 
