@@ -11,11 +11,16 @@
 """
 from __future__ import annotations
 
+import csv
+import io
 import uuid
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
+from openpyxl import Workbook
+from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -335,6 +340,124 @@ def month_accruals(
         )
     )
     return {"month": month, "rows": rows, "totals": _accrual_totals(rows)}
+
+
+# ---------- экспорт ----------
+
+EXPORT_HEADERS = [
+    "Месяц",
+    "Проект",
+    "Участник",
+    "Дней",
+    "Часов",
+    "Начислено, ₽",
+    "Денежная часть, ₽",
+    "Доля, %",
+    "Снапшот, %",
+    "Δ доли, п.п.",
+    "Запланировано, ₽",
+    "Утверждено, ₽",
+    "Выплачено, ₽",
+    "К выплате, ₽",
+]
+_EXPORT_MONEY = Decimal("0.01")
+_EXPORT_XLSX_WIDTHS = (10, 26, 26, 7, 9, 16, 18, 10, 11, 12, 18, 17, 15, 15)
+_EXPORT_AMOUNT_COLUMNS = (6, 7, 11, 12, 13, 14)
+_EXPORT_PCT_COLUMNS = (8, 9, 10)
+_EXPORT_HOURS_COLUMN = 5
+
+
+def _safe_text(value):
+    """Защита от формул: текст с =/+/−/@ получает ведущий апостроф."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@"):
+        return "'" + value
+    return value
+
+
+def _export_money(cents: int) -> Decimal:
+    return (Decimal(cents or 0) / 100).quantize(
+        _EXPORT_MONEY, rounding=ROUND_HALF_UP
+    )
+
+
+def _export_hours(seconds: int) -> Decimal:
+    return (Decimal(seconds or 0) / 3600).quantize(
+        _EXPORT_MONEY, rounding=ROUND_HALF_UP
+    )
+
+
+def _export_pct(value) -> Decimal | str:
+    if value in (None, ""):
+        return ""
+    return Decimal(str(value)).quantize(PCT)
+
+
+def export_table(accruals: dict) -> list[list[object]]:
+    """Строки выгрузки начислений без итоговой строки (итоги — в API)."""
+    month = _safe_text(accruals.get("month") or "")
+    table: list[list[object]] = []
+    for row in accruals.get("rows", []):
+        table.append(
+            [
+                month,
+                _safe_text(row.get("project_name") or ""),
+                _safe_text(row.get("participant_name") or ""),
+                int(row.get("days") or 0),
+                _export_hours(row.get("paid_seconds") or 0),
+                _export_money(row.get("effective_amount_cents") or 0),
+                _export_money(row.get("cash_accrued_cents") or 0),
+                _export_pct(row.get("share_pct")),
+                _export_pct(row.get("snapshot_share_pct")),
+                _export_pct(row.get("snapshot_share_delta_pct")),
+                _export_money(row.get("planned_cents") or 0),
+                _export_money(row.get("approved_cents") or 0),
+                _export_money(row.get("paid_cents") or 0),
+                _export_money(row.get("due_cents") or 0),
+            ]
+        )
+    return table
+
+
+def csv_bytes(rows: list[list[object]]) -> bytes:
+    """CSV с BOM и `;` для Excel: детерминированный порядок строк."""
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, delimiter=";", lineterminator="\r\n")
+    writer.writerow(EXPORT_HEADERS)
+    for row in rows:
+        writer.writerow([_safe_text(cell) for cell in row])
+    return ("\ufeff" + buffer.getvalue()).encode("utf-8")
+
+
+def xlsx_bytes(rows: list[list[object]]) -> bytes:
+    """XLSX-книга «Выплаты»: числовые суммы, безопасный текст, ширины."""
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Выплаты"
+    sheet.append(EXPORT_HEADERS)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+    for row in rows:
+        sheet.append(
+            [
+                float(cell) if isinstance(cell, Decimal) else _safe_text(cell)
+                for cell in row
+            ]
+        )
+    for index, width in enumerate(_EXPORT_XLSX_WIDTHS, start=1):
+        sheet.column_dimensions[get_column_letter(index)].width = width
+    for row_index in range(2, sheet.max_row + 1):
+        for column in _EXPORT_AMOUNT_COLUMNS:
+            sheet.cell(row=row_index, column=column).number_format = "0.00"
+        for column in _EXPORT_PCT_COLUMNS:
+            sheet.cell(row=row_index, column=column).number_format = "0.0000"
+        sheet.cell(
+            row=row_index, column=_EXPORT_HOURS_COLUMN
+        ).number_format = "0.00"
+    sheet.freeze_panes = "A2"
+    stream = io.BytesIO()
+    workbook.save(stream)
+    workbook.close()
+    return stream.getvalue()
 
 
 # ---------- выплаты ----------

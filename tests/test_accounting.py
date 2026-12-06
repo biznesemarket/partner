@@ -1,5 +1,7 @@
+import csv
 from datetime import datetime, timezone
 from decimal import Decimal
+from io import BytesIO, StringIO
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -1078,3 +1080,181 @@ def test_serialize_payout_names_labels_and_rub(factory):
         assert data["project_name"] == "missing-project"
         assert data["participant_name"] == "missing-participant"
         assert data["amount_rub"] == "5"
+
+
+EXPORT_HEADERS = [
+    "Месяц",
+    "Проект",
+    "Участник",
+    "Дней",
+    "Часов",
+    "Начислено, ₽",
+    "Денежная часть, ₽",
+    "Доля, %",
+    "Снапшот, %",
+    "Δ доли, п.п.",
+    "Запланировано, ₽",
+    "Утверждено, ₽",
+    "Выплачено, ₽",
+    "К выплате, ₽",
+]
+
+
+def test_export_table_headers_values_and_no_totals(factory):
+    with factory() as s:
+        s.add(
+            models.Project(
+                project_id="alpha",
+                tenant_id="fonii",
+                name="Альфа",
+                timezone="Europe/Moscow",
+                forge="github",
+            )
+        )
+        s.add(
+            models.Participant(
+                participant_id="dev2", tenant_id="fonii", display_name="Яков"
+            )
+        )
+        _add_day(s, "d1", share="0.004")
+        _add_day(s, "d2", participant_id="dev2", share="0.002")
+        _add_day(
+            s, "d3", project_id="alpha", participant_id="dev2", share="0.003"
+        )
+        _add_snapshot(
+            s,
+            "partner",
+            "2026-11",
+            [
+                {
+                    "participant_id": "dev1",
+                    "share_pct": "0.5000",
+                    "amount_cents": 100_000,
+                },
+                {
+                    "participant_id": "dev2",
+                    "share_pct": "0.2500",
+                    "amount_cents": 100_000,
+                },
+            ],
+        )
+        s.commit()
+        accruals = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="partner"
+        )
+        alpha = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="alpha"
+        )
+
+    assert accounting.EXPORT_HEADERS == EXPORT_HEADERS
+    table = accounting.export_table(accruals)
+    assert len(table) == 2
+    assert len(table[0]) == len(EXPORT_HEADERS)
+    assert table[0] == [
+        "2026-11",
+        "Партнер",
+        "Разработчик",
+        1,
+        Decimal("1.00"),
+        Decimal("1000.00"),
+        Decimal("300.00"),
+        Decimal("0.4000"),
+        Decimal("0.5000"),
+        Decimal("-0.1000"),
+        Decimal("0.00"),
+        Decimal("0.00"),
+        Decimal("0.00"),
+        Decimal("300.00"),
+    ]
+    assert table[1][2] == "Яков"
+    assert table[1][9] == Decimal("-0.0500")
+
+    total_accrued = Decimal(accruals["totals"]["effective_amount_cents"]) / 100
+    assert sum(row[5] for row in table) == total_accrued
+
+    alpha_table = accounting.export_table(alpha)
+    assert len(alpha_table) == 1
+    assert alpha_table[0][8] == ""
+    assert alpha_table[0][9] == ""
+
+
+def test_csv_bytes_bom_semicolon_and_formula_guard():
+    rows = [
+        [
+            "=1+1",
+            "+проект",
+            "-участник",
+            1,
+            Decimal("2.50"),
+            Decimal("10.00"),
+            Decimal("300.00"),
+            Decimal("0.5000"),
+            Decimal("0.2500"),
+            Decimal("-0.1000"),
+            Decimal("5.00"),
+            Decimal("0.00"),
+            Decimal("1.00"),
+            Decimal("100.00"),
+        ]
+    ]
+
+    blob = accounting.csv_bytes(rows)
+
+    assert blob.startswith(b"\xef\xbb\xbf")
+    assert b"\r\n" in blob
+    text = blob.decode("utf-8-sig")
+    records = list(csv.reader(StringIO(text, newline=""), delimiter=";"))
+    assert records[0] == EXPORT_HEADERS
+    assert len(records) == 2
+    assert len(records[1]) == len(EXPORT_HEADERS)
+    assert records[1][0] == "'=1+1"
+    assert records[1][1] == "'+проект"
+    assert records[1][2] == "'-участник"
+    assert records[1][3] == "1"
+    assert records[1][5] == "10.00"
+    assert records[1][7] == "0.5000"
+
+
+def test_xlsx_bytes_numeric_formula_guard_and_layout():
+    from openpyxl import load_workbook
+
+    rows = [
+        [
+            "=1+1",
+            "+проект",
+            "-участник",
+            1,
+            Decimal("2.50"),
+            Decimal("10.00"),
+            Decimal("300.00"),
+            Decimal("0.5000"),
+            "",
+            Decimal("-0.1000"),
+            Decimal("5.00"),
+            Decimal("0.00"),
+            Decimal("1.00"),
+            Decimal("100.00"),
+        ]
+    ]
+
+    blob = accounting.xlsx_bytes(rows)
+    workbook = load_workbook(BytesIO(blob))
+    sheet = workbook.active
+
+    assert sheet.title == "Выплаты"
+    assert sheet.freeze_panes == "A2"
+    assert [cell.value for cell in sheet[1]] == EXPORT_HEADERS
+    assert sheet["A1"].font.bold is True
+    assert sheet["A2"].value == "'=1+1"
+    assert sheet["B2"].value == "'+проект"
+    assert sheet["C2"].value == "'-участник"
+    assert sheet["D2"].value == 1
+    assert isinstance(sheet["F2"].value, (int, float))
+    assert sheet["F2"].value == 10.0
+    assert sheet["F2"].number_format == "0.00"
+    assert sheet["H2"].value == 0.5
+    assert sheet["H2"].number_format == "0.0000"
+    assert sheet["I2"].value in (None, "")
+    assert sheet["J2"].value == -0.1
+    assert sheet.column_dimensions["A"].width
+    assert sheet.column_dimensions["B"].width
