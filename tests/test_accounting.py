@@ -1177,6 +1177,90 @@ def test_export_table_headers_values_and_no_totals(factory):
     assert alpha_table[0][8] == ""
     assert alpha_table[0][9] == ""
 
+    alpha_csv = accounting.csv_bytes(alpha_table).decode("utf-8-sig")
+    alpha_records = list(
+        csv.reader(StringIO(alpha_csv, newline=""), delimiter=";")
+    )
+    assert alpha_records[1][8] == ""
+    assert alpha_records[1][9] == ""
+
+
+def test_export_table_payable_is_unpaid_not_due(factory):
+    with factory() as s:
+        _add_day(s)
+        _add_payout(s, "pay-planned", 5_000, "planned")
+        _add_payout(s, "pay-approved", 7_000, "approved")
+        _add_payout(s, "pay-paid", 10_000, "paid")
+        s.commit()
+        accruals = accounting.month_accruals(
+            s, tenant_id="fonii", month="2026-11", project_id="partner"
+        )
+
+    row = accruals["rows"][0]
+    assert row["effective_amount_cents"] != row["cash_accrued_cents"]
+    assert row["due_cents"] == 8_000
+    assert row["unpaid_cents"] == 20_000
+
+    table = accounting.export_table(accruals)
+    assert table[0][5] == Decimal(row["effective_amount_cents"]) / 100
+    assert table[0][6] == Decimal(row["cash_accrued_cents"]) / 100
+    assert table[0][5] == Decimal("1000.00")
+    assert table[0][6] == Decimal("300.00")
+    assert table[0][10] == Decimal("50.00")
+    assert table[0][11] == Decimal("70.00")
+    assert table[0][12] == Decimal("100.00")
+    assert table[0][13] == Decimal(row["unpaid_cents"]) / 100
+    assert table[0][13] == Decimal("200.00")
+    assert table[0][13] != Decimal(row["due_cents"]) / 100
+
+
+def test_export_safe_text_edge_cases():
+    rows = [["@x", " =1+1", "-123", "'=1+1", "\t+2"]]
+
+    blob = accounting.csv_bytes(rows)
+    records = list(
+        csv.reader(StringIO(blob.decode("utf-8-sig"), newline=""), delimiter=";")
+    )
+
+    assert records[1] == ["'@x", "' =1+1", "'-123", "''=1+1", "'\t+2"]
+    assert accounting._safe_text("@x") == "'@x"
+    assert accounting._safe_text(" =1+1") == "' =1+1"
+    assert accounting._safe_text("-123") == "'-123"
+    assert accounting._safe_text("'=1+1") == "''=1+1"
+    assert accounting._safe_text("\x00=1+1") == "'\x00=1+1"
+    assert accounting._safe_text("-100.00") == "'-100.00"
+    assert accounting._safe_text(Decimal("-100.00")) == Decimal("-100.00")
+
+
+def test_csv_bytes_quotes_semicolon_and_newline():
+    name = "Иван; старший\n(тимлид)"
+    rows = [
+        [
+            "2026-11",
+            "Партнер",
+            name,
+            1,
+            Decimal("2.00"),
+            Decimal("10.00"),
+            Decimal("300.00"),
+            Decimal("0.5000"),
+            "",
+            "",
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("100.00"),
+        ]
+    ]
+
+    text = accounting.csv_bytes(rows).decode("utf-8-sig")
+    records = list(csv.reader(StringIO(text, newline=""), delimiter=";"))
+
+    assert len(records) == 2
+    assert len(records[1]) == len(EXPORT_HEADERS)
+    assert records[1][2] == name
+    assert f'"{name}"' in text
+
 
 def test_csv_bytes_bom_semicolon_and_formula_guard():
     rows = [

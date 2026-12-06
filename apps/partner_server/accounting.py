@@ -361,15 +361,30 @@ EXPORT_HEADERS = [
     "К выплате, ₽",
 ]
 _EXPORT_MONEY = Decimal("0.01")
+_EXPORT_HOURS = Decimal("0.01")
 _EXPORT_XLSX_WIDTHS = (10, 26, 26, 7, 9, 16, 18, 10, 11, 12, 18, 17, 15, 15)
 _EXPORT_AMOUNT_COLUMNS = (6, 7, 11, 12, 13, 14)
 _EXPORT_PCT_COLUMNS = (8, 9, 10)
 _EXPORT_HOURS_COLUMN = 5
+_FORMULA_CHARS = ("=", "+", "-", "@")
+
+
+def _has_formula_lead(value: str) -> bool:
+    """Первый непробельный/неуправляющий символ — формульный."""
+    for char in value:
+        if char.isspace() or ord(char) < 32 or ord(char) == 127:
+            continue
+        return char in _FORMULA_CHARS
+    return False
 
 
 def _safe_text(value):
-    """Защита от формул: текст с =/+/−/@ получает ведущий апостроф."""
-    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@"):
+    """Защита от формул: ведущий апостроф для =/+/−/@ и их «кавычных» форм."""
+    if not isinstance(value, str):
+        return value
+    if value[:1] == "'" and value[1:2] in _FORMULA_CHARS:
+        return "'" + value
+    if _has_formula_lead(value):
         return "'" + value
     return value
 
@@ -382,7 +397,7 @@ def _export_money(cents: int) -> Decimal:
 
 def _export_hours(seconds: int) -> Decimal:
     return (Decimal(seconds or 0) / 3600).quantize(
-        _EXPORT_MONEY, rounding=ROUND_HALF_UP
+        _EXPORT_HOURS, rounding=ROUND_HALF_UP
     )
 
 
@@ -393,15 +408,25 @@ def _export_pct(value) -> Decimal | str:
 
 
 def export_table(accruals: dict) -> list[list[object]]:
-    """Строки выгрузки начислений без итоговой строки (итоги — в API)."""
-    month = _safe_text(accruals.get("month") or "")
+    """Строки выгрузки начислений без итоговой строки (итоги — в API).
+
+    В этой выгрузке «Начислено» — полное эффективное начисление
+    (денежная часть + доля, cash + equity), «Денежная часть» — только
+    денежная часть, «К выплате» — начислено деньгами минус выплачено
+    (`unpaid_cents`), а не остаток `due_cents` (он вычитает ещё
+    запланированные и утверждённые выплаты). Итоги остаются в сводке API.
+
+    Текстовые значения возвращаются как есть; CSV/XLSX-writer'ы
+    экранируют их через `_safe_text`.
+    """
+    month = accruals.get("month") or ""
     table: list[list[object]] = []
     for row in accruals.get("rows", []):
         table.append(
             [
                 month,
-                _safe_text(row.get("project_name") or ""),
-                _safe_text(row.get("participant_name") or ""),
+                row.get("project_name") or "",
+                row.get("participant_name") or "",
                 int(row.get("days") or 0),
                 _export_hours(row.get("paid_seconds") or 0),
                 _export_money(row.get("effective_amount_cents") or 0),
@@ -412,7 +437,7 @@ def export_table(accruals: dict) -> list[list[object]]:
                 _export_money(row.get("planned_cents") or 0),
                 _export_money(row.get("approved_cents") or 0),
                 _export_money(row.get("paid_cents") or 0),
-                _export_money(row.get("due_cents") or 0),
+                _export_money(row.get("unpaid_cents") or 0),
             ]
         )
     return table
