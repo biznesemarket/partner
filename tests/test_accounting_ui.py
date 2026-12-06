@@ -416,14 +416,20 @@ def test_summary_filter_table_and_project_link(client, factory):
     login(client, director.email)
     page = client.get(f"/app/accounting?month={MONTH}&project_id=partner")
     assert page.status_code == 200, page.text
-    for label in ("Начислено", "Выплачено", "К выплате", "Доступно"):
+    for label in (
+        "Денежная часть",
+        "Начислено всего",
+        "Выплачено",
+        "К выплате",
+        "Доступно",
+    ):
         assert label in page.text
     assert 'name="month"' in page.text
     assert 'name="project_id"' in page.text
     assert "Партнер" in page.text
     assert "Разработчик" in page.text
     card = re.search(
-        r'<p class="stat__label">Начислено</p>\s*'
+        r'<p class="stat__label">Денежная часть</p>\s*'
         r'<p class="stat__value">([^<]+)</p>',
         page.text,
     )
