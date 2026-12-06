@@ -408,7 +408,7 @@ audit_logs (tenant/project)
 | Сумма выплаты положительна | `ck_payouts_amount` + валидация API (`payout_amount_invalid`, 422) |
 | Статус выплаты из белого списка | `ck_payouts_status` + `accounting.can_transition` |
 | Терминальные выплаты | `paid`/`cancelled` без исходящих переходов |
-| Переплата запрещена | `create_payout` проверяет `due` под блокировкой проекта |
+| Переплата запрещена | `create_payout` проверяет `due` под блокировкой проекта (`FOR UPDATE` на PostgreSQL; SQLite игнорирует) |
 | Выплаты не меняют начисления | `accounting` только читает `day_records`/`adjustments`; create/approve/paid/cancel их не пишут |
 | Экспорт без чужих данных | роль и tenant проверяются в API; формульная защита; экспорт в аудите |
 

@@ -125,7 +125,10 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
   детерминирован.
 - Выплаты: создание проверяет
   `due = max(cash_accrued − (planned + approved + paid), 0)` под
-  блокировкой проекта; переплата → 422 `payout_exceeds_due`, запись не
+  блокировкой проекта (PostgreSQL `SELECT … FOR UPDATE`, включая явную
+  перечитку при уже загруженном в identity map проекте; SQLite блокировку
+  игнорирует, поэтому на SQLite защита не межпроцессная);
+  переплата → 422 `payout_exceeds_due`, запись не
   создается; отмена освобождает сумму. Переходы
   `planned→approved|cancelled`, `approved→paid|cancelled` проверяются
   серверно, `paid`/`cancelled` терминальны; `approve`/`paid` — только

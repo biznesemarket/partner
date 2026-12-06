@@ -142,7 +142,7 @@ HTTP API: routes.py, connector_routes.py
 | Сводки и мои данные (Фаза 3) | `insights.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | read-модели только агрегируют закрытые `day_records` и append-only `adjustments`, формулы/ставки/долю не пересчитывают; месячные метрики проекта, вкладки «Время и флаги» и «Деньги», страница дня с explain и спорами, «Мой вклад»/«Мои дни», `/v1/me/*` для роли `developer` |
 | Договоры (Фаза 4) | `contracts.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/contracts*` и `/v1/me/documents*` — cookie-сессия, мутации с CSRF; статусы `draft→sent→viewed→signed/declined/expired`, повторная отправка `sent→sent` и подпись напрямую из `sent`; PDF черновика и подписанный файл только из `PARTNER_LEGAL_DOCS_DIR`; история `contract_events` append-only и аудит; вкладка «Договоры» у manager/lawyer, карточка договора, `/app/documents` разработчика |
 | Индивидуальные ставки (Фаза 4) | `projects.py`, `app_routes.py`, `templates/` | редактор в «Команде»: текущая ставка участника, создание новой с даты, запрет заднего числа и дубликата, права manager и аудит; Bearer `/v1/participant-rates` не меняется |
-| Бухгалтерия (Фаза 5) | `accounting.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/accounting/*` и `/v1/payouts*` — cookie-сессия; чтение/экспорт GET, мутации POST с CSRF. Начисления — агрегат закрытых `day_records` и append-only `adjustments`; денежная доля корректировки по ADR-0029. Выплаты `planned→approved→paid`/`cancelled` с guard переплаты под блокировкой проекта; статусы и audit. CSV/XLSX с формульной защитой. `/app/accounting` бухгалтера/директора, read-only `/app/payments` разработчика |
+| Бухгалтерия (Фаза 5) | `accounting.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/accounting/*` и `/v1/payouts*` — cookie-сессия; чтение/экспорт GET, мутации POST с CSRF. Начисления — агрегат закрытых `day_records` и append-only `adjustments`; денежная доля корректировки по ADR-0029. Выплаты `planned→approved→paid`/`cancelled` с guard переплаты под блокировкой проекта (PostgreSQL; SQLite игнорирует); статусы и audit. CSV/XLSX с формульной защитой. `/app/accounting` бухгалтера/директора, read-only `/app/payments` разработчика |
 
 ## 5. Ключевые потоки
 
@@ -317,7 +317,8 @@ HTTP API: routes.py, connector_routes.py
    не меняется.
 3. Новая выплата `planned` создается в пределах
    `due = max(cash_accrued − (planned + approved + paid), 0)`; проверка
-   идет под блокировкой проекта, превышение → 422 `payout_exceeds_due`,
+   идет под блокировкой проекта (`FOR UPDATE` действует на PostgreSQL;
+   SQLite игнорирует блокировку), превышение → 422 `payout_exceeds_due`,
    запись не создается. Отмена освобождает сумму.
 4. Переходы `planned→approved|cancelled`, `approved→paid|cancelled`;
    `paid`/`cancelled` терминальны. `approve`/`paid` — только

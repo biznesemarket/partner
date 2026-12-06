@@ -18,9 +18,6 @@ from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
-from openpyxl import Workbook
-from openpyxl.styles import Font
-from openpyxl.utils import get_column_letter
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -454,7 +451,15 @@ def csv_bytes(rows: list[list[object]]) -> bytes:
 
 
 def xlsx_bytes(rows: list[list[object]]) -> bytes:
-    """XLSX-книга «Выплаты»: числовые суммы, безопасный текст, ширины."""
+    """XLSX-книга «Выплаты»: числовые суммы, безопасный текст, ширины.
+
+    openpyxl импортируется здесь, а не на уровне модуля: CSV-пути и чтение
+    должны работать в установке, обновлённой без extra `xlsx`.
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Выплаты"
@@ -538,6 +543,25 @@ def _require_transition(payout: models.Payout, target: str) -> None:
         )
 
 
+def _lock_project(db: Session, project_id: str) -> models.Project:
+    """Заблокировать проект и обновить атрибуты из БД.
+
+    `db.get(..., with_for_update=True)` не годится на API-пути: проект уже
+    лежит в identity map после проверки контекста, и `Session.get` вернёт
+    его без SELECT, то есть без блокировки. Явный `select` всегда делает
+    запрос; `populate_existing` обновляет атрибуты из БД.
+    """
+    locked = db.execute(
+        select(models.Project)
+        .where(models.Project.project_id == project_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if locked is None:
+        raise AccountingError("project_not_found", "Проект не найден", 404)
+    return locked
+
+
 def create_payout(
     db: Session,
     *,
@@ -555,15 +579,16 @@ def create_payout(
     (planned/approved/paid). Отмененная выплата освобождает сумму.
 
     Строка проекта блокируется на время проверки due: на PostgreSQL
-    параллельные создания в одном проекте сериализуются, SQLite
-    `FOR UPDATE` игнорирует.
+    параллельные создания в одном проекте сериализуются. SQLite
+    `FOR UPDATE` игнорирует, поэтому защита от переплаты на SQLite не
+    межпроцессная.
     """
     month = _payout_month(month)
     amount_cents = _validate_amount(amount_cents)
     note = _normalize_note(note)
 
-    project = db.get(models.Project, project_id, with_for_update=True)
-    if project is None or project.tenant_id != tenant_id:
+    project = _lock_project(db, project_id)
+    if project.tenant_id != tenant_id:
         raise AccountingError("project_not_found", "Проект не найден", 404)
     if project.archived_at is not None:
         raise AccountingError("project_archived", "Проект в архиве", 409)
@@ -762,3 +787,28 @@ def serialize_payout(db: Session, payout: models.Payout) -> dict:
         "cancelled_at": payout.cancelled_at,
         "cancel_reason": payout.cancel_reason,
     }
+
+
+def serialize_payout_public(db: Session, payout: models.Payout) -> dict:
+    """Публичное представление выплаты для кабинета разработчика.
+
+    Без tenant/actor-идентификаторов и причины отмены: участнику нужны
+    только проект, сумма, статус, примечание и даты.
+    """
+    full = serialize_payout(db, payout)
+    keys = (
+        "payout_id",
+        "project_name",
+        "participant_name",
+        "month",
+        "amount_cents",
+        "amount_rub",
+        "status",
+        "status_label",
+        "note",
+        "created_at",
+        "approved_at",
+        "paid_at",
+        "cancelled_at",
+    )
+    return {key: full[key] for key in keys}

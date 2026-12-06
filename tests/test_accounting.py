@@ -4,6 +4,7 @@ from decimal import Decimal
 from io import BytesIO, StringIO
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
 from partner_server import accounting, models
@@ -760,6 +761,40 @@ def test_approve_payout_refreshes_locked_status_across_sessions(factory):
         assert stored.status == "approved"
 
 
+def test_create_payout_locks_project_despite_identity_map(factory):
+    """Create path делает SELECT ... FOR UPDATE даже при загруженном проекте.
+
+    SQLite `FOR UPDATE` игнорирует, поэтому тест доказывает только факт
+    повторной выборки, а не межпроцессную блокировку PostgreSQL.
+    """
+    with factory() as s:
+        _add_member(s)
+        _add_day(s)
+        s.commit()
+        # Проект уже в identity map: db.get(with_for_update=True) не сделал бы SELECT.
+        assert s.get(models.Project, "partner") is not None
+
+        statements: list[str] = []
+        engine = s.get_bind()
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            payout = _create_payout(s, 1_000)
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+
+        assert payout.status == "planned"
+
+    normalized = [" ".join(statement.split()) for statement in statements]
+    assert any(
+        "FROM projects" in statement and "JOIN" not in statement.upper()
+        for statement in normalized
+    ), normalized
+
+
 def test_payout_rejects_foreign_non_member_and_zero_cash(factory):
     with factory() as s:
         s.add(models.Tenant(tenant_id="other", name="Другая"))
@@ -1154,6 +1189,41 @@ EXPORT_HEADERS = [
 ]
 
 
+def test_serialize_payout_public_omits_internal_fields(factory):
+    with factory() as s:
+        _add_member(s)
+        _add_day(s)
+        s.commit()
+
+        payout = _create_payout(s, 12_345, note="заметка")
+        accounting.approve_payout(s, payout, actor="user:dir-1")
+        public = accounting.serialize_payout_public(s, payout)
+
+    assert public["payout_id"] == payout.payout_id
+    assert public["project_name"] == "Партнер"
+    assert public["participant_name"] == "Разработчик"
+    assert public["month"] == "2026-11"
+    assert public["amount_cents"] == 12_345
+    assert public["amount_rub"] == "123.45"
+    assert public["status"] == "approved"
+    assert public["status_label"] == "Утверждена"
+    assert public["note"] == "заметка"
+    assert public["created_at"]
+    assert public["approved_at"]
+    assert public["paid_at"] is None
+    for key in (
+        "tenant_id",
+        "created_by",
+        "approved_by",
+        "paid_by",
+        "cancelled_by",
+        "cancel_reason",
+        "project_id",
+        "participant_id",
+    ):
+        assert key not in public
+
+
 def test_export_table_headers_values_and_no_totals(factory):
     with factory() as s:
         s.add(
@@ -1396,3 +1466,38 @@ def test_xlsx_bytes_numeric_formula_guard_and_layout():
     assert sheet["J2"].value == -0.1
     assert sheet.column_dimensions["A"].width
     assert sheet.column_dimensions["B"].width
+
+
+def test_csv_bytes_works_without_openpyxl():
+    """Импорт accounting и CSV-путь не требуют extra openpyxl."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    script = """
+import sys
+
+class Blocker:
+    def find_spec(self, name, path=None, target=None):
+        if name == "openpyxl" or name.startswith("openpyxl."):
+            raise ImportError("openpyxl blocked for test")
+        return None
+
+sys.meta_path.insert(0, Blocker())
+from partner_server import accounting
+blob = accounting.csv_bytes([["2026-11"]])
+assert blob.startswith(b"\\xef\\xbb\\xbf")
+print("ok")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=root,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout
