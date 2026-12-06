@@ -18,7 +18,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, validates
 
 from .db import Base
 
@@ -905,3 +905,19 @@ class Payout(Base):
     cancelled_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     cancelled_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
     cancel_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    @validates("month")
+    def _validate_month(self, key: str, value: str) -> str:
+        text = str(value)
+        parts = text.split("-")
+        if (
+            len(text) != 7
+            or len(parts) != 2
+            or len(parts[0]) != 4
+            or not parts[0].isdigit()
+            or len(parts[1]) != 2
+            or not parts[1].isdigit()
+            or not 1 <= int(parts[1]) <= 12
+        ):
+            raise ValueError("month must be YYYY-MM with month 01..12")
+        return text
