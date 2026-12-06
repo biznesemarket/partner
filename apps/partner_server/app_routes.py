@@ -6,7 +6,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import (
+    ROUND_HALF_UP,
+    Decimal,
+    DecimalException,
+    InvalidOperation,
+)
 from urllib.parse import urlencode
 
 from fastapi import (
@@ -791,7 +796,7 @@ def _to_cents(value: str) -> int:
                 Decimal("1"), rounding=ROUND_HALF_UP
             )
         )
-    except (InvalidOperation, ValueError, OverflowError):
+    except (DecimalException, ValueError, OverflowError):
         return 0
 
 

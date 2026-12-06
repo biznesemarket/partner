@@ -568,6 +568,11 @@ def test_create_errors_render_status_and_message(client, factory):
     assert "Сумма выплаты" in huge.text
     assert payout_rows(factory) == []
 
+    huge_exp = create_payout_form(client, csrf, amount_rub="9e999999")
+    assert huge_exp.status_code == 422, huge_exp.text
+    assert "Сумма выплаты" in huge_exp.text
+    assert payout_rows(factory) == []
+
 
 # ---------- XSS и архив ----------
 
@@ -613,6 +618,7 @@ def test_to_cents_rounds_half_up():
     assert _to_cents("0.999") == 100
     assert _to_cents("0.001") == 0
     assert _to_cents("9e28") == 0
+    assert _to_cents("9e999999") == 0
 
 
 # ---------- экспорт ----------
