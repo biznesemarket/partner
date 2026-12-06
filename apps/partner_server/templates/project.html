@@ -49,7 +49,11 @@
   {% if contracts_visible %}
   <a class="tab{% if tab == 'contracts' %} tab--active{% endif %}" href="/app/projects/{{ project.project_id }}?tab=contracts&month={{ month }}"{% if tab == 'contracts' %} aria-current="page"{% endif %}>Договоры</a>
   {% endif %}
+  {% if accounting_visible %}
+  <a class="tab" href="/app/accounting?project_id={{ project.project_id }}&month={{ month }}">Бухгалтерия</a>
+  {% else %}
   <span class="tab" aria-disabled="true" title="следующая фаза">Бухгалтерия</span>
+  {% endif %}
 </nav>
 
 <form class="month-filter" method="get" action="/app/projects/{{ project.project_id }}">

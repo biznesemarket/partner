@@ -1,0 +1,217 @@
+{% extends "shell.html" %}
+{% block title %}Бухгалтерия — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Бухгалтерия</h1>
+    <p class="muted">Начисления, выплаты и экспорт за {{ month }}.</p>
+  </div>
+</header>
+
+{% if saved %}<div class="alert alert--ok" role="status">Изменения сохранены.</div>{% endif %}
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+{% if project_archived %}
+<div class="alert" role="alert">Проект в архиве: новые выплаты недоступны.</div>
+{% endif %}
+
+<form class="month-filter" method="get" action="/app/accounting">
+  <label class="field">
+    <span>Месяц</span>
+    <select name="month">
+      {% for option in month_options %}
+      <option value="{{ option }}"{% if option == month %} selected{% endif %}>{{ option }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span>Проект</span>
+    <select name="project_id">
+      <option value="">Все проекты</option>
+      {% for project in project_options %}
+      <option value="{{ project.project_id }}"{% if project.project_id == project_id %} selected{% endif %}>{{ project.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+<section class="stats" aria-label="Итоги бухгалтерии">
+  <article class="card stat">
+    <p class="stat__label">Начислено</p>
+    <p class="stat__value">{{ totals.cash_accrued_cents|rub_cents }}</p>
+    <p class="stat__hint">денежная часть</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Выплачено</p>
+    <p class="stat__value">{{ totals.paid_cents|rub_cents }}</p>
+    <p class="stat__hint">статус «Выплачена»</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">К выплате</p>
+    <p class="stat__value">{{ totals.unpaid_cents|rub_cents }}</p>
+    <p class="stat__hint">начислено минус выплачено</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Доступно</p>
+    <p class="stat__value">{{ totals.due_cents|rub_cents }}</p>
+    <p class="stat__hint">свободный остаток месяца</p>
+  </article>
+</section>
+
+<section class="panel">
+  <div class="toolbar">
+    <h2>Экспорт</h2>
+    <div class="member-actions">
+      <a class="button button--ghost" href="/v1/accounting/export?month={{ month }}&format=csv{% if project_id %}&project_id={{ project_id }}{% endif %}">CSV</a>
+      <a class="button button--ghost" href="/v1/accounting/export?month={{ month }}&format=xlsx{% if project_id %}&project_id={{ project_id }}{% endif %}">XLSX</a>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>Начисления</h2>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Проект</th>
+          <th scope="col">Участник</th>
+          <th scope="col" class="num">Дни</th>
+          <th scope="col" class="num">Часы</th>
+          <th scope="col" class="num">Начислено</th>
+          <th scope="col" class="num">Деньги</th>
+          <th scope="col" class="num">Выплачено</th>
+          <th scope="col" class="num">К выплате</th>
+          <th scope="col" class="num">Доступно</th>
+          <th scope="col" class="num">Δ доли</th>
+          <th scope="col" class="actions">Действия</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td>
+            <a href="/app/projects/{{ row.project_id }}?month={{ month }}">{{ row.project_name }}</a>
+            {% if row.project_archived %}<span class="badge badge--muted">архив</span>{% endif %}
+          </td>
+          <td>{{ row.participant_name }}</td>
+          <td class="num">{{ row.days }}</td>
+          <td class="num">{{ row.paid_hours|num }}</td>
+          <td class="num">{{ row.effective_amount_cents|rub_cents }}</td>
+          <td class="num">{{ row.cash_accrued_cents|rub_cents }}</td>
+          <td class="num">{{ row.paid_cents|rub_cents }}</td>
+          <td class="num">{{ row.unpaid_cents|rub_cents }}</td>
+          <td class="num">{{ row.due_cents|rub_cents }}</td>
+          <td class="num">
+            {% if row.snapshot_share_delta_pct is not none %}{{ row.snapshot_share_delta_pct|pct4 }}{% else %}—{% endif %}
+          </td>
+          <td class="actions">
+            {% if row.due_cents > 0 %}
+            <form class="inline-form" method="post" action="/app/accounting/payouts">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="project_id" value="{{ row.project_id }}">
+              <input type="hidden" name="participant_id" value="{{ row.participant_id }}">
+              <input type="hidden" name="month" value="{{ month }}">
+              <input type="number" name="amount_rub" min="0.01" step="0.01" required placeholder="Сумма, ₽" aria-label="Сумма выплаты {{ row.participant_name }}"{% if row.project_archived %} disabled{% endif %}>
+              <input type="text" name="note" maxlength="1000" placeholder="примечание" aria-label="Примечание к выплате {{ row.participant_name }}"{% if row.project_archived %} disabled{% endif %}>
+              <button class="button button--ghost" type="submit"{% if row.project_archived %} disabled{% endif %}>Запланировать</button>
+              {% if row.project_archived %}<span class="muted">архив</span>{% endif %}
+            </form>
+            {% else %}
+            <span class="muted">нет остатка</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr>
+          <th scope="row">Итого</th>
+          <td></td>
+          <td class="num">{{ totals.days }}</td>
+          <td class="num">{{ totals.paid_hours|num }}</td>
+          <td class="num">{{ totals.effective_amount_cents|rub_cents }}</td>
+          <td class="num">{{ totals.cash_accrued_cents|rub_cents }}</td>
+          <td class="num">{{ totals.paid_cents|rub_cents }}</td>
+          <td class="num">{{ totals.unpaid_cents|rub_cents }}</td>
+          <td class="num">{{ totals.due_cents|rub_cents }}</td>
+          <td></td>
+          <td></td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">За {{ month }} нет закрытых дней и начислений.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Выплаты</h2>
+  {% if payouts %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Проект</th>
+          <th scope="col">Участник</th>
+          <th scope="col" class="num">Сумма</th>
+          <th scope="col">Статус</th>
+          <th scope="col">Примечание</th>
+          <th scope="col" class="actions">Действия</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for payout in payouts %}
+        <tr>
+          <td>{{ payout.project_name }}</td>
+          <td>{{ payout.participant_name }}</td>
+          <td class="num">{{ payout.amount_cents|rub_cents }}</td>
+          <td>
+            <span class="badge{% if payout.status == 'planned' %} badge--info{% elif payout.status == 'approved' %} badge--warn{% elif payout.status == 'paid' %} badge--ok{% else %} badge--muted{% endif %}">{{ payout.status_label }}</span>
+          </td>
+          <td>{{ payout.note or '—' }}</td>
+          <td class="actions">
+            <div class="member-actions">
+              {% if payout.can_approve %}
+              <form method="post" action="/app/accounting/payouts/{{ payout.payout_id }}/approve">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="month" value="{{ month }}">
+                <input type="hidden" name="project_id" value="{{ project_id }}">
+                <button class="button button--ghost" type="submit">Утвердить</button>
+              </form>
+              {% endif %}
+              {% if payout.can_paid %}
+              <form method="post" action="/app/accounting/payouts/{{ payout.payout_id }}/paid">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="month" value="{{ month }}">
+                <input type="hidden" name="project_id" value="{{ project_id }}">
+                <button class="button button--ghost" type="submit">Выплатить</button>
+              </form>
+              {% endif %}
+              {% if payout.can_cancel %}
+              <form method="post" action="/app/accounting/payouts/{{ payout.payout_id }}/cancel">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="month" value="{{ month }}">
+                <input type="hidden" name="project_id" value="{{ project_id }}">
+                <input type="text" name="reason" required minlength="5" maxlength="1000" placeholder="причина" aria-label="Причина отмены выплаты {{ payout.participant_name }}">
+                <button class="button button--ghost" type="submit">Отменить</button>
+              </form>
+              {% endif %}
+              {% if not payout.can_approve and not payout.can_paid and not payout.can_cancel %}
+              <span class="muted">—</span>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Выплат за {{ month }} пока нет.</p>
+  {% endif %}
+</section>
+{% endblock %}

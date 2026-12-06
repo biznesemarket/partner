@@ -24,6 +24,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import (
+    accounting,
     audit,
     auth,
     cabinet_api,
@@ -44,6 +45,7 @@ from .db import get_db
 router = APIRouter()
 
 MANAGER_ROLES = ("company_admin", "director")
+ACCOUNTING_ROLES = ("company_admin", "director", "accountant")
 PEOPLE_ROLES = ("company_admin", "director")
 CONTRACT_ROLES = ("company_admin", "director", "lawyer")
 PROJECT_PAGE_ROLES = ("company_admin", "director", "developer", "lawyer")
@@ -494,6 +496,7 @@ def _project_page_context(
         "money_visible": money_visible,
         "contracts_visible": contracts_visible,
         "contracts_only": contracts_only,
+        "accounting_visible": context.role in ACCOUNTING_ROLES,
         "contracts_rows": contract_rows,
         "contracts_statuses": contracts.STATUS_LABELS,
         "contracts_kinds": contracts.KIND_LABELS,
@@ -2811,6 +2814,412 @@ def documents_decline(
         project_id=contract.project_id,
     )
     return RedirectResponse("/app/documents?saved=1", status_code=303)
+
+
+def _accounting_month(
+    db: Session, month: str | None, project_id: str | None
+) -> str:
+    """Явный YYYY-MM или текущий месяц проекта/UTC через accounting."""
+    if month:
+        try:
+            return service.parse_month(month)
+        except service.DomainError as err:
+            raise HTTPException(
+                400, {"code": "bad_month", "detail": err.message}
+            ) from err
+    try:
+        return accounting.default_month(db, project_id)
+    except accounting.AccountingError as err:
+        raise HTTPException(
+            err.status, {"code": err.code, "detail": err.message}
+        ) from err
+
+
+def _payout_for_page(
+    db: Session, context: web.AuthContext, payout_id: str
+) -> models.Payout:
+    """Выплата компании; чужой tenant — инцидент и 404."""
+    tenant = _tenant(context)
+    payout = db.get(models.Payout, payout_id)
+    if payout is None:
+        raise HTTPException(
+            404, {"code": "payout_not_found", "detail": "Выплата не найдена"}
+        )
+    if payout.tenant_id != tenant.tenant_id:
+        audit.incident(
+            db,
+            code="cross_tenant_denied",
+            entity="payouts",
+            entity_id=payout_id,
+            meta={
+                "tenant": tenant.tenant_id,
+                "payout_tenant": payout.tenant_id,
+            },
+            tenant_id=tenant.tenant_id,
+            project_id=payout.project_id,
+        )
+        raise HTTPException(
+            404, {"code": "payout_not_found", "detail": "Выплата не найдена"}
+        )
+    return payout
+
+
+def _accounting_page_context(
+    db: Session,
+    context: web.AuthContext,
+    *,
+    month: str | None = None,
+    project_id: str | None = None,
+    saved: int = 0,
+    error: str | None = None,
+) -> dict:
+    tenant = _tenant(context)
+    selected_project = None
+    if project_id:
+        selected_project = _project_for_page(db, context, project_id)
+    month_value = _accounting_month(db, month, project_id)
+    accruals = accounting.month_accruals(
+        db,
+        tenant_id=tenant.tenant_id,
+        month=month_value,
+        project_id=project_id or None,
+    )
+    payouts = accounting.list_payouts(
+        db,
+        tenant_id=tenant.tenant_id,
+        month=month_value,
+        project_id=project_id or None,
+    )
+    project_options = projects.list_projects(
+        db, tenant.tenant_id, include_archived=False
+    )
+    tenant_projects = list(
+        db.scalars(
+            select(models.Project).where(
+                models.Project.tenant_id == tenant.tenant_id
+            )
+        ).all()
+    )
+    archived = {
+        project.project_id: project.archived_at is not None
+        for project in tenant_projects
+    }
+    for row in accruals["rows"]:
+        row["project_archived"] = archived.get(row["project_id"], False)
+        row["can_create_payout"] = (
+            row["due_cents"] > 0 and not row["project_archived"]
+        )
+    is_manager = context.role in MANAGER_ROLES
+    payout_rows = []
+    for payout in payouts:
+        data = accounting.serialize_payout(db, payout)
+        status = data["status"]
+        data["can_approve"] = is_manager and status == "planned"
+        data["can_paid"] = is_manager and status == "approved"
+        data["can_cancel"] = (
+            context.role == "accountant" and status == "planned"
+        ) or (is_manager and status in ("planned", "approved"))
+        payout_rows.append(data)
+    return {
+        "active_section": "accounting",
+        "month": month_value,
+        "month_options": _month_options(month_value),
+        "project_id": project_id or "",
+        "project_options": project_options,
+        "selected_project": selected_project,
+        "project_archived": (
+            selected_project is not None
+            and selected_project.archived_at is not None
+        ),
+        "rows": accruals["rows"],
+        "totals": accruals["totals"],
+        "payouts": payout_rows,
+        "status_labels": accounting.PAYOUT_STATUS_LABELS,
+        "can_manage_payouts": is_manager,
+        "saved": bool(saved),
+        "error": error,
+    }
+
+
+def _render_accounting(
+    request: Request,
+    db: Session,
+    context: web.AuthContext,
+    *,
+    month: str | None = None,
+    project_id: str | None = None,
+    saved: int = 0,
+    error: str | None = None,
+    status_code: int = 200,
+):
+    return web.render(
+        request,
+        "accounting.html",
+        _accounting_page_context(
+            db,
+            context,
+            month=month,
+            project_id=project_id,
+            saved=saved,
+            error=error,
+        ),
+        status_code=status_code,
+        auth_context=context,
+    )
+
+
+def _accounting_redirect(
+    *, month: str, project_id: str | None = None
+) -> RedirectResponse:
+    query = {"month": month, "saved": "1"}
+    if project_id:
+        query["project_id"] = project_id
+    return RedirectResponse(
+        "/app/accounting?" + urlencode(query), status_code=303
+    )
+
+
+@router.get("/app/accounting", include_in_schema=False)
+def accounting_page(
+    request: Request,
+    month: str | None = None,
+    project_id: str | None = None,
+    saved: int = 0,
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *ACCOUNTING_ROLES)
+    return _render_accounting(
+        request,
+        db,
+        context,
+        month=month,
+        project_id=project_id,
+        saved=saved,
+    )
+
+
+@router.post("/app/accounting/payouts", include_in_schema=False)
+def accounting_payout_create(
+    request: Request,
+    project_id: str = Form(default=""),
+    participant_id: str = Form(default=""),
+    month: str = Form(default=""),
+    amount_rub: str = Form(default=""),
+    note: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *ACCOUNTING_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    tenant = _tenant(context)
+    try:
+        payout = accounting.create_payout(
+            db,
+            tenant_id=tenant.tenant_id,
+            project_id=project_id,
+            participant_id=participant_id,
+            month=month,
+            amount_cents=_to_int(amount_rub, scale=100),
+            note=note,
+            actor=_actor(context),
+        )
+    except accounting.AccountingError as err:
+        return _render_accounting(
+            request,
+            db,
+            context,
+            month=month or None,
+            project_id=project_id or None,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="payouts",
+        entity_id=payout.payout_id,
+        action="payout.create",
+        new_value={
+            "status": payout.status,
+            "amount_cents": payout.amount_cents,
+            "month": payout.month,
+        },
+        tenant_id=payout.tenant_id,
+        project_id=payout.project_id,
+    )
+    return _accounting_redirect(
+        month=payout.month, project_id=project_id or None
+    )
+
+
+@router.post(
+    "/app/accounting/payouts/{payout_id}/approve",
+    include_in_schema=False,
+)
+def accounting_payout_approve(
+    payout_id: str,
+    request: Request,
+    month: str = Form(default=""),
+    project_id: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *MANAGER_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    payout = _payout_for_page(db, context, payout_id)
+    previous = payout.status
+    try:
+        payout = accounting.approve_payout(
+            db, payout, actor=_actor(context)
+        )
+    except accounting.AccountingError as err:
+        return _render_accounting(
+            request,
+            db,
+            context,
+            month=month or None,
+            project_id=project_id or None,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="payouts",
+        entity_id=payout.payout_id,
+        action="payout.approve",
+        old_value={"status": previous},
+        new_value={"status": payout.status},
+        tenant_id=payout.tenant_id,
+        project_id=payout.project_id,
+    )
+    return _accounting_redirect(
+        month=month or payout.month,
+        project_id=project_id or None,
+    )
+
+
+@router.post(
+    "/app/accounting/payouts/{payout_id}/paid",
+    include_in_schema=False,
+)
+def accounting_payout_paid(
+    payout_id: str,
+    request: Request,
+    month: str = Form(default=""),
+    project_id: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *MANAGER_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    payout = _payout_for_page(db, context, payout_id)
+    previous = payout.status
+    try:
+        payout = accounting.mark_paid(db, payout, actor=_actor(context))
+    except accounting.AccountingError as err:
+        return _render_accounting(
+            request,
+            db,
+            context,
+            month=month or None,
+            project_id=project_id or None,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="payouts",
+        entity_id=payout.payout_id,
+        action="payout.paid",
+        old_value={"status": previous},
+        new_value={"status": payout.status},
+        tenant_id=payout.tenant_id,
+        project_id=payout.project_id,
+    )
+    return _accounting_redirect(
+        month=month or payout.month,
+        project_id=project_id or None,
+    )
+
+
+@router.post(
+    "/app/accounting/payouts/{payout_id}/cancel",
+    include_in_schema=False,
+)
+def accounting_payout_cancel(
+    payout_id: str,
+    request: Request,
+    reason: str = Form(default=""),
+    month: str = Form(default=""),
+    project_id: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    _page_roles(db, context, *ACCOUNTING_ROLES)
+    web.require_csrf(request, csrf_token, context.session)
+    payout = _payout_for_page(db, context, payout_id)
+    if context.role == "accountant" and payout.status != "planned":
+        tenant = _tenant(context)
+        audit.record(
+            db,
+            actor=_actor(context),
+            entity="payouts",
+            entity_id=payout.payout_id,
+            action="access.denied",
+            tenant_id=tenant.tenant_id,
+            project_id=payout.project_id,
+            meta={
+                "role": context.role,
+                "reason": "accountant_cancel_non_planned",
+                "status": payout.status,
+            },
+        )
+        return _render_accounting(
+            request,
+            db,
+            context,
+            month=month or None,
+            project_id=project_id or None,
+            error="Бухгалтер может отменять только запланированные выплаты",
+            status_code=403,
+        )
+    previous = payout.status
+    try:
+        payout = accounting.cancel_payout(
+            db, payout, reason=reason, actor=_actor(context)
+        )
+    except accounting.AccountingError as err:
+        return _render_accounting(
+            request,
+            db,
+            context,
+            month=month or None,
+            project_id=project_id or None,
+            error=err.message,
+            status_code=err.status,
+        )
+    audit.record(
+        db,
+        actor=_actor(context),
+        entity="payouts",
+        entity_id=payout.payout_id,
+        action="payout.cancel",
+        old_value={"status": previous},
+        new_value={"status": payout.status},
+        tenant_id=payout.tenant_id,
+        project_id=payout.project_id,
+    )
+    return _accounting_redirect(
+        month=month or payout.month,
+        project_id=project_id or None,
+    )
 
 
 @router.get("/app/{section}", include_in_schema=False)
