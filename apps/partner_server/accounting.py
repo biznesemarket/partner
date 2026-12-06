@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
@@ -18,7 +19,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import insights, models, service
+from . import insights, models, projects, service
 
 ZERO = Decimal(0)
 CENT = Decimal(1)
@@ -334,3 +335,224 @@ def month_accruals(
         )
     )
     return {"month": month, "rows": rows, "totals": _accrual_totals(rows)}
+
+
+# ---------- выплаты ----------
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _validate_amount(amount_cents: int) -> int:
+    if (
+        isinstance(amount_cents, bool)
+        or not isinstance(amount_cents, int)
+        or amount_cents <= 0
+    ):
+        raise AccountingError(
+            "payout_amount_invalid",
+            "Сумма выплаты — положительное целое число копеек",
+            422,
+        )
+    return amount_cents
+
+
+def _normalize_note(note: str | None) -> str:
+    if note is None:
+        return ""
+    if not isinstance(note, str) or len(note) > 1000:
+        raise AccountingError(
+            "payout_note_invalid", "Примечание — строка до 1000 символов", 422
+        )
+    return note
+
+
+def _require_transition(payout: models.Payout, target: str) -> None:
+    if not can_transition(payout.status, target):
+        raise AccountingError(
+            "payout_status_invalid",
+            f"нельзя перевести выплату из {payout.status} в {target}",
+            409,
+        )
+
+
+def create_payout(
+    db: Session,
+    *,
+    tenant_id: str,
+    project_id: str,
+    participant_id: str,
+    month: str,
+    amount_cents: int,
+    note: str | None,
+    actor: str,
+) -> models.Payout:
+    """Создать запланированную выплату в пределах due начисления месяца.
+
+    due считается по закрытым дням, корректировкам и уже созданным выплатам
+    (planned/approved/paid). Отмененная выплата освобождает сумму.
+    """
+    month = service.parse_month(month)
+    amount_cents = _validate_amount(amount_cents)
+    note = _normalize_note(note)
+
+    project = db.get(models.Project, project_id)
+    if project is None or project.tenant_id != tenant_id:
+        raise AccountingError("project_not_found", "Проект не найден", 404)
+    participant = db.get(models.Participant, participant_id)
+    if participant is None or participant.tenant_id != tenant_id:
+        raise AccountingError(
+            "participant_not_found", "Участник не найден в компании", 404
+        )
+    if participant.status != "active":
+        raise AccountingError("participant_inactive", "Участник неактивен", 422)
+    if not projects.is_project_member(db, project, participant_id):
+        raise AccountingError(
+            "participant_not_in_project",
+            "Участник не состоит в команде проекта",
+            422,
+        )
+
+    accruals = month_accruals(
+        db,
+        tenant_id=tenant_id,
+        month=month,
+        project_id=project_id,
+        participant_id=participant_id,
+    )
+    row = accruals["rows"][0] if accruals["rows"] else None
+    if row is None or row["cash_accrued_cents"] <= 0:
+        raise AccountingError(
+            "no_cash_accrued", "За месяц нет денежных начислений", 422
+        )
+    if amount_cents > row["due_cents"]:
+        raise AccountingError(
+            "payout_exceeds_due",
+            (
+                f"сумма {amount_cents} коп. превышает доступное к выплате "
+                f"{row['due_cents']} коп."
+            ),
+            422,
+        )
+
+    payout = models.Payout(
+        payout_id=f"pay-{uuid.uuid4().hex[:16]}",
+        tenant_id=tenant_id,
+        project_id=project_id,
+        participant_id=participant_id,
+        month=month,
+        amount_cents=amount_cents,
+        status="planned",
+        note=note,
+        created_by=actor,
+        created_at=_now_iso(),
+    )
+    db.add(payout)
+    db.commit()
+    return payout
+
+
+def approve_payout(
+    db: Session, payout: models.Payout, *, actor: str
+) -> models.Payout:
+    _require_transition(payout, "approved")
+    now = _now_iso()
+    payout.status = "approved"
+    payout.approved_by = actor
+    payout.approved_at = now
+    db.commit()
+    return payout
+
+
+def mark_paid(db: Session, payout: models.Payout, *, actor: str) -> models.Payout:
+    _require_transition(payout, "paid")
+    now = _now_iso()
+    payout.status = "paid"
+    payout.paid_by = actor
+    payout.paid_at = now
+    db.commit()
+    return payout
+
+
+def cancel_payout(
+    db: Session, payout: models.Payout, *, reason: str, actor: str
+) -> models.Payout:
+    _require_transition(payout, "cancelled")
+    text = reason.strip() if isinstance(reason, str) else ""
+    if not 5 <= len(text) <= 1000:
+        raise AccountingError(
+            "payout_reason_invalid",
+            "Причина отмены должна быть от 5 до 1000 символов",
+            422,
+        )
+    now = _now_iso()
+    payout.status = "cancelled"
+    payout.cancelled_by = actor
+    payout.cancelled_at = now
+    payout.cancel_reason = text
+    db.commit()
+    return payout
+
+
+def list_payouts(
+    db: Session,
+    *,
+    tenant_id: str,
+    month: str | None = None,
+    project_id: str | None = None,
+    participant_id: str | None = None,
+    status: str | None = None,
+) -> list[models.Payout]:
+    stmt = select(models.Payout).where(models.Payout.tenant_id == tenant_id)
+    if month is not None:
+        stmt = stmt.where(models.Payout.month == month)
+    if project_id is not None:
+        stmt = stmt.where(models.Payout.project_id == project_id)
+    if participant_id is not None:
+        stmt = stmt.where(models.Payout.participant_id == participant_id)
+    if status is not None:
+        stmt = stmt.where(models.Payout.status == status)
+    return list(
+        db.scalars(
+            stmt.order_by(
+                models.Payout.created_at.desc(),
+                models.Payout.payout_id.desc(),
+            )
+        ).all()
+    )
+
+
+def serialize_payout(db: Session, payout: models.Payout) -> dict:
+    """Представление выплаты для API/UI: имена, метка статуса, рубли."""
+    project = db.get(models.Project, payout.project_id)
+    participant = db.get(models.Participant, payout.participant_id)
+    return {
+        "payout_id": payout.payout_id,
+        "tenant_id": payout.tenant_id,
+        "project_id": payout.project_id,
+        "project_name": (
+            project.name if project is not None else payout.project_id
+        ),
+        "participant_id": payout.participant_id,
+        "participant_name": (
+            participant.display_name
+            if participant is not None
+            else payout.participant_id
+        ),
+        "month": payout.month,
+        "amount_cents": payout.amount_cents,
+        "amount_rub": insights._rub(payout.amount_cents),
+        "status": payout.status,
+        "status_label": PAYOUT_STATUS_LABELS.get(payout.status, payout.status),
+        "note": payout.note or "",
+        "created_by": payout.created_by,
+        "created_at": payout.created_at,
+        "approved_by": payout.approved_by,
+        "approved_at": payout.approved_at,
+        "paid_by": payout.paid_by,
+        "paid_at": payout.paid_at,
+        "cancelled_by": payout.cancelled_by,
+        "cancelled_at": payout.cancelled_at,
+        "cancel_reason": payout.cancel_reason,
+    }

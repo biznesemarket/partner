@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from partner_server import accounting, models
+from partner_server import accounting, models, service
 
 
 def _add_day(
@@ -482,3 +482,466 @@ def test_payout_sums_filter_project_and_participant(factory):
     dev2 = {row["project_id"]: row for row in dev2_result["rows"]}
     assert dev2["partner"]["approved_cents"] == 2_000
     assert dev2["alpha"]["paid_cents"] == 3_000
+
+
+def _add_member(
+    session,
+    participant_id="dev1",
+    project_id="partner",
+    *,
+    role="developer",
+    removed_at=None,
+    member_id=None,
+):
+    session.add(
+        models.ProjectMember(
+            member_id=member_id or f"pm-{project_id}-{participant_id}",
+            project_id=project_id,
+            participant_id=participant_id,
+            role=role,
+            created_at="2026-10-01T00:00:00+00:00",
+            removed_at=removed_at,
+        )
+    )
+
+
+def _add_project(session, project_id, name, tenant_id="fonii"):
+    session.add(
+        models.Project(
+            project_id=project_id,
+            tenant_id=tenant_id,
+            name=name,
+            timezone="Europe/Moscow",
+            forge="github",
+        )
+    )
+
+
+def _create_payout(
+    session, amount_cents, *, participant_id="dev1", month="2026-11", note=""
+):
+    return accounting.create_payout(
+        session,
+        tenant_id="fonii",
+        project_id="partner",
+        participant_id=participant_id,
+        month=month,
+        amount_cents=amount_cents,
+        note=note,
+        actor="user:acc-1",
+    )
+
+
+def test_create_payout_uses_due_and_guards_overpay(factory):
+    with factory() as s:
+        _add_member(s)
+        _add_day(s)
+        s.commit()
+
+        first = _create_payout(s, 10_000, note="аванс")
+        assert first.status == "planned"
+        assert first.amount_cents == 10_000
+        assert first.note == "аванс"
+        assert first.created_by == "user:acc-1"
+        assert first.created_at
+        assert first.tenant_id == "fonii"
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 25_000)
+        assert exc.value.code == "payout_exceeds_due"
+        assert exc.value.status == 422
+
+        cancelled = accounting.cancel_payout(
+            s, first, reason="ошибка в сумме", actor="user:acc-1"
+        )
+        assert cancelled.status == "cancelled"
+        assert cancelled.cancel_reason == "ошибка в сумме"
+
+        # Отмена возвращает сумму в due: 30_000 снова доступны целиком.
+        first_free = _create_payout(s, 10_000)
+        second_free = _create_payout(s, 20_000)
+        assert first_free.status == second_free.status == "planned"
+
+        # Несколько выплат делят один due; сверх остатка — 422.
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 1)
+        assert exc.value.code == "payout_exceeds_due"
+
+        rows = accounting.list_payouts(s, tenant_id="fonii", month="2026-11")
+        active = [row.amount_cents for row in rows if row.status == "planned"]
+        assert sorted(active) == [10_000, 20_000]
+
+
+def test_payout_status_transitions(factory):
+    with factory() as s:
+        _add_member(s)
+        _add_day(s)
+        s.commit()
+
+        payout = _create_payout(s, 1_000)
+        approved = accounting.approve_payout(s, payout, actor="user:dir-1")
+        assert approved.status == "approved"
+        assert approved.approved_by == "user:dir-1"
+        assert approved.approved_at
+        assert approved.paid_at is None
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.approve_payout(s, payout, actor="user:dir-1")
+        assert exc.value.code == "payout_status_invalid"
+        assert exc.value.status == 409
+
+        paid = accounting.mark_paid(s, payout, actor="user:dir-1")
+        assert paid.status == "paid"
+        assert paid.paid_by == "user:dir-1"
+        assert paid.paid_at
+
+        for action in (
+            lambda: accounting.mark_paid(s, payout, actor="user:dir-1"),
+            lambda: accounting.approve_payout(s, payout, actor="user:dir-1"),
+            lambda: accounting.cancel_payout(
+                s, payout, reason="поздняя отмена", actor="user:dir-1"
+            ),
+        ):
+            with pytest.raises(accounting.AccountingError) as exc:
+                action()
+            assert exc.value.code == "payout_status_invalid"
+            assert exc.value.status == 409
+
+        planned = _create_payout(s, 1_000)
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.mark_paid(s, planned, actor="user:dir-1")
+        assert exc.value.code == "payout_status_invalid"
+
+        cancelled = accounting.cancel_payout(
+            s, planned, reason="  причина отмены  ", actor="user:acc-1"
+        )
+        assert cancelled.status == "cancelled"
+        assert cancelled.cancel_reason == "причина отмены"
+        assert cancelled.cancelled_by == "user:acc-1"
+        assert cancelled.cancelled_at
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.cancel_payout(
+                s, cancelled, reason="повторная отмена", actor="user:acc-1"
+            )
+        assert exc.value.code == "payout_status_invalid"
+
+        approved_then_cancelled = accounting.cancel_payout(
+            s,
+            accounting.approve_payout(
+                s, _create_payout(s, 1_000), actor="user:dir-1"
+            ),
+            reason="передумали",
+            actor="user:dir-1",
+        )
+        assert approved_then_cancelled.status == "cancelled"
+
+        short = _create_payout(s, 1_000)
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.cancel_payout(
+                s, short, reason="нет", actor="user:acc-1"
+            )
+        assert exc.value.code == "payout_reason_invalid"
+        assert exc.value.status == 422
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.cancel_payout(
+                s, short, reason="x" * 1001, actor="user:acc-1"
+            )
+        assert exc.value.code == "payout_reason_invalid"
+
+
+def test_payout_rejects_foreign_non_member_and_zero_cash(factory):
+    with factory() as s:
+        s.add(models.Tenant(tenant_id="other", name="Другая"))
+        s.add(
+            models.Participant(
+                participant_id="dev-other",
+                tenant_id="other",
+                display_name="Чужой",
+            )
+        )
+        _add_project(s, "otherp", "Чужой проект", tenant_id="other")
+        s.add(
+            models.Participant(
+                participant_id="dev2", tenant_id="fonii", display_name="Второй"
+            )
+        )
+        s.add(
+            models.Participant(
+                participant_id="dev3",
+                tenant_id="fonii",
+                display_name="Пауза",
+                status="paused",
+            )
+        )
+        s.add(
+            models.Participant(
+                participant_id="dev4", tenant_id="fonii", display_name="Без дней"
+            )
+        )
+        _add_project(s, "nocash", "Без наличных")
+        _add_member(s)
+        _add_member(s, "dev3")
+        _add_member(s, "dev4")
+        _add_member(s, "dev1", project_id="nocash")
+        _add_day(s)
+        _add_day(
+            s,
+            "d0",
+            project_id="nocash",
+            cash_cents=0,
+            equity_cents=100_000,
+        )
+        s.commit()
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.create_payout(
+                s,
+                tenant_id="fonii",
+                project_id="otherp",
+                participant_id="dev1",
+                month="2026-11",
+                amount_cents=1_000,
+                note="",
+                actor="user:acc-1",
+            )
+        assert exc.value.code == "project_not_found"
+        assert exc.value.status == 404
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 1_000, participant_id="dev-other")
+        assert exc.value.code == "participant_not_found"
+        assert exc.value.status == 404
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 1_000, participant_id="dev2")
+        assert exc.value.code == "participant_not_in_project"
+        assert exc.value.status == 422
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 1_000, participant_id="dev3")
+        assert exc.value.code == "participant_inactive"
+        assert exc.value.status == 422
+
+        # Участник в команде, но без закрытых дней: начислений нет.
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 1_000, participant_id="dev4")
+        assert exc.value.code == "no_cash_accrued"
+        assert exc.value.status == 422
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.create_payout(
+                s,
+                tenant_id="fonii",
+                project_id="nocash",
+                participant_id="dev1",
+                month="2026-11",
+                amount_cents=1_000,
+                note="",
+                actor="user:acc-1",
+            )
+        assert exc.value.code == "no_cash_accrued"
+        assert exc.value.status == 422
+
+
+def test_payout_validates_month_amount_and_note(factory):
+    with factory() as s:
+        _add_member(s)
+        _add_day(s)
+        s.commit()
+
+        with pytest.raises(service.DomainError) as exc:
+            _create_payout(s, 1_000, month="2026-13")
+        assert exc.value.code == "bad_month"
+
+        for bad_amount in (0, -1, "1000", True):
+            with pytest.raises(accounting.AccountingError) as exc:
+                _create_payout(s, bad_amount)
+            assert exc.value.code == "payout_amount_invalid"
+            assert exc.value.status == 422
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 1_000, note="x" * 1001)
+        assert exc.value.code == "payout_note_invalid"
+        assert exc.value.status == 422
+
+        stored = _create_payout(s, 1_000, note=None)
+        assert stored.note == ""
+
+
+def test_list_payouts_filters_and_order(factory):
+    with factory() as s:
+        _add_project(s, "alpha", "Альфа")
+        for (
+            payout_id,
+            amount,
+            status,
+            project,
+            participant,
+            month,
+            created_at,
+        ) in (
+            (
+                "pay-a",
+                1_000,
+                "planned",
+                "partner",
+                "dev1",
+                "2026-11",
+                "2026-12-01T00:00:00+00:00",
+            ),
+            (
+                "pay-b",
+                2_000,
+                "paid",
+                "partner",
+                "dev1",
+                "2026-11",
+                "2026-12-02T00:00:00+00:00",
+            ),
+            (
+                "pay-c",
+                3_000,
+                "approved",
+                "alpha",
+                "dev1",
+                "2026-11",
+                "2026-12-03T00:00:00+00:00",
+            ),
+            (
+                "pay-d",
+                4_000,
+                "planned",
+                "partner",
+                "dev1",
+                "2026-10",
+                "2026-12-04T00:00:00+00:00",
+            ),
+        ):
+            s.add(
+                models.Payout(
+                    payout_id=payout_id,
+                    tenant_id="fonii",
+                    project_id=project,
+                    participant_id=participant,
+                    month=month,
+                    amount_cents=amount,
+                    status=status,
+                    note="",
+                    created_by="user:acc-1",
+                    created_at=created_at,
+                )
+            )
+        s.add(
+            models.Payout(
+                payout_id="pay-other",
+                tenant_id="other",
+                project_id="partner",
+                participant_id="dev1",
+                month="2026-11",
+                amount_cents=9_000,
+                status="planned",
+                note="",
+                created_by="user:acc-1",
+                created_at="2026-12-05T00:00:00+00:00",
+            )
+        )
+        # Одинаковый created_at разрешается детерминированно payout_id desc.
+        for payout_id in ("pay-tie-a", "pay-tie-b"):
+            s.add(
+                models.Payout(
+                    payout_id=payout_id,
+                    tenant_id="fonii",
+                    project_id="partner",
+                    participant_id="dev1",
+                    month="2026-12",
+                    amount_cents=5_000,
+                    status="planned",
+                    note="",
+                    created_by="user:acc-1",
+                    created_at="2026-12-06T00:00:00+00:00",
+                )
+            )
+        s.commit()
+
+        all_rows = accounting.list_payouts(s, tenant_id="fonii")
+        assert [row.payout_id for row in all_rows] == [
+            "pay-tie-b",
+            "pay-tie-a",
+            "pay-d",
+            "pay-c",
+            "pay-b",
+            "pay-a",
+        ]
+
+        november = accounting.list_payouts(
+            s, tenant_id="fonii", month="2026-11"
+        )
+        assert [row.payout_id for row in november] == [
+            "pay-c",
+            "pay-b",
+            "pay-a",
+        ]
+
+        partner = accounting.list_payouts(
+            s, tenant_id="fonii", month="2026-11", project_id="partner"
+        )
+        assert [row.payout_id for row in partner] == ["pay-b", "pay-a"]
+
+        paid = accounting.list_payouts(s, tenant_id="fonii", status="paid")
+        assert [row.payout_id for row in paid] == ["pay-b"]
+
+        participant = accounting.list_payouts(
+            s, tenant_id="fonii", participant_id="dev1", month="2026-12"
+        )
+        assert [row.payout_id for row in participant] == [
+            "pay-tie-b",
+            "pay-tie-a",
+        ]
+
+
+def test_serialize_payout_names_labels_and_rub(factory):
+    with factory() as s:
+        _add_member(s)
+        _add_day(s)
+        s.commit()
+
+        payout = _create_payout(s, 12_345, note="заметка")
+        accounting.approve_payout(s, payout, actor="user:dir-1")
+        accounting.mark_paid(s, payout, actor="user:dir-1")
+
+        data = accounting.serialize_payout(s, payout)
+        assert data["payout_id"] == payout.payout_id
+        assert data["project_id"] == "partner"
+        assert data["project_name"] == "Партнер"
+        assert data["participant_id"] == "dev1"
+        assert data["participant_name"] == "Разработчик"
+        assert data["month"] == "2026-11"
+        assert data["amount_cents"] == 12_345
+        assert data["amount_rub"] == "123.45"
+        assert data["status"] == "paid"
+        assert data["status_label"] == accounting.PAYOUT_STATUS_LABELS["paid"]
+        assert data["note"] == "заметка"
+        assert data["created_by"] == "user:acc-1"
+        assert data["created_at"]
+        assert data["approved_by"] == "user:dir-1"
+        assert data["approved_at"]
+        assert data["paid_by"] == "user:dir-1"
+        assert data["paid_at"]
+        assert data["cancelled_by"] is None
+        assert data["cancelled_at"] is None
+        assert data["cancel_reason"] is None
+
+        cancelled = accounting.cancel_payout(
+            s,
+            _create_payout(s, 1_000),
+            reason="участник ушёл",
+            actor="user:dir-1",
+        )
+        data = accounting.serialize_payout(s, cancelled)
+        assert data["status"] == "cancelled"
+        assert data["status_label"] == accounting.PAYOUT_STATUS_LABELS["cancelled"]
+        assert data["cancelled_by"] == "user:dir-1"
+        assert data["cancelled_at"]
+        assert data["cancel_reason"] == "участник ушёл"
