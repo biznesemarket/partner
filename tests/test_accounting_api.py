@@ -205,6 +205,28 @@ def seed_day(
         s.commit()
 
 
+def seed_adjustment(
+    factory,
+    day_id: str = "d1",
+    *,
+    delta_cents: int = 10_000,
+    adjustment_id: str = "adj-1",
+):
+    with factory() as s:
+        s.add(
+            models.Adjustment(
+                adjustment_id=adjustment_id,
+                day_id=day_id,
+                delta_cents=delta_cents,
+                delta_share="0",
+                reason="корректировка",
+                approved_by="директор",
+                created_at="2026-12-01T00:00:00+00:00",
+            )
+        )
+        s.commit()
+
+
 def seed_payout(
     factory,
     payout_id: str,
@@ -302,10 +324,12 @@ def create_payout(
     )
 
 
-def payout_action(client, csrf: str, payout_id: str, action: str, **kwargs):
+def payout_action(
+    client, csrf: str, payout_id: str, action: str, *, headers: bool = True, **kwargs
+):
     return client.post(
         f"/v1/payouts/{payout_id}/{action}",
-        headers={"X-CSRF-Token": csrf},
+        headers={"X-CSRF-Token": csrf} if headers else {},
         **kwargs,
     )
 
@@ -455,6 +479,14 @@ def test_payout_validation_csrf_and_overpay(client, factory):
     assert missing.status_code == 403, missing.text
     assert missing.json()["detail"]["code"] == "csrf_missing"
 
+    for action in ("approve", "paid", "cancel"):
+        body = {"json": {"reason": "нет csrf"}} if action == "cancel" else {}
+        denied = payout_action(
+            client, csrf, "pay-any", action, headers=False, **body
+        )
+        assert denied.status_code == 403, (action, denied.text)
+        assert denied.json()["detail"]["code"] == "csrf_missing"
+
     overpay = create_payout(client, csrf, amount_cents=40_000)
     assert overpay.status_code == 422, overpay.text
     assert overpay.json()["detail"]["code"] == "payout_exceeds_due"
@@ -543,6 +575,65 @@ def test_tenant_isolation_and_audit(client, factory):
     assert any(entry.entity == "people" for entry in denied)
 
 
+def test_paused_participant_read_filter_allowed_and_not_denied(client, factory):
+    make_developer(factory, participant_id="dev1")
+    add_participant(factory, "dev-paused", display_name="Пауза")
+    with factory() as s:
+        s.get(models.Participant, "dev-paused").status = "paused"
+        s.commit()
+    seed_day(
+        factory, "d-paused", participant_id="dev-paused", cash_cents=10_000
+    )
+    seed_payout(factory, "pay-paused", 1_000, participant_id="dev-paused")
+    director = make_role(factory, "director", email="dir@example.com")
+    login(client, director.email)
+
+    accruals = client.get(
+        "/v1/accounting/accruals",
+        params={"month": MONTH, "participant_id": "dev-paused"},
+    )
+    assert accruals.status_code == 200, accruals.text
+    assert [row["participant_id"] for row in accruals.json()["rows"]] == [
+        "dev-paused"
+    ]
+
+    payouts = client.get(
+        "/v1/payouts",
+        params={"month": MONTH, "participant_id": "dev-paused"},
+    )
+    assert payouts.status_code == 200, payouts.text
+    assert [row["payout_id"] for row in payouts.json()["payouts"]] == [
+        "pay-paused"
+    ]
+
+    denied = [
+        entry
+        for entry in audit_entries(factory)
+        if entry.action == "access.denied"
+        and entry.entity == "people"
+        and entry.entity_id == "dev-paused"
+    ]
+    assert denied == []
+
+
+def test_me_payments_paused_developer_reads_own(client, factory):
+    developer = make_developer(
+        factory, participant_id="dev-paused", name="Пауза"
+    )
+    with factory() as s:
+        s.get(models.Participant, "dev-paused").status = "paused"
+        s.commit()
+    seed_day(
+        factory, "d-paused", participant_id="dev-paused", cash_cents=10_000
+    )
+    login(client, developer.email)
+
+    payments = client.get("/v1/me/payments", params={"month": MONTH})
+    assert payments.status_code == 200, payments.text
+    assert payments.json()["participant_id"] == "dev-paused"
+    assert payments.json()["rows"][0]["participant_id"] == "dev-paused"
+
+
 # ---------- экспорт ----------
 
 
@@ -622,6 +713,24 @@ def test_me_payments_developer_own_only(client, factory):
     assert {row["participant_id"] for row in body["rows"]} == {"dev1"}
     assert body["totals"]["cash_accrued_cents"] == 30_000
     assert {row["payout_id"] for row in body["payouts"]} == {"pay-dev1"}
+    payout = body["payouts"][0]
+    assert set(payout) == {
+        "payout_id",
+        "project_name",
+        "participant_name",
+        "month",
+        "amount_cents",
+        "amount_rub",
+        "status",
+        "status_label",
+        "note",
+        "created_at",
+        "approved_at",
+        "paid_at",
+        "cancelled_at",
+    }
+    for forbidden in ("tenant_id", "created_by", "cancel_reason"):
+        assert forbidden not in payout
 
     lonely = make_role(factory, "developer", email="lonely@example.com")
     login(client, lonely.email)
@@ -630,6 +739,10 @@ def test_me_payments_developer_own_only(client, factory):
     assert empty.json()["participant_id"] is None
     assert empty.json()["rows"] == []
     assert empty.json()["payouts"] == []
+
+    bad_month = client.get("/v1/me/payments", params={"month": "2026-13"})
+    assert bad_month.status_code == 422, bad_month.text
+    assert bad_month.json()["detail"]["code"] == "bad_month"
 
     for role in ("director", "lawyer"):
         login(client, make_role(factory, role, email=f"{role}2@example.com").email)
@@ -645,6 +758,7 @@ def test_payout_and_export_do_not_touch_day_records(client, factory):
     make_developer(factory, participant_id="dev1")
     seed_day(factory, "d1", participant_id="dev1", cash_cents=30_000)
     seed_day(factory, "d2", participant_id="dev1", cash_cents=10_000)
+    seed_adjustment(factory, "d1", delta_cents=10_000)
     director = make_role(factory, "director", email="dir@example.com")
     accountant = make_role(factory, "accountant", email="acc@example.com")
 
@@ -655,6 +769,8 @@ def test_payout_and_export_do_not_touch_day_records(client, factory):
                 s.scalar(select(func.sum(models.DayRecord.amount_cents))),
                 s.scalar(select(func.sum(models.DayRecord.cash_cents))),
                 s.scalar(select(func.sum(models.DayRecord.paid_seconds))),
+                s.scalar(select(func.count()).select_from(models.Adjustment)),
+                s.scalar(select(func.sum(models.Adjustment.delta_cents))),
             )
 
     before = snapshot()

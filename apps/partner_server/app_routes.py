@@ -3271,7 +3271,7 @@ def developer_payments_page(
         rows = accruals["rows"]
         totals = accruals["totals"]
         payout_rows = [
-            accounting.serialize_payout(db, payout)
+            accounting.serialize_payout_public(db, payout)
             for payout in accounting.list_payouts(
                 db,
                 tenant_id=tenant.tenant_id,

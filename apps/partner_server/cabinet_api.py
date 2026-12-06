@@ -224,6 +224,21 @@ def _participant_in_tenant(
     )
 
 
+def _participant_exists_in_tenant(
+    db: Session, tenant_id: str, participant_id: str
+) -> bool:
+    """Участник компании без ограничения статуса: для фильтров чтения."""
+    return (
+        db.scalar(
+            select(models.Participant.participant_id).where(
+                models.Participant.tenant_id == tenant_id,
+                models.Participant.participant_id == participant_id,
+            )
+        )
+        is not None
+    )
+
+
 def _ensure_members_in_tenant(
     db: Session, context: web.AuthContext, participant_ids
 ) -> None:
@@ -327,7 +342,7 @@ def _accounting_month(
 ) -> str:
     """Явный месяц или текущий: в поясе проекта, иначе UTC."""
     if month is not None:
-        return month
+        return service.parse_month(month)
     return accounting.default_month(
         db, project.project_id if project is not None else None
     )
@@ -336,9 +351,24 @@ def _accounting_month(
 def _check_participant_filter(
     db: Session, context: web.AuthContext, participant_id: str | None
 ) -> None:
-    """Чужой участник в фильтре — 404 и access.denied, до запроса данных."""
-    if participant_id is not None:
-        _ensure_members_in_tenant(db, context, [participant_id])
+    """Чужой участник в фильтре — 404 и access.denied, до запроса данных.
+
+    Чтение не требует активного статуса: пауза/уход не мешают бухгалтеру
+    отфильтровать исторические начисления и выплаты.
+    """
+    if participant_id is None:
+        return
+    assert context.tenant is not None
+    tenant_id = context.tenant.tenant_id
+    if not _participant_exists_in_tenant(db, tenant_id, participant_id):
+        _audit_participant_denied(db, context, participant_id)
+        raise HTTPException(
+            404,
+            {
+                "code": "participant_not_found",
+                "detail": "Участник не найден в компании",
+            },
+        )
 
 
 def _payout_or_404(
@@ -1482,7 +1512,9 @@ def me_payments_api(
         "participant_id": participant_id,
         "rows": result["rows"],
         "totals": result["totals"],
-        "payouts": [accounting.serialize_payout(db, row) for row in payouts],
+        "payouts": [
+            accounting.serialize_payout_public(db, row) for row in payouts
+        ],
     }
 
 
