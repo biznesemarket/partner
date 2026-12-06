@@ -2,11 +2,11 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 2.5 |
-| Дата | 2026-12-05 |
+| Версия | 2.6 |
+| Дата | 2026-12-06 |
 | Адаптирует | D7-threat-model прежней версии |
-| Связанные | time-accounting §9, data-model, ADR-0016, apps/partner_server/antifraud.py (реализация M5), apps/partner_server/contracts.py (договоры, Фаза 4) |
-| Статус | Детекты M5 реализованы и покрыты красными тестами tests/test_antifraud.py (16 шт.); подпись устройств реализована в M9 (таблица devices, HMAC по heartbeat, PARTNER_REQUIRE_DEVICE_SIGN) |
+| Связанные | time-accounting §9, data-model, ADR-0016, ADR-0029, apps/partner_server/antifraud.py (реализация M5), apps/partner_server/contracts.py (договоры, Фаза 4), apps/partner_server/accounting.py (бухгалтерия, Фаза 5) |
+| Статус | Детекты M5 реализованы и покрыты красными тестами tests/test_antifraud.py (16 шт.); подпись устройств реализована в M9 (таблица devices, HMAC по heartbeat, PARTNER_REQUIRE_DEVICE_SIGN); добавлены меры Фазы 5 (экспорт, переплата, права бухгалтерии) |
 
 ## 1. Что защищаем
 
@@ -108,6 +108,36 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
   он переходит в `viewed` (событие + аудит), иначе файл отдаётся без смены
   статуса. Сам `mark_viewed` вернул бы 409 вне `sent`/`viewed`, поэтому
   файловые маршруты вызывают его только для `sent` после истечения.
+- Бухгалтерия (Фаза 5): начисления агрегируются только из tenant-scoped
+  закрытых `day_records` и append-only `adjustments`; формулы, ставки и
+  доля не пересчитываются. `/v1/accounting/*` и `/v1/payouts*` работают по
+  cookie-сессии; доступ — `company_admin`/`director`/`accountant`, чужой
+  проект/участник/выплата → 404 + аудит (`cross_tenant_denied`/
+  `access.denied`). Разработчик видит только собственные начисления и
+  выплаты (`/v1/me/payments`, `/app/payments`); ставки, чужие суммы,
+  утверждение и экспорт ему недоступны.
+- Экспорт начислений: `GET /v1/accounting/export` проверяет роль и tenant
+  и пишет `accounting.export` в аудит; ответ с `Cache-Control: no-store`
+  и `X-Content-Type-Options: nosniff`. Текст, первый
+  непробельный/неуправляющий символ которого `=`, `+`, `-` или `@`,
+  получает ведущий апостроф, поэтому CSV/XLSX-формулы не исполняются в
+  Excel/LibreOffice; числовые колонки остаются числами, порядок строк
+  детерминирован.
+- Выплаты: создание проверяет
+  `due = max(cash_accrued − (planned + approved + paid), 0)` под
+  блокировкой проекта (PostgreSQL `SELECT … FOR UPDATE`, включая явную
+  перечитку при уже загруженном в identity map проекте; SQLite блокировку
+  игнорирует, поэтому на SQLite защита не межпроцессная);
+  переплата → 422 `payout_exceeds_due`, запись не
+  создается; отмена освобождает сумму. Переходы
+  `planned→approved|cancelled`, `approved→paid|cancelled` проверяются
+  серверно, `paid`/`cancelled` терминальны; `approve`/`paid` — только
+  manager-роли, бухгалтер может создавать и отменять только `planned`.
+  В аудит пишутся успешные `create/approve/paid/cancel`, экспорт,
+  роль/tenant-отказы и попытка бухгалтера отменить не-`planned`;
+  доменные отказы валидации (переплата, недопустимый переход, причина
+  отмены) возвращаются до `audit.record` и отдельной записи не создают.
+  Выплаты и экспорт не изменяют закрытые дни, корректировки и снапшоты.
 - Аудит (M5.4): append-only журнал audit_logs — кто, когда, старое/новое
   значение; инциденты (replay, duplicate_seq, cross_tenant_denied,
   rate_backdated) пишутся тем же механизмом; просмотр — GET /v1/audit.
@@ -132,6 +162,10 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
 | Подписанный PDF: не-PDF/oversized | 422/413, файл не сохранен | ★ тесты договоров (Фаза 4) |
 | Чужой договор/файл | 404 + аудит (не 403) | ★ test_contract_api_tenant_isolation, test_developer_declines_and_cannot_touch_foreign |
 | Терминальный/повторно подписанный договор | 409, повтор не меняет файл | ★ тесты state machine |
+| Формула `=1+1` в названии/примечании CSV/XLSX | не исполняется, ведущий `'` | ★ тесты formula injection (Фаза 5) |
+| Переплата сверх `due` | 422, ничего не создано | ★ тест overpay guard |
+| Чужой проект/выплата в бухгалтерии | 404 + аудит | ★ тесты tenant isolation accounting |
+| Разработчик в чужой бухгалтерии | 403 `role_denied` / 404 | ★ тесты прав accounting |
 
 ## 6. Остаточные риски (приняты)
 
@@ -157,3 +191,4 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
 | 2.2 | 2026-11-14 | v1.2 tenant/RBAC: PARTNER_TENANT_TOKENS, project-scoped day records, фильтры списков (issue #4) |
 | 2.4 | 2026-12-01 | Фаза 2: cookie+CSRF для `/v1/projects*` и `/v1/people*`, 404 вместо 403 для чужих ID, приглашения, XSS autoescape, последний директор и архив |
 | 2.5 | 2026-12-05 | Фаза 4: контроль загрузки подписанного PDF (magic/размер/серверное имя/docs-dir), авторизация выдачи, `nosniff`/`no-store`, побочный эффект просмотра, append-only события |
+| 2.6 | 2026-12-06 | Фаза 5: formula injection в CSV/XLSX, авторизация/tenant экспорта, guard переплаты выплат, доступ разработчика только к своим суммам |

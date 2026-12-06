@@ -2,12 +2,12 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 3.4 |
-| Дата | 2026-12-05 |
+| Версия | 3.5 |
+| Дата | 2026-12-06 |
 | Назначение | Полное описание архитектуры по модели C4: контекст, контейнеры, компоненты, ключевые потоки, API |
 | Аудитория | разработчик клиента и продукта |
-| Статус | approved — C4 L1–L3 сверен с кодом; добавлены Фазы 1–4 (кабинеты, проекты и люди, сводки, договоры) |
-| Связанные | data-model.md, connectors.md, agent-kit.md, time-accounting.md, legal-module.md, ADR-0016, ADR-0017, ADR-0021, installation.md |
+| Статус | approved — C4 L1–L3 сверен с кодом; добавлены Фазы 1–5 (кабинеты, проекты и люди, сводки, договоры, бухгалтерия) |
+| Связанные | data-model.md, connectors.md, agent-kit.md, time-accounting.md, legal-module.md, ADR-0016, ADR-0017, ADR-0021, ADR-0029, installation.md |
 | Заменяет | overview.md 1.0 (сокращенный обзор) |
 
 ## 1. Назначение и принципы
@@ -34,13 +34,15 @@
    отдельный аналитический дашборд не строим до спроса. Ролевые кабинеты
    `/app` — это рабочие экраны участников по приглашению (вход, роли, CSRF),
    а не публичная витрина; их наличие ограничение ADR-0018 не отменяет.
-7. **Роли Фаз 2–3.** Компания и проекты управляются ролями
+7. **Роли Фаз 2–5.** Компания и проекты управляются ролями
    `company_admin`/`director`; `developer` видит только свои проекты,
-   свою команду, свои суммы и долю через «Мой вклад»/«Мои дни» и
-   `/v1/me/*`, но не видит ставки, оценки, чужие суммы и настройки;
-   `lawyer`/`accountant` получают проектные разделы позже. `superadmin` —
-   платформенный флаг без членства. Чужие ID в tenant-контексте дают 404,
-   а не 403 (не раскрываем существование), с записью в аудит.
+   свою команду, свои суммы и долю через «Мой вклад»/«Мои дни»,
+   `/v1/me/*` и read-only `/app/payments`, но не видит ставки, оценки,
+   чужие суммы и настройки; `lawyer` работает с договорами и legal, а
+   `accountant` — с начислениями, выплатами и экспортом в `/app/accounting`
+   без права утверждать/оплачивать. `superadmin` — платформенный флаг без
+   членства. Чужие ID в tenant-контексте дают 404, а не 403 (не раскрываем
+   существование), с записью в аудит.
 
 ## 2. C4 L1 — контекст системы
 
@@ -117,7 +119,8 @@ HTTP API: routes.py, connector_routes.py
    ├─ disputes ────────────▶ disputes.py ─▶ adjustments
    ├─ connectors ──────────▶ connectors.py ─▶ connector_events, repo_facts
    ├─ legal ───────────────▶ legal.py ──────▶ snapshots, gates, export
-   └─ contracts ───────────▶ contracts.py ──▶ contracts, contract_events, legal_documents
+   ├─ contracts ───────────▶ contracts.py ──▶ contracts, contract_events, legal_documents
+   └─ accounting ──────────▶ accounting.py ─▶ payouts, day_records + adjustments, export
 ```
 
 | Компонент | Модуль | Ответственность и инварианты |
@@ -139,6 +142,7 @@ HTTP API: routes.py, connector_routes.py
 | Сводки и мои данные (Фаза 3) | `insights.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | read-модели только агрегируют закрытые `day_records` и append-only `adjustments`, формулы/ставки/долю не пересчитывают; месячные метрики проекта, вкладки «Время и флаги» и «Деньги», страница дня с explain и спорами, «Мой вклад»/«Мои дни», `/v1/me/*` для роли `developer` |
 | Договоры (Фаза 4) | `contracts.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/contracts*` и `/v1/me/documents*` — cookie-сессия, мутации с CSRF; статусы `draft→sent→viewed→signed/declined/expired`, повторная отправка `sent→sent` и подпись напрямую из `sent`; PDF черновика и подписанный файл только из `PARTNER_LEGAL_DOCS_DIR`; история `contract_events` append-only и аудит; вкладка «Договоры» у manager/lawyer, карточка договора, `/app/documents` разработчика |
 | Индивидуальные ставки (Фаза 4) | `projects.py`, `app_routes.py`, `templates/` | редактор в «Команде»: текущая ставка участника, создание новой с даты, запрет заднего числа и дубликата, права manager и аудит; Bearer `/v1/participant-rates` не меняется |
+| Бухгалтерия (Фаза 5) | `accounting.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/accounting/*` и `/v1/payouts*` — cookie-сессия; чтение/экспорт GET, мутации POST с CSRF. Начисления — агрегат закрытых `day_records` и append-only `adjustments`; денежная доля корректировки по ADR-0029. Выплаты `planned→approved→paid`/`cancelled` с guard переплаты под блокировкой проекта (PostgreSQL; SQLite игнорирует); статусы и audit. CSV/XLSX с формульной защитой. `/app/accounting` бухгалтера/директора, read-only `/app/payments` разработчика |
 
 ## 5. Ключевые потоки
 
@@ -301,6 +305,44 @@ HTTP API: routes.py, connector_routes.py
    проверку роли, пишется в аудит, прежние начисления не меняются.
 3. Bearer-эндпоинт `/v1/participant-rates` остается без изменений.
 
+### 5.12 Бухгалтерия и выплаты (Фаза 5)
+
+1. `/app/accounting` доступен `company_admin`/`director`/`accountant`;
+   сводка и начисления месяца (`/v1/accounting/summary|accruals`) строятся
+   только по закрытым `day_records` tenant и append-only `adjustments`.
+   Формулы, ставки и доля не пересчитываются.
+2. Денежная часть корректировки делится по ADR-0029:
+   `cash_delta = ROUND_HALF_UP(delta_cents * day.cash_cents / day.amount_cents)`
+   (0 при `amount_cents == 0`); `equity` получает остаток, общая сумма дня
+   не меняется.
+3. Новая выплата `planned` создается в пределах
+   `due = max(cash_accrued − (planned + approved + paid), 0)`; проверка
+   идет под блокировкой проекта (`FOR UPDATE` действует на PostgreSQL;
+   SQLite игнорирует блокировку), превышение → 422 `payout_exceeds_due`,
+   запись не создается. Отмена освобождает сумму.
+4. Переходы `planned→approved|cancelled`, `approved→paid|cancelled`;
+   `paid`/`cancelled` терминальны. `approve`/`paid` — только
+   `company_admin`/`director`; `accountant` создает и отменяет `planned`.
+   В аудит пишутся успешные `create/approve/paid/cancel`, экспорт,
+   роль/tenant-отказы и попытка бухгалтера отменить не-`planned`;
+   доменные отказы валидации (переплата, недопустимый переход, неверная
+   причина отмены) возвращаются до `audit.record` и отдельной записи не
+   создают. Закрытые дни не меняются.
+5. Экспорт `GET /v1/accounting/export?format=csv|xlsx` отдает строки
+   начислений без итоговой строки (итоги — в API-сводке); CSV — UTF-8 BOM
+   и `;`, XLSX — `openpyxl`; текст с ведущими `= + - @` экранируется
+   апострофом, ответ `no-store`/`nosniff`, экспорт фиксируется в аудите.
+   14 колонок: «Месяц», «Проект», «Участник», «Дней», «Часов»,
+   «Начислено» (полное эффективное, cash + equity), «Денежная часть»
+   (cash accrued), «Доля, %», «Снапшот, %», «Δ доли, п.п.»,
+   «Запланировано», «Утверждено», «Выплачено», «К выплате»
+   (`cash accrued − paid`, а не `due`). Сверка со снапшотом показывает
+   `snapshot_share_pct` и `snapshot_share_delta_pct` без перезаписи
+   снапшота.
+6. Разработчик видит только свои начисления и выплаты через
+   `/app/payments` и `/v1/me/payments`; ставки, чужие суммы, утверждение
+   и экспорт ему недоступны.
+
 ## 6. API v1.3
 
 Краткая выжимка для клиента — [`api-reference.md`](api-reference.md)
@@ -325,22 +367,29 @@ HTTP API: routes.py, connector_routes.py
 | Проекты | `GET/POST /v1/projects`, `GET/PATCH /v1/projects/{id}`, `POST /v1/projects/{id}/archive`, `GET/POST /v1/projects/{id}/members`, `PATCH/DELETE /v1/projects/{id}/members/{ref}` |
 | Люди | `GET/POST /v1/people`, `POST /v1/people/invite` |
 | Договоры | `GET/POST /v1/contracts`, `POST /v1/contracts/{contract_id}/send`, `POST /v1/contracts/{contract_id}/remind`, `POST /v1/contracts/{contract_id}/signed`, `GET /v1/contracts/{contract_id}/file` |
-| Мои данные | `GET /v1/me/projects`, `GET /v1/me/contributions`, `GET /v1/me/days`, `GET /v1/me/documents`, `POST /v1/me/documents/{contract_id}/signed`, `POST /v1/me/documents/{contract_id}/decline`, `GET /v1/me/documents/{contract_id}/file` |
+| Бухгалтерия | `GET /v1/accounting/summary`, `GET /v1/accounting/accruals`, `GET /v1/accounting/export?format=csv|xlsx` |
+| Выплаты | `GET/POST /v1/payouts`, `POST /v1/payouts/{payout_id}/approve`, `POST /v1/payouts/{payout_id}/paid`, `POST /v1/payouts/{payout_id}/cancel` |
+| Мои данные | `GET /v1/me/projects`, `GET /v1/me/contributions`, `GET /v1/me/days`, `GET /v1/me/payments`, `GET /v1/me/documents`, `POST /v1/me/documents/{contract_id}/signed`, `POST /v1/me/documents/{contract_id}/decline`, `GET /v1/me/documents/{contract_id}/file` |
 
 Все данные-эндпоинты требуют Bearer, кроме перечисленных открытых и
 ролевых cookie-эндпоинтов `/v1/projects*`, `/v1/people*`,
-`/v1/contracts*`, `/v1/me/*` (см. ниже); вебхук коннектора
-аутентифицируется HMAC-подписью платформы, а не Bearer. `/auth/*` и
-страницы `/app/*` используют cookie-сессию кабинета и CSRF; ролевые
-JSON-эндпоинты `/v1/projects*`, `/v1/people*`, `/v1/contracts*` и
+`/v1/contracts*`, `/v1/accounting/*`, `/v1/payouts*`, `/v1/me/*`
+(см. ниже); вебхук коннектора аутентифицируется HMAC-подписью платформы,
+а не Bearer. `/auth/*` и страницы `/app/*` используют cookie-сессию
+кабинета и CSRF; ролевые JSON-эндпоинты `/v1/projects*`, `/v1/people*`,
+`/v1/contracts*`, `/v1/accounting/*`, `/v1/payouts*` и
 `/v1/me/documents*` также используют cookie-сессию; мутации
-`/v1/projects*`, `/v1/people*`, `/v1/contracts*` и
+`/v1/projects*`, `/v1/people*`, `/v1/contracts*`, `/v1/payouts*` и
 `/v1/me/documents*` требуют `X-CSRF-Token`; остальной `/v1` продолжает
-требовать Bearer и не принимает cookie.
+требовать Bearer и не принимает cookie. Экспорт начислений — GET: он не
+мутирует, проверяет роль/tenant и пишется в аудит.
 Статическая страница `/dashboard` не содержит данных: она запрашивает их
 у `/v1` с токеном из `sessionStorage`.
 `project_id` в query сужает запрос до проекта tenant; без него берется
-первый проект tenant. Ошибки возвращаются как `{ "detail": { "code": "...",
+первый проект tenant. Для `/v1/accounting/*` и `/v1/payouts*` без
+`project_id` выборка охватывает все проекты tenant, а месяц по умолчанию
+— текущий по UTC; при заданном `project_id` месяц берется по поясу
+проекта. Ошибки возвращаются как `{ "detail": { "code": "...",
 "detail": "..." } }`; коды домена (`day_not_closed`, `cross_tenant_denied`,
 `version_backdated` и т. п.) совпадают с текстом документа.
 
@@ -385,3 +434,4 @@ JSON-эндпоинты `/v1/projects*`, `/v1/people*`, `/v1/contracts*` и
 | 3.2 | 2026-12-01 | Фаза 2: проекты и люди (`/v1/projects*`, `/v1/people*`, `/app/projects*`, `/app/people`), команда проекта, приглашение → принятие → participant |
 | 3.3 | 2026-12-03 | Фаза 3: месячные метрики, вкладки «Время и флаги»/«Деньги», день и explain, споры из UI, «Мой вклад»/«Мои дни», `/v1/me/*` |
 | 3.4 | 2026-12-05 | Фаза 4: договоры (`/v1/contracts*`, `/v1/me/documents*`), статусы и подписанный PDF, вкладка «Договоры», `/app/documents`, редактор индивидуальных ставок |
+| 3.5 | 2026-12-06 | Фаза 5: начисления (`/v1/accounting/*`), выплаты (`/v1/payouts*`), `/v1/me/payments`, CSV/XLSX, сверка со снапшотом, `/app/accounting` и `/app/payments`, ADR-0029 |

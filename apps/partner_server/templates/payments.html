@@ -1,0 +1,123 @@
+{% extends "shell.html" %}
+{% block title %}Выплаты — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Выплаты</h1>
+    <p class="muted">
+      Начисления и выплаты по вашим проектам за {{ month }}.
+      Показаны только собственные суммы.
+    </p>
+  </div>
+</header>
+
+<form class="month-filter" method="get" action="/app/payments">
+  <label class="field">
+    <span>Месяц</span>
+    <select name="month">
+      {% for option in month_options %}
+      <option value="{{ option }}"{% if option == month %} selected{% endif %}>{{ option }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+<section class="stats" aria-label="Итоги месяца">
+  <article class="card stat">
+    <p class="stat__label">Начислено</p>
+    <p class="stat__value">{{ totals.cash_accrued_cents|rub_cents }}</p>
+    <p class="stat__hint">денежная часть</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Выплачено</p>
+    <p class="stat__value">{{ totals.paid_cents|rub_cents }}</p>
+    <p class="stat__hint">статус «Выплачена»</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">К выплате</p>
+    <p class="stat__value">{{ totals.unpaid_cents|rub_cents }}</p>
+    <p class="stat__hint">начислено минус выплачено</p>
+  </article>
+</section>
+
+<section class="panel">
+  <h2>Начисления по проектам</h2>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Проект</th>
+          <th scope="col" class="num">Начислено</th>
+          <th scope="col" class="num">Выплачено</th>
+          <th scope="col" class="num">К выплате</th>
+          <th scope="col" class="num">Δ доли, п.п.</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td>{{ row.project_name }}</td>
+          <td class="num">{{ row.cash_accrued_cents|rub_cents }}</td>
+          <td class="num">{{ row.paid_cents|rub_cents }}</td>
+          <td class="num">{{ row.unpaid_cents|rub_cents }}</td>
+          <td class="num">
+            {% if row.snapshot_share_delta_pct is not none %}{{ row.snapshot_share_delta_pct|replace('.', ',') }}{% else %}—{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr>
+          <th scope="row">Итого</th>
+          <td class="num">{{ totals.cash_accrued_cents|rub_cents }}</td>
+          <td class="num">{{ totals.paid_cents|rub_cents }}</td>
+          <td class="num">{{ totals.unpaid_cents|rub_cents }}</td>
+          <td></td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">За {{ month }} нет начислений по вашим проектам.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Выплаты</h2>
+  {% if payouts %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Проект</th>
+          <th scope="col" class="num">Сумма</th>
+          <th scope="col">Статус</th>
+          <th scope="col">Создана</th>
+          <th scope="col">Выплачена</th>
+          <th scope="col">Примечание</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for payout in payouts %}
+        <tr>
+          <td>{{ payout.project_name }}</td>
+          <td class="num">{{ payout.amount_cents|rub_cents }}</td>
+          <td>
+            <span class="badge{% if payout.status == 'planned' %} badge--info{% elif payout.status == 'approved' %} badge--warn{% elif payout.status == 'paid' %} badge--ok{% else %} badge--muted{% endif %}">{{ payout.status_label }}</span>
+          </td>
+          <td>{{ payout.created_at|date }}</td>
+          <td>{{ payout.paid_at|date }}</td>
+          <td>{{ payout.note or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Выплат за {{ month }} пока нет.</p>
+  {% endif %}
+</section>
+{% endblock %}
