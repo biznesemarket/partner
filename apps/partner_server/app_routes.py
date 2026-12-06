@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 from fastapi import (
@@ -778,6 +778,21 @@ def _to_int(value: str, *, scale: int = 1, default: int = 0) -> int:
         return int(parsed * scale)
     except (ValueError, OverflowError):
         return default
+
+
+def _to_cents(value: str) -> int:
+    """Рубли → копейки с ROUND_HALF_UP: 0.999 → 100."""
+    parsed = _decimal(value)
+    if parsed is None or not parsed.is_finite():
+        return 0
+    try:
+        return int(
+            (parsed * 100).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+    except (ValueError, OverflowError):
+        return 0
 
 
 def _to_float(value: str, *, default: float = 0.0) -> float:
@@ -2891,24 +2906,14 @@ def _accounting_page_context(
         project_id=project_id or None,
     )
     project_options = projects.list_projects(
-        db, tenant.tenant_id, include_archived=False
-    )
-    tenant_projects = list(
-        db.scalars(
-            select(models.Project).where(
-                models.Project.tenant_id == tenant.tenant_id
-            )
-        ).all()
+        db, tenant.tenant_id, include_archived=True
     )
     archived = {
         project.project_id: project.archived_at is not None
-        for project in tenant_projects
+        for project in project_options
     }
     for row in accruals["rows"]:
         row["project_archived"] = archived.get(row["project_id"], False)
-        row["can_create_payout"] = (
-            row["due_cents"] > 0 and not row["project_archived"]
-        )
     is_manager = context.role in MANAGER_ROLES
     payout_rows = []
     for payout in payouts:
@@ -2926,7 +2931,6 @@ def _accounting_page_context(
         "month_options": _month_options(month_value),
         "project_id": project_id or "",
         "project_options": project_options,
-        "selected_project": selected_project,
         "project_archived": (
             selected_project is not None
             and selected_project.archived_at is not None
@@ -2934,8 +2938,6 @@ def _accounting_page_context(
         "rows": accruals["rows"],
         "totals": accruals["totals"],
         "payouts": payout_rows,
-        "status_labels": accounting.PAYOUT_STATUS_LABELS,
-        "can_manage_payouts": is_manager,
         "saved": bool(saved),
         "error": error,
     }
@@ -3021,7 +3023,7 @@ def accounting_payout_create(
             project_id=project_id,
             participant_id=participant_id,
             month=month,
-            amount_cents=_to_int(amount_rub, scale=100),
+            amount_cents=_to_cents(amount_rub),
             note=note,
             actor=_actor(context),
         )
@@ -3191,9 +3193,14 @@ def accounting_payout_cancel(
             status_code=403,
         )
     previous = payout.status
+    allowed_from = ("planned",) if context.role == "accountant" else None
     try:
         payout = accounting.cancel_payout(
-            db, payout, reason=reason, actor=_actor(context)
+            db,
+            payout,
+            reason=reason,
+            actor=_actor(context),
+            allowed_from=allowed_from,
         )
     except accounting.AccountingError as err:
         return _render_accounting(

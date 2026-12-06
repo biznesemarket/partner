@@ -29,7 +29,7 @@
     <select name="project_id">
       <option value="">Все проекты</option>
       {% for project in project_options %}
-      <option value="{{ project.project_id }}"{% if project.project_id == project_id %} selected{% endif %}>{{ project.name }}</option>
+      <option value="{{ project.project_id }}"{% if project.project_id == project_id %} selected{% endif %}>{{ project.name }}{% if project.archived_at %} (архив){% endif %}</option>
       {% endfor %}
     </select>
   </label>
@@ -85,7 +85,7 @@
           <th scope="col" class="num">Выплачено</th>
           <th scope="col" class="num">К выплате</th>
           <th scope="col" class="num">Доступно</th>
-          <th scope="col" class="num">Δ доли</th>
+          <th scope="col" class="num">Δ доли, п.п.</th>
           <th scope="col" class="actions">Действия</th>
         </tr>
       </thead>
@@ -93,7 +93,11 @@
         {% for row in rows %}
         <tr>
           <td>
+            {% if role == 'accountant' %}
+            {{ row.project_name }}
+            {% else %}
             <a href="/app/projects/{{ row.project_id }}?month={{ month }}">{{ row.project_name }}</a>
+            {% endif %}
             {% if row.project_archived %}<span class="badge badge--muted">архив</span>{% endif %}
           </td>
           <td>{{ row.participant_name }}</td>
@@ -105,7 +109,7 @@
           <td class="num">{{ row.unpaid_cents|rub_cents }}</td>
           <td class="num">{{ row.due_cents|rub_cents }}</td>
           <td class="num">
-            {% if row.snapshot_share_delta_pct is not none %}{{ row.snapshot_share_delta_pct|pct4 }}{% else %}—{% endif %}
+            {% if row.snapshot_share_delta_pct is not none %}{{ row.snapshot_share_delta_pct|replace('.', ',') }}{% else %}—{% endif %}
           </td>
           <td class="actions">
             {% if row.due_cents > 0 %}

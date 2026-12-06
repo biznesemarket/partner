@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -211,6 +212,27 @@ def seed_rival(factory):
                 timezone=TZ,
             )
         )
+        s.add(
+            models.Participant(
+                participant_id="rival-dev",
+                tenant_id="rival",
+                display_name="Чужой участник",
+            )
+        )
+        s.add(
+            models.Payout(
+                payout_id="pay-rival",
+                tenant_id="rival",
+                project_id="rival-project",
+                participant_id="rival-dev",
+                month=MONTH,
+                amount_cents=1000,
+                status="planned",
+                note="",
+                created_by="user:rival",
+                created_at="2026-12-01T00:00:00+00:00",
+            )
+        )
         s.commit()
 
 
@@ -363,6 +385,21 @@ def test_cross_tenant_project_filter_denied_and_audited(client, factory):
     assert "incident.cross_tenant_denied" in actions
 
 
+def test_cross_tenant_payout_action_denied_and_audited(client, factory):
+    seed_rival(factory)
+    director = make_role(factory, "director", email="dir@example.com")
+    login(client, director.email)
+    page = payout_action(
+        client, api_csrf(client), "pay-rival", "approve"
+    )
+    assert page.status_code == 404, page.text
+    with factory() as s:
+        actions = [
+            entry.action for entry in s.scalars(select(models.AuditLog)).all()
+        ]
+    assert "incident.cross_tenant_denied" in actions
+
+
 # ---------- страница ----------
 
 
@@ -380,7 +417,14 @@ def test_summary_filter_table_and_project_link(client, factory):
     assert 'name="project_id"' in page.text
     assert "Партнер" in page.text
     assert "Разработчик" in page.text
-    assert "300 ₽" in page.text
+    card = re.search(
+        r'<p class="stat__label">Начислено</p>\s*'
+        r'<p class="stat__value">([^<]+)</p>',
+        page.text,
+    )
+    assert card is not None
+    assert card.group(1).strip() == "300 ₽"
+    assert "1 000 ₽" not in card.group(0)
 
     project_page = client.get(f"/app/projects/partner?month={MONTH}")
     assert project_page.status_code == 200, project_page.text
@@ -388,6 +432,16 @@ def test_summary_filter_table_and_project_link(client, factory):
         "/app/accounting?project_id=partner&month=" + MONTH
         in project_page.text
     )
+
+
+def test_accountant_page_has_no_project_links(client, factory):
+    make_developer(factory, participant_id="dev1", name="Разработчик")
+    seed_day(factory)
+    accountant = make_role(factory, "accountant", email="acc@example.com")
+    login(client, accountant.email)
+    page = client.get(f"/app/accounting?month={MONTH}&project_id=partner")
+    assert page.status_code == 200, page.text
+    assert "/app/projects/" not in page.text
 
 
 # ---------- жизненный цикл выплаты ----------
@@ -533,6 +587,26 @@ def test_participant_name_escaped_and_archived_form_disabled(
     assert "Проект в архиве" in archived.text
     assert "disabled" in archived.text
     assert "Архивный участник" in archived.text
+    assert "Архивный (архив)" in archived.text
+    assert 'value="old" selected' in archived.text
+
+    before = len(payout_rows(factory))
+    blocked = create_payout_form(
+        client,
+        api_csrf(client),
+        project_id="old",
+        participant_id="old-dev",
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert "Проект в архиве" in blocked.text
+    assert len(payout_rows(factory)) == before
+
+
+def test_to_cents_rounds_half_up():
+    from partner_server.app_routes import _to_cents
+
+    assert _to_cents("0.999") == 100
+    assert _to_cents("0.001") == 0
 
 
 # ---------- экспорт ----------

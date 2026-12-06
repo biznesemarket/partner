@@ -565,6 +565,8 @@ def create_payout(
     project = db.get(models.Project, project_id, with_for_update=True)
     if project is None or project.tenant_id != tenant_id:
         raise AccountingError("project_not_found", "Проект не найден", 404)
+    if project.archived_at is not None:
+        raise AccountingError("project_archived", "Проект в архиве", 409)
     participant = db.get(models.Participant, participant_id)
     if participant is None or participant.tenant_id != tenant_id:
         raise AccountingError(
@@ -660,9 +662,20 @@ def mark_paid(db: Session, payout: models.Payout, *, actor: str) -> models.Payou
 
 
 def cancel_payout(
-    db: Session, payout: models.Payout, *, reason: str, actor: str
+    db: Session,
+    payout: models.Payout,
+    *,
+    reason: str,
+    actor: str,
+    allowed_from: tuple[str, ...] | None = None,
 ) -> models.Payout:
     payout = _lock_payout(db, payout)
+    if allowed_from is not None and payout.status not in allowed_from:
+        raise AccountingError(
+            "payout_status_invalid",
+            f"нельзя отменить выплату в статусе {payout.status}",
+            409,
+        )
     _require_transition(payout, "cancelled")
     text = reason.strip() if isinstance(reason, str) else ""
     if not 5 <= len(text) <= 1000:

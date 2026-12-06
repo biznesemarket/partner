@@ -520,12 +520,18 @@ def _add_project(session, project_id, name, tenant_id="fonii"):
 
 
 def _create_payout(
-    session, amount_cents, *, participant_id="dev1", month="2026-11", note=""
+    session,
+    amount_cents,
+    *,
+    participant_id="dev1",
+    project_id="partner",
+    month="2026-11",
+    note="",
 ):
     return accounting.create_payout(
         session,
         tenant_id="fonii",
-        project_id="partner",
+        project_id=project_id,
         participant_id=participant_id,
         month=month,
         amount_cents=amount_cents,
@@ -572,6 +578,54 @@ def test_create_payout_uses_due_and_guards_overpay(factory):
         rows = accounting.list_payouts(s, tenant_id="fonii", month="2026-11")
         active = [row.amount_cents for row in rows if row.status == "planned"]
         assert sorted(active) == [10_000, 20_000]
+
+
+def test_cancel_payout_allowed_from_checked_after_lock(factory):
+    with factory() as s:
+        _add_member(s)
+        _add_day(s)
+        s.commit()
+        planned = _create_payout(s, 1_000)
+        approved = accounting.approve_payout(
+            s, _create_payout(s, 1_000), actor="user:dir-1"
+        )
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.cancel_payout(
+                s,
+                approved,
+                reason="бухгалтер не может",
+                actor="user:acc-1",
+                allowed_from=("planned",),
+            )
+        assert exc.value.code == "payout_status_invalid"
+        assert exc.value.status == 409
+        assert approved.status == "approved"
+
+        cancelled = accounting.cancel_payout(
+            s,
+            planned,
+            reason="плановую можно",
+            actor="user:acc-1",
+            allowed_from=("planned",),
+        )
+        assert cancelled.status == "cancelled"
+
+
+def test_create_payout_rejects_archived_project(factory):
+    with factory() as s:
+        _add_project(s, "old", "Архивный")
+        s.get(models.Project, "old").archived_at = (
+            "2026-10-01T00:00:00+00:00"
+        )
+        _add_member(s)
+        _add_day(s)
+        s.commit()
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            _create_payout(s, 1_000, project_id="old")
+        assert exc.value.code == "project_archived"
+        assert exc.value.status == 409
+        assert s.query(models.Payout).count() == 0
 
 
 def test_payout_status_transitions(factory):

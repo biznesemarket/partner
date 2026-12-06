@@ -1414,9 +1414,14 @@ def cancel_payout_api(
             },
         )
     previous = payout.status
+    allowed_from = ("planned",) if context.role == "accountant" else None
     try:
         payout = accounting.cancel_payout(
-            db, payout, reason=payload.reason, actor=_actor(context)
+            db,
+            payout,
+            reason=payload.reason,
+            actor=_actor(context),
+            allowed_from=allowed_from,
         )
     except accounting.AccountingError as err:
         _raise_accounting_error(err)
