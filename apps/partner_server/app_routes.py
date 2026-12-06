@@ -3234,6 +3234,66 @@ def accounting_payout_cancel(
     )
 
 
+@router.get("/app/payments", include_in_schema=False)
+def developer_payments_page(
+    request: Request,
+    month: str | None = None,
+    context: web.AuthContext = Depends(web.require_page),
+    db: Session = Depends(get_db),
+):
+    """Личный кабинет выплат разработчика: только собственные суммы."""
+    if context.is_superadmin:
+        # У платформы тот же путь /app/payments («Платежи») в навигации.
+        return section_page("payments", request, context)
+    _page_roles(db, context, "developer")
+    tenant = _tenant(context)
+    participant = people.participant_for_user(
+        db, tenant.tenant_id, context.user.user_id
+    )
+    month_value = _accounting_month(db, month, None)
+    if participant is None:
+        rows: list[dict] = []
+        payout_rows: list[dict] = []
+        totals = {
+            "days": 0,
+            "paid_hours": "0",
+            "cash_accrued_cents": 0,
+            "paid_cents": 0,
+            "unpaid_cents": 0,
+        }
+    else:
+        accruals = accounting.month_accruals(
+            db,
+            tenant_id=tenant.tenant_id,
+            month=month_value,
+            participant_id=participant.participant_id,
+        )
+        rows = accruals["rows"]
+        totals = accruals["totals"]
+        payout_rows = [
+            accounting.serialize_payout(db, payout)
+            for payout in accounting.list_payouts(
+                db,
+                tenant_id=tenant.tenant_id,
+                month=month_value,
+                participant_id=participant.participant_id,
+            )
+        ]
+    return web.render(
+        request,
+        "payments.html",
+        {
+            "active_section": "payments",
+            "month": month_value,
+            "month_options": _month_options(month_value),
+            "totals": totals,
+            "rows": rows,
+            "payouts": payout_rows,
+        },
+        auth_context=context,
+    )
+
+
 @router.get("/app/{section}", include_in_schema=False)
 def section_page(
     section: str,

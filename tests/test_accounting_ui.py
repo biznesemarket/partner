@@ -120,6 +120,7 @@ def add_participant(
     project_id: str = "partner",
     tenant_id: str = "fonii",
     member: bool = True,
+    user_id: str | None = None,
 ):
     with factory() as s:
         participant = s.get(models.Participant, participant_id)
@@ -132,6 +133,8 @@ def add_participant(
             s.add(participant)
         if display_name is not None:
             participant.display_name = display_name
+        if user_id is not None:
+            participant.user_id = user_id
         member_id = f"pm-{project_id}-{participant_id}"
         if member and s.get(models.ProjectMember, member_id) is None:
             s.add(
@@ -156,7 +159,9 @@ def make_developer(
     email = email or f"{participant_id}@example.com"
     user = make_user(factory, email=email, name=name)
     make_membership(factory, user.user_id, role="developer")
-    add_participant(factory, participant_id, display_name=name)
+    add_participant(
+        factory, participant_id, display_name=name, user_id=user.user_id
+    )
     return user
 
 
@@ -634,3 +639,215 @@ def test_export_links_present(client, factory):
     assert "format=xlsx" in page.text
     assert f"month={MONTH}" in page.text
     assert "project_id=partner" in page.text
+
+
+# ---------- выплаты разработчика (Task 7) ----------
+
+
+def seed_payout(
+    factory,
+    payout_id: str,
+    *,
+    participant_id: str = "dev1",
+    project_id: str = "partner",
+    tenant_id: str = "fonii",
+    month: str = MONTH,
+    amount_cents: int = 10_000,
+    status: str = "planned",
+    note: str = "",
+    created_at: str = "2026-11-20T10:00:00+00:00",
+    paid_at: str | None = None,
+):
+    with factory() as s:
+        s.add(
+            models.Payout(
+                payout_id=payout_id,
+                tenant_id=tenant_id,
+                project_id=project_id,
+                participant_id=participant_id,
+                month=month,
+                amount_cents=amount_cents,
+                status=status,
+                note=note,
+                created_by="user:test",
+                created_at=created_at,
+                paid_at=paid_at,
+                paid_by="user:test" if paid_at else None,
+            )
+        )
+        s.commit()
+
+
+def test_developer_payments_nav_and_page(client, factory):
+    developer = make_developer(
+        factory, participant_id="dev1", name="Разработчик"
+    )
+    seed_day(factory)
+    seed_payout(
+        factory,
+        "pay-own",
+        amount_cents=12_000,
+        status="paid",
+        note="за ноябрь",
+        paid_at="2026-11-25T12:00:00+00:00",
+    )
+    login(client, developer.email)
+    page = client.get(f"/app/payments?month={MONTH}")
+    assert page.status_code == 200, page.text
+    assert 'href="/app/payments"' in page.text
+    assert ">Выплаты</a>" in page.text
+    assert "300 ₽" in page.text
+    assert "120 ₽" in page.text
+    assert "180 ₽" in page.text
+    assert "Выплачена" in page.text
+    assert "за ноябрь" in page.text
+    assert 'name="month"' in page.text
+    assert f'value="{MONTH}" selected' in page.text
+
+
+def test_developer_payments_only_own_rows(client, factory):
+    developer = make_developer(
+        factory, participant_id="dev1", name="Разработчик"
+    )
+    make_developer(
+        factory,
+        participant_id="dev2",
+        email="dev2@example.com",
+        name="Другой",
+    )
+    seed_day(factory, "d-own", cash_cents=30_000)
+    seed_day(
+        factory,
+        "d-other",
+        participant_id="dev2",
+        cash_cents=70_000,
+        amount_cents=200_000,
+    )
+    seed_payout(factory, "pay-own", amount_cents=10_000, note="своя")
+    seed_payout(
+        factory,
+        "pay-other",
+        participant_id="dev2",
+        amount_cents=90_000,
+        note="чужая",
+    )
+    seed_rival(factory)
+    login(client, developer.email)
+    page = client.get(f"/app/payments?month={MONTH}")
+    assert page.status_code == 200, page.text
+    assert "300 ₽" in page.text
+    assert "100 ₽" in page.text
+    assert "700 ₽" not in page.text
+    assert "900 ₽" not in page.text
+    assert "своя" in page.text
+    assert "чужая" not in page.text
+    assert "Другой" not in page.text
+    assert "Чужой участник" not in page.text
+
+
+def test_developer_payments_role_denied(client, factory):
+    seed_day(factory)
+    for role in ("company_admin", "director", "lawyer", "accountant"):
+        login(client, make_role(factory, role).email)
+        page = client.get(f"/app/payments?month={MONTH}")
+        assert page.status_code == 403, page.text
+        assert page.json()["detail"]["code"] == "role_denied"
+
+
+def test_superadmin_payments_section_preserved(client, factory):
+    superadmin = make_user(
+        factory,
+        email="root@example.com",
+        name="Платформа",
+        superadmin=True,
+    )
+    login(client, superadmin.email)
+    page = client.get("/app/payments")
+    assert page.status_code == 200, page.text
+    assert "Платежи" in page.text
+
+
+def test_developer_payments_empty_state(client, factory):
+    developer = make_developer(
+        factory, participant_id="dev1", name="Разработчик"
+    )
+    login(client, developer.email)
+    page = client.get(f"/app/payments?month={MONTH}")
+    assert page.status_code == 200, page.text
+    assert "нет начислений" in page.text
+    assert "Выплат" in page.text
+
+    participantless = make_user(
+        factory, email="no-part@example.com", name="Без участника"
+    )
+    make_membership(factory, participantless.user_id, role="developer")
+    login(client, participantless.email)
+    page = client.get(f"/app/payments?month={MONTH}")
+    assert page.status_code == 200, page.text
+    assert "нет начислений" in page.text
+
+
+def test_developer_payments_month_filter_and_bad_month(client, factory):
+    developer = make_developer(
+        factory, participant_id="dev1", name="Разработчик"
+    )
+    seed_day(factory)
+    login(client, developer.email)
+
+    other_month = client.get("/app/payments?month=2026-10")
+    assert other_month.status_code == 200, other_month.text
+    assert 'value="2026-10" selected' in other_month.text
+    assert "300 ₽" not in other_month.text
+
+    bad = client.get("/app/payments?month=2026-13")
+    assert bad.status_code == 400, bad.text
+    assert bad.json()["detail"]["code"] == "bad_month"
+
+
+def test_developer_payments_month_defaults_via_accounting(
+    client, factory, monkeypatch
+):
+    developer = make_developer(
+        factory, participant_id="dev1", name="Разработчик"
+    )
+    seed_day(factory)
+    monkeypatch.setattr(
+        accounting, "default_month", lambda db, project_id=None: MONTH
+    )
+    login(client, developer.email)
+    page = client.get("/app/payments")
+    assert page.status_code == 200, page.text
+    assert f'value="{MONTH}" selected' in page.text
+    assert "300 ₽" in page.text
+
+
+def test_developer_payments_hide_rate_valuation_vmax(client, factory):
+    developer = make_developer(
+        factory, participant_id="dev1", name="Разработчик"
+    )
+    seed_day(factory)
+    seed_payout(factory, "pay-own", amount_cents=10_000)
+    login(client, developer.email)
+    page = client.get(f"/app/payments?month={MONTH}")
+    assert page.status_code == 200, page.text
+    for forbidden in ("Ставка", "Оценка", "Vmax"):
+        assert forbidden not in page.text
+    assert "/v1/accounting/export" not in page.text
+    assert "/app/accounting/payouts" not in page.text
+
+
+def test_developer_payments_xss_escaped(client, factory):
+    script = "<script>alert(1)</script>"
+    developer = make_developer(
+        factory, participant_id="dev1", name=script
+    )
+    with factory() as s:
+        s.get(models.Project, "partner").name = script
+        s.commit()
+    seed_day(factory)
+    seed_payout(factory, "pay-xss", note=script)
+    login(client, developer.email)
+    page = client.get(f"/app/payments?month={MONTH}")
+    assert page.status_code == 200, page.text
+    assert script not in page.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page.text
