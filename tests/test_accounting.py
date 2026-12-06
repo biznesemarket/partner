@@ -673,6 +673,37 @@ def test_payout_status_transitions(factory):
         assert max_reason.cancel_reason == "x" * 1000
 
 
+def test_approve_payout_refreshes_locked_status_across_sessions(factory):
+    with factory() as stale_session:
+        _add_member(stale_session)
+        _add_day(stale_session)
+        stale_session.commit()
+
+        stale = _create_payout(stale_session, 1_000)
+        assert stale.status == "planned"
+
+        with factory() as other_session:
+            fresh = other_session.get(models.Payout, stale.payout_id)
+            accounting.approve_payout(
+                other_session, fresh, actor="user:dir-1"
+            )
+            assert fresh.status == "approved"
+
+        # expire_on_commit=False: в первой сессии объект все еще planned.
+        assert stale.status == "planned"
+
+        with pytest.raises(accounting.AccountingError) as exc:
+            accounting.approve_payout(
+                stale_session, stale, actor="user:dir-1"
+            )
+        assert exc.value.code == "payout_status_invalid"
+        assert exc.value.status == 409
+
+        stale_session.expire_all()
+        stored = stale_session.get(models.Payout, stale.payout_id)
+        assert stored.status == "approved"
+
+
 def test_payout_rejects_foreign_non_member_and_zero_cash(factory):
     with factory() as s:
         s.add(models.Tenant(tenant_id="other", name="Другая"))

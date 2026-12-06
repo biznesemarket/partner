@@ -470,12 +470,27 @@ def create_payout(
     return payout
 
 
+def _lock_payout(db: Session, payout: models.Payout) -> models.Payout:
+    """Заблокировать выплату и обновить атрибуты из БД.
+
+    populate_existing обязателен: без него identity map вернул бы старый
+    status, и две параллельные транзиции обе прошли бы проверку.
+    """
+    locked = db.execute(
+        select(models.Payout)
+        .where(models.Payout.payout_id == payout.payout_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if locked is None:
+        raise AccountingError("payout_not_found", "Выплата не найдена", 404)
+    return locked
+
+
 def approve_payout(
     db: Session, payout: models.Payout, *, actor: str
 ) -> models.Payout:
-    payout = db.get(models.Payout, payout.payout_id, with_for_update=True)
-    if payout is None:
-        raise AccountingError("payout_not_found", "Выплата не найдена", 404)
+    payout = _lock_payout(db, payout)
     _require_transition(payout, "approved")
     now = _now_iso()
     payout.status = "approved"
@@ -486,9 +501,7 @@ def approve_payout(
 
 
 def mark_paid(db: Session, payout: models.Payout, *, actor: str) -> models.Payout:
-    payout = db.get(models.Payout, payout.payout_id, with_for_update=True)
-    if payout is None:
-        raise AccountingError("payout_not_found", "Выплата не найдена", 404)
+    payout = _lock_payout(db, payout)
     _require_transition(payout, "paid")
     now = _now_iso()
     payout.status = "paid"
@@ -501,9 +514,7 @@ def mark_paid(db: Session, payout: models.Payout, *, actor: str) -> models.Payou
 def cancel_payout(
     db: Session, payout: models.Payout, *, reason: str, actor: str
 ) -> models.Payout:
-    payout = db.get(models.Payout, payout.payout_id, with_for_update=True)
-    if payout is None:
-        raise AccountingError("payout_not_found", "Выплата не найдена", 404)
+    payout = _lock_payout(db, payout)
     _require_transition(payout, "cancelled")
     text = reason.strip() if isinstance(reason, str) else ""
     if not 5 <= len(text) <= 1000:
