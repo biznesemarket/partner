@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+### Бухгалтерия и выплаты (Фаза 5, 2026-12-06)
+
+- **Схема**: миграция `0015_payouts` — таблица `payouts` (месяц, сумма,
+  статус, отметки утверждения/выплаты/отмены), CHECK `amount_cents > 0`
+  и статуса из белого списка, индексы tenant/project/participant.
+- **Начисления** (`accounting.py`): месячные строки и итоги только из
+  закрытых `day_records` и append-only `adjustments`; денежная часть
+  корректировки распределяется по ADR-0029 (`ROUND_HALF_UP`, 0 при
+  `amount_cents == 0`), общая сумма и закрытые дни не меняются; сверка со
+  снапшотом — `snapshot_share_pct`, `snapshot_amount_cents`,
+  `snapshot_share_delta_pct`.
+- **Выплаты**: `planned→approved→paid` или `cancelled`, `paid`/
+  `cancelled` терминальны; guard переплаты
+  `due = cash_accrued − (planned + approved + paid)` под блокировкой
+  проекта; причина отмены 5…1000 символов; все переходы и отказы в аудите.
+- **API**: cookie-эндпоинты `/v1/accounting/summary|accruals|export`,
+  `/v1/payouts*` (POST с `X-CSRF-Token`) и `/v1/me/payments`; роли
+  company_admin/director/accountant, чужой tenant → 404 + аудит.
+- **Экспорт**: CSV (UTF-8 BOM, `;`) и XLSX (`openpyxl`) из тех же строк;
+  защита от formula injection, `no-store`/`nosniff`, аудит
+  `accounting.export`.
+- **UI**: `/app/accounting` — начисления, выплаты и CSV/XLSX;
+  read-only `/app/payments` разработчика; пункты навигации ролей.
+- **Тесты**: статусы, начисления/ADR-0029, переплата, права/tenant,
+  формульная защита, инвариантность закрытых дней; всего 525 тестов.
+
 ### Договоры (Фаза 4, 2026-12-05)
 
 - **Схема**: миграция `0014_contracts` — таблицы `contracts`

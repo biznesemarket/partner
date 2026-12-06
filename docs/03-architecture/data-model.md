@@ -2,10 +2,10 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 3.3 |
-| Дата | 2026-12-05 |
-| Заменяет | 3.2 (без изменений расчетных таблиц) |
-| Связанные | ADR-0027, ADR-0026, equity-model, apps/partner_server/models.py, migrations/versions/0010_project_equity.py, 0011_legal_documents.py, 0012_auth_users.py, 0013_projects_team.py, 0014_contracts.py |
+| Версия | 3.4 |
+| Дата | 2026-12-06 |
+| Заменяет | 3.3 (добавлены `payouts`, расчетные таблицы не меняются) |
+| Связанные | ADR-0027, ADR-0026, ADR-0029, equity-model, apps/partner_server/models.py, accounting.py, migrations/versions/0010_project_equity.py, 0011_legal_documents.py, 0012_auth_users.py, 0013_projects_team.py, 0014_contracts.py, 0015_payouts.py |
 | Статус | Реализовано: ORM + Alembic; SQLite (demo) и PostgreSQL (prod) |
 
 ## 1. Реализация и единицы
@@ -51,6 +51,7 @@ INTEGER, доля — `Decimal` в TEXT (18 знаков; в отчетах — 
 | legal_documents | сгенерированные PDF по утвержденным шаблонам | document_id, project_id, kind, template_version, sha256, contract_id (NULL) |
 | contracts | договоры с участниками (Фаза 4) | contract_id, FK project/participant, kind, status, document_id, signed_file, signed_sha256 |
 | contract_events | append-only журнал событий договора | event_id, FK contract, type, actor, payload_json |
+| payouts | выплаты участнику за месяц (Фаза 5) | payout_id, FK project/participant, month, amount_cents, status |
 | users | вход в кабинеты по почте/паролю | user_id, email (unique), password_hash, is_superadmin |
 | user_sessions | cookie-сессии кабинетов | session_id, token_hash (unique), csrf_token, expires_at |
 | tenant_memberships | роль пользователя в компании | membership_id, user_id, tenant_id, role |
@@ -220,6 +221,49 @@ decline_reason, created_by, created_at, updated_at
 `created_at`. События не редактируются и не удаляются; индексы
 `(contract_id, created_at)` и `(tenant_id, project_id)`.
 
+### 2.7 Выплаты и начисления (Фаза 5)
+
+`payouts` — выплата участнику за месяц:
+
+```text
+payout_id, tenant_id, project_id, participant_id, month, amount_cents,
+status, note, created_by, created_at, approved_by, approved_at,
+paid_by, paid_at, cancelled_by, cancelled_at, cancel_reason
+```
+
+- `month` — `YYYY-MM`; `amount_cents` — положительные копейки
+  (`ck_payouts_amount`); `note` — до 1000 символов; `tenant_id` — без FK,
+  изоляция на API/UI.
+- `status` ∈ `planned`, `approved`, `paid`, `cancelled`
+  (`ck_payouts_status`). Разрешенные переходы:
+  `planned → approved|cancelled`, `approved → paid|cancelled`;
+  `paid`, `cancelled` — терминальные. Отдельного журнала событий нет:
+  история — отметки времени и append-only `audit_logs`;
+  update/delete-эндпоинтов нет.
+- Индексы `(tenant_id, status)`, `(project_id, month)`,
+  `(participant_id, month)` ускоряют реестр и фильтры.
+- Переплата запрещена: при создании
+  `due = cash_accrued − (planned + approved + paid)`; сумма сверх `due`
+  → 422 `payout_exceeds_due` без записи. Проверка идет под блокировкой
+  проекта (`FOR UPDATE` на PostgreSQL; SQLite игнорирует). Отмененная
+  выплата освобождает сумму.
+
+Агрегаты начисления (`accounting.month_accruals`, только чтение закрытых
+`day_records` и `adjustments`):
+
+- `cash_accrued` = Σ(`day.cash_cents` + `cash_delta`), где по ADR-0029
+  `cash_delta = ROUND_HALF_UP(delta_cents * day.cash_cents / day.amount_cents)`
+  (0 при `day.amount_cents == 0`); `equity_accrued` =
+  `effective_amount − cash_accrued`, поэтому
+  `cash_accrued + equity_accrued = effective_amount`.
+- `effective_amount = day.amount_cents + Σ adjustments.delta_cents`.
+- `committed = planned + approved + paid`; `unpaid = cash_accrued − paid`;
+  `due = max(cash_accrued − committed, 0)`.
+- Сверка со снапшотом: если в `snapshots` месяца есть участник, строка
+  получает `snapshot_share_pct`, `snapshot_amount_cents` и
+  `snapshot_share_delta_pct = live share_pct − snapshot share_pct`
+  (4 знака). Снапшот и закрытые дни не перезаписываются.
+
 ## 3. HTTP API
 
 | Эндпоинт | Метод | Назначение |
@@ -265,10 +309,16 @@ decline_reason, created_by, created_at, updated_at
 | /v1/contracts | GET/POST | реестр договоров с фильтрами и создание черновика (cookie+CSRF); детальная карточка — HTML `/app/contracts/{contract_id}` |
 | /v1/contracts/{contract_id}/send, /v1/contracts/{contract_id}/remind | POST | отправка/повторная отправка и напоминание |
 | /v1/contracts/{contract_id}/signed, /v1/contracts/{contract_id}/file | POST/GET | загрузка подписанного PDF и выдача PDF черновика/подписанного (истечение перед выдачей) |
+| /v1/accounting/summary, /v1/accounting/accruals | GET | сводка и строки начислений месяца с фильтрами проекта/участника (cookie, роли company_admin/director/accountant) |
+| /v1/accounting/export?format=csv|xlsx | GET | выгрузка начислений и сверки со снапшотом; роль/tenant проверяются, экспорт в аудите |
+| /v1/payouts, /v1/payouts/{payout_id}/approve, /v1/payouts/{payout_id}/paid, /v1/payouts/{payout_id}/cancel | GET/POST | реестр и жизненный цикл выплат; POST с CSRF и guard переплаты |
+| /v1/me/payments | GET | свои начисления и выплаты разработчика (только собственный participant_id) |
 | /v1/me/documents, /v1/me/documents/{contract_id}/file | GET | свои договоры разработчика и скачивание PDF (истечение, затем просмотр → viewed) |
 | /v1/me/documents/{contract_id}/signed, /v1/me/documents/{contract_id}/decline | POST | загрузка подписанного PDF и отказ с причиной |
 | /app/projects, /app/projects/new, /app/projects/{id} | GET/POST | страницы проектов: список, создание, карточка (обзор/команда/договоры/настройки) |
 | /app/people | GET/POST | страница людей: список, создание карточки, приглашение |
+| /app/accounting | GET/POST | бухгалтерия: начисления, выплаты, CSV/XLSX; создание/утверждение/оплата/отмена |
+| /app/payments | GET | выплаты разработчика: только свои начисления и выплаты, read-only |
 | /app/documents | GET | документы разработчика: свои договоры, скачивание, подпись, отказ |
 | /app, /app/{section} | GET | кабинеты ролей (Jinja2, cookie-сессия) |
 
@@ -277,9 +327,10 @@ decline_reason, created_by, created_at, updated_at
 Кабинеты `/app` используют httpOnly cookie-сессию (в БД sha256 токена),
 CSRF double-submit и серверные проверки ролей. Те же cookie-сессия и
 CSRF-заголовок `X-CSRF-Token` действуют для ролевых JSON-эндпоинтов
-`/v1/projects*`, `/v1/people*`, `/v1/contracts*` и мутаций
-`/v1/me/documents*`; Bearer-токены и `/dashboard` остаются без
-изменений.
+`/v1/projects*`, `/v1/people*`, `/v1/contracts*`, `/v1/accounting/*`,
+`/v1/payouts*` и мутаций `/v1/me/documents*`; экспорт начислений — GET,
+поэтому без CSRF, но с проверкой роли/tenant и записью в аудит.
+Bearer-токены и `/dashboard` остаются без изменений.
 Подпись heartbeat — Ed25519: устройство хранит приватный ключ, сервер —
 публичный. HMAC-секрет устройства в БД не хранится.
 
@@ -304,6 +355,8 @@ projects 1──n project_members n──1 participants
 projects 1──n contracts n──1 participants
 contracts 1──n contract_events
 contracts 1──0..1 legal_documents (document_id FK; обратный contract_id — логический)
+projects 1──n payouts n──1 participants
+payouts (tenant_id логический; месяц YYYY-MM)
 participants 0──1 users (user_id, NULL без аккаунта)
 users 1──n user_sessions
 users 1──n tenant_memberships n──1 tenants
@@ -343,6 +396,12 @@ audit_logs (tenant/project)
 | Терминальные статусы договора | `signed`/`declined`/`expired` без исходящих переходов |
 | История договора неизменяема | `contract_events` append-only, без UPDATE/DELETE |
 | Подписанный файл только из docs dir | путь резолвится и проверяется на вложенность в `PARTNER_LEGAL_DOCS_DIR` |
+| Сумма выплаты положительна | `ck_payouts_amount` + валидация API (`payout_amount_invalid`, 422) |
+| Статус выплаты из белого списка | `ck_payouts_status` + `accounting.can_transition` |
+| Терминальные выплаты | `paid`/`cancelled` без исходящих переходов |
+| Переплата запрещена | `create_payout` проверяет `due` под блокировкой проекта |
+| Выплаты не меняют начисления | `accounting` только читает `day_records`/`adjustments`; create/approve/paid/cancel их не пишут |
+| Экспорт без чужих данных | роль и tenant проверяются в API; формульная защита; экспорт в аудите |
 
 ## 6. Миграция
 
@@ -367,6 +426,10 @@ audit_logs (tenant/project)
 и индексами, добавляет `legal_documents.contract_id` и индекс
 `ix_legal_documents_contract`; шаги идемпотентны, на исторических БД без
 `legal_documents` связь не добавляется. Расчетные таблицы не меняются.
+`0015_payouts.py` создает `payouts` с CHECK суммы/статуса, FK на проект и
+участника и индексами `(tenant_id, status)`, `(project_id, month)`,
+`(participant_id, month)`; шаги идемпотентны (проверка таблицы/индексов),
+расчетные таблицы не меняются.
 Старые данные не мигрируются: в эксплуатации нет старых устройств
 и начислений (ADR-0027 §1).
 
@@ -407,3 +470,4 @@ devices: dev-…, participant=dev1, public_key=ed25519:…, status=active
 | 3.1 | 2026-12-01 | Фаза 1 кабинетов: users, user_sessions, tenant_memberships, invitations (/app, /auth, cookie+CSRF), миграция 0012 |
 | 3.2 | 2026-12-01 | Фаза 2: projects (name_key, archived_at, created_*), participants.user_id, project_members, эндпоинты /v1/projects и /v1/people, миграция 0013 |
 | 3.3 | 2026-12-05 | Фаза 4: contracts, contract_events, legal_documents.contract_id, статусы и подписанный файл, миграция 0014 |
+| 3.4 | 2026-12-06 | Фаза 5: payouts (статусы, due/committed/unpaid), денежная доля корректировки ADR-0029, сверка со снапшотом, миграция 0015 |
