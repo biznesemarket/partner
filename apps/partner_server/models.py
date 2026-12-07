@@ -54,9 +54,20 @@ PROJECT_ROLE_LABELS = {
 
 class Tenant(Base):
     __tablename__ = "tenants"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active','suspended','archived')",
+            name="ck_tenants_status",
+        ),
+    )
 
     tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    # Текущий тариф (nullable); синхронизируется с активной подпиской.
+    plan_id: Mapped[str | None] = mapped_column(
+        ForeignKey("plans.plan_id"), nullable=True
+    )
 
 
 class Project(Base):
@@ -921,3 +932,153 @@ class Payout(Base):
         ):
             raise ValueError("month must be YYYY-MM with month 01..12")
         return text
+
+
+class Plan(Base):
+    """Тариф платформы (Фаза 6): цены не хардкодятся и не сидятся."""
+
+    __tablename__ = "plans"
+    __table_args__ = (
+        UniqueConstraint("code", name="uq_plans_code"),
+        CheckConstraint("price_cents >= 0", name="ck_plans_price"),
+        CheckConstraint("period IN ('month','once')", name="ck_plans_period"),
+        CheckConstraint("status IN ('active','archived')", name="ck_plans_status"),
+        Index("ix_plans_status_code", "status", "code"),
+    )
+
+    plan_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    period: Mapped[str] = mapped_column(String(16), default="month")
+    max_projects: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_people: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    features_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    updated_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class Subscription(Base):
+    """Подписка tenant на тариф: смена тарифа закрывает прежнюю."""
+
+    __tablename__ = "subscriptions"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active','past_due','cancelled')",
+            name="ck_subscriptions_status",
+        ),
+        CheckConstraint("seats >= 1", name="ck_subscriptions_seats"),
+        CheckConstraint("amount_cents >= 0", name="ck_subscriptions_amount"),
+        Index("ix_subscriptions_tenant_status", "tenant_id", "status"),
+        Index("ix_subscriptions_tenant_period_end", "tenant_id", "period_end"),
+    )
+
+    subscription_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(
+        ForeignKey("tenants.tenant_id"), nullable=False
+    )
+    plan_id: Mapped[str] = mapped_column(
+        ForeignKey("plans.plan_id"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    period_start: Mapped[str] = mapped_column(String(10), nullable=False)
+    period_end: Mapped[str] = mapped_column(String(10), nullable=False)
+    seats: Mapped[int] = mapped_column(Integer, nullable=False)
+    amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    updated_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class Invoice(Base):
+    """Счёт платформы: issued|paid|void; просрочка вычисляется, не хранится."""
+
+    __tablename__ = "invoices"
+    __table_args__ = (
+        UniqueConstraint("number", name="uq_invoices_number"),
+        CheckConstraint("amount_cents > 0", name="ck_invoices_amount"),
+        CheckConstraint(
+            "status IN ('issued','paid','void')", name="ck_invoices_status"
+        ),
+        Index("ix_invoices_tenant_status", "tenant_id", "status"),
+        Index("ix_invoices_status_due", "status", "due_at"),
+    )
+
+    invoice_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(
+        ForeignKey("tenants.tenant_id"), nullable=False
+    )
+    subscription_id: Mapped[str | None] = mapped_column(
+        ForeignKey("subscriptions.subscription_id"), nullable=True
+    )
+    number: Mapped[str] = mapped_column(String(64), nullable=False)
+    amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="issued")
+    issued_at: Mapped[str] = mapped_column(String(10), nullable=False)
+    due_at: Mapped[str] = mapped_column(String(10), nullable=False)
+    paid_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class Payment(Base):
+    """Платформенный платёж tenant → вендор (не путать с payouts)."""
+
+    __tablename__ = "payments"
+    __table_args__ = (
+        CheckConstraint("amount_cents > 0", name="ck_payments_amount"),
+        CheckConstraint(
+            "status IN ('recorded','refunded')", name="ck_payments_status"
+        ),
+        Index("ix_payments_tenant_paid", "tenant_id", "paid_at"),
+        Index("ix_payments_invoice", "invoice_id"),
+    )
+
+    payment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(
+        ForeignKey("tenants.tenant_id"), nullable=False
+    )
+    invoice_id: Mapped[str] = mapped_column(
+        ForeignKey("invoices.invoice_id"), nullable=False
+    )
+    amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="recorded")
+    paid_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    method: Mapped[str] = mapped_column(String(32), nullable=False)
+    reference: Mapped[str] = mapped_column(String(128), nullable=False)
+    comment: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class License(Base):
+    """Выданная лицензия tenant: append-only, в БД только fingerprints."""
+
+    __tablename__ = "licenses"
+    __table_args__ = (
+        UniqueConstraint(
+            "key_fingerprint", name="uq_licenses_key_fingerprint"
+        ),
+        CheckConstraint(
+            "status IN ('active','revoked')", name="ck_licenses_status"
+        ),
+        Index("ix_licenses_tenant_issued", "tenant_id", "issued_at"),
+        Index("ix_licenses_tenant_status", "tenant_id", "status"),
+    )
+
+    license_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(
+        ForeignKey("tenants.tenant_id"), nullable=False
+    )
+    edition: Mapped[str] = mapped_column(String(32), nullable=False)
+    key_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    secret_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    issued_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    expires_at: Mapped[str] = mapped_column(String(10), nullable=False)
+    grace_days: Mapped[int] = mapped_column(Integer, default=14)
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    revoked_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    revoke_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
