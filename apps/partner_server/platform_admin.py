@@ -1248,6 +1248,7 @@ def serialize_subscription(
         "tenant_name": tenant.name if tenant is not None else subscription.tenant_id,
         "plan_id": subscription.plan_id,
         "plan_code": plan.code if plan is not None else None,
+        "plan_period": plan.period if plan is not None else None,
         "plan_name": plan.name if plan is not None else None,
         "status": subscription.status,
         "period_start": subscription.period_start,
@@ -1523,3 +1524,4 @@ def serialize_tenant(db: Session, tenant: models.Tenant) -> dict:
         "participants_count": participants_count,
         "license": license_payload,
     }
+

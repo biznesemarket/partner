@@ -1,0 +1,116 @@
+{% extends "shell.html" %}
+{% block title %}Компании — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Компании</h1>
+    <p class="muted">Подключённые компании, тарифы, оплаты и лицензии платформы.</p>
+  </div>
+</header>
+
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+<section class="stats" aria-label="Показатели платформы">
+  <article class="card stat">
+    <p class="stat__label">Компании</p>
+    <p class="stat__value">{{ overview.tenants_active }} / {{ overview.tenants_total }}</p>
+    <p class="stat__hint">активные / всего</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">MRR</p>
+    <p class="stat__value">{{ overview.mrr_cents|rub_cents }}</p>
+    <p class="stat__hint">активные месячные подписки</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Просрочено</p>
+    <p class="stat__value">{{ overview.overdue_amount_cents|rub_cents }}</p>
+    <p class="stat__hint">{{ overview.overdue_invoices }} счетов</p>
+  </article>
+  <article class="card stat">
+    <p class="stat__label">Лицензии</p>
+    <p class="stat__value">{{ overview.licenses_expiring_30d }}</p>
+    <p class="stat__hint">истекают в 30 дней; {{ overview.licenses_expired }} истекли</p>
+  </article>
+</section>
+
+<form class="month-filter" method="get" action="/app/companies">
+  <label class="field">
+    <span>Статус</span>
+    <select name="status">
+      <option value="">Все</option>
+      {% for code, label in status_options.items() %}
+      <option value="{{ code }}"{% if status == code %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span>Поиск</span>
+    <input type="search" name="q" value="{{ q }}" placeholder="название или ID">
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+<section class="panel">
+  <h2>Создать компанию</h2>
+  <form class="inline-form" method="post" action="/app/companies">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="text" name="tenant_id" required pattern="[a-z0-9][a-z0-9_-]{1,63}" placeholder="ID (латиница)" aria-label="ID компании">
+    <input type="text" name="name" required maxlength="255" placeholder="Название" aria-label="Название компании">
+    <select name="status" aria-label="Статус компании">
+      {% for code, label in status_options.items() %}
+      <option value="{{ code }}">{{ label }}</option>
+      {% endfor %}
+    </select>
+    <button class="button" type="submit">Создать</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>Компании</h2>
+  {% if companies %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Компания</th>
+          <th scope="col">Статус</th>
+          <th scope="col">Тариф</th>
+          <th scope="col" class="num">Проекты</th>
+          <th scope="col" class="num">Люди</th>
+          <th scope="col">Лицензия</th>
+          <th scope="col">Следующий счёт</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for company in companies %}
+        <tr>
+          <td><a href="/app/companies/{{ company.tenant_id }}">{{ company.name }}</a><br><span class="muted">{{ company.tenant_id }}</span></td>
+          <td>{{ status_options.get(company.status, company.status) }}</td>
+          <td>
+            {% if company.plan %}{{ company.plan.name }}{% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td class="num">{{ company.projects_count }}</td>
+          <td class="num">{{ company.participants_count }}</td>
+          <td>
+            {% if company.license %}
+            <span class="badge{% if company.license.state == 'active' %} badge--ok{% elif company.license.state == 'grace' %} badge--warn{% elif company.license.state == 'expired' %} badge--danger{% else %} badge--muted{% endif %}">{{ license_labels.get(company.license.state, company.license.state) }}</span>
+            {% if company.license.expires_at %}<br><span class="muted">до {{ company.license.expires_at }}</span>{% endif %}
+            {% else %}<span class="muted">нет</span>{% endif %}
+          </td>
+          <td>
+            {% if company.active_subscription %}
+            {{ company.active_subscription.period_end }}
+            {% else %}<span class="muted">нет подписки</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Компаний пока нет. Создайте первую компанию выше.</p>
+  {% endif %}
+</section>
+{% endblock %}
+
