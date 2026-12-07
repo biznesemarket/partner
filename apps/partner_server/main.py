@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, auth, dayclose, service
+from .admin_api import router as admin_api_router
 from .app_routes import router as app_router
 from .auth_routes import router as auth_router
 from .cabinet_api import router as cabinet_api_router
@@ -112,6 +113,7 @@ async def _domain_error_handler(request: Request, exc: service.DomainError):
 
 
 app.include_router(auth_router)
+app.include_router(admin_api_router)
 app.include_router(app_router)
 app.include_router(cabinet_api_router)
 app.include_router(router)

@@ -748,18 +748,17 @@ def mark_invoice_paid(
     comment: str,
     actor: str,
 ) -> tuple[models.Invoice, models.Payment]:
+    invoice = _lock_invoice(db, invoice)
+    if invoice.status != "issued":
+        raise AdminError(
+            "invoice_not_payable", "Оплатить можно только выставленный счёт", 409
+        )
     method = _validate_payment_text(method, "method", 32)
     reference = _validate_payment_text(reference, "reference", 128)
     if comment is None:
         comment = ""
     if not isinstance(comment, str):
         raise AdminError("invoice_payment_invalid", "comment должен быть строкой", 422)
-
-    invoice = _lock_invoice(db, invoice)
-    if invoice.status != "issued":
-        raise AdminError(
-            "invoice_not_payable", "Оплатить можно только выставленный счёт", 409
-        )
     old_value = serialize_invoice(db, invoice)
     now = _now_iso()
     try:
