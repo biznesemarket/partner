@@ -132,6 +132,7 @@ def _company_context(db: Session, tenant: models.Tenant) -> dict:
         .where(models.TenantMembership.tenant_id == tenant.tenant_id)
         .order_by(models.User.name, models.User.email)
     ).all()
+    current_license = platform_admin.current_license(db, tenant.tenant_id)
     return {
         "active_section": "companies",
         "company": platform_admin.serialize_tenant(db, tenant),
@@ -149,9 +150,7 @@ def _company_context(db: Session, tenant: models.Tenant) -> dict:
         "license_labels": LICENSE_STATE_LABELS,
         "invoice_labels": INVOICE_STATUS_LABELS,
         "current_license_id": (
-            platform_admin.current_license(db, tenant.tenant_id).license_id
-            if platform_admin.current_license(db, tenant.tenant_id) is not None
-            else None
+            current_license.license_id if current_license is not None else None
         ),
         "issued_license": None,
         "error": None,
