@@ -380,3 +380,19 @@ def test_audit_page_filters(client, factory):
     empty = client.get("/app/audit", params={"action": "admin.nope"})
     assert empty.status_code == 200
     assert "Записей нет" in empty.text
+
+
+def test_admin_pages_reject_invalid_filters(client, factory):
+    _superadmin(factory)
+    login(client)
+    for path in (
+        "/app/companies?status=bogus",
+        "/app/licenses?state=bogus",
+        "/app/usage?month=2026-13",
+        "/app/audit?limit=0",
+        "/app/payments?status=bogus",
+    ):
+        response = client.get(path)
+        assert response.status_code == 422, (path, response.status_code)
+    overdue = client.get("/app/payments?status=overdue")
+    assert overdue.status_code == 200

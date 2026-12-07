@@ -1361,6 +1361,7 @@ def test_overview_counts_mrr_overdue_and_licenses(factory):
     with factory() as s:
         _subscribed_tenant(s)
         s.add(models.Tenant(tenant_id="acme", name="Acme", status="active"))
+        s.add(models.Tenant(tenant_id="beta", name="Beta", status="active"))
         s.add(
             models.Invoice(
                 invoice_id="inv-overdue",
@@ -1395,7 +1396,7 @@ def test_overview_counts_mrr_overdue_and_licenses(factory):
             grace_days=14, status="active", created_by="user:u1",
         ))
         s.add(models.License(
-            license_id="lic-expired", tenant_id="acme", edition="basic",
+            license_id="lic-expired", tenant_id="beta", edition="basic",
             key_fingerprint="2" * 64, secret_fingerprint="b" * 64,
             issued_at="2025-01-01T00:00:00+00:00", expires_at="2026-11-01",
             grace_days=14, status="active", created_by="user:u1",
@@ -1409,8 +1410,8 @@ def test_overview_counts_mrr_overdue_and_licenses(factory):
         s.commit()
 
         data = platform_admin.overview(s, today=today)
-        assert data["tenants_total"] == 2
-        assert data["tenants_active"] == 2
+        assert data["tenants_total"] == 3
+        assert data["tenants_active"] == 3
         assert data["active_subscriptions"] == 1
         assert data["mrr_cents"] == 3_000_000
         assert data["overdue_invoices"] == 1
@@ -1477,3 +1478,23 @@ def test_audit_filters_order_and_limit(factory):
         with pytest.raises(platform_admin.AdminError) as err:
             platform_admin.list_audit(s, limit=0)
         assert err.value.code == "audit_limit_invalid"
+
+
+
+def test_overview_uses_current_license_after_renewal(factory):
+    today = date(2026, 12, 15)
+    with factory() as s:
+        old = _stored_license(
+            "lic-old", expires_at="2026-12-20", fingerprint="1"
+        )
+        new = _stored_license(
+            "lic-new", expires_at="2027-12-20", fingerprint="2"
+        )
+        new.issued_at = "2026-12-01T00:00:00+00:00"
+        s.add(old)
+        s.add(new)
+        s.commit()
+        data = platform_admin.overview(s, today=today)
+        assert data["licenses_total"] == 1
+        assert data["licenses_expiring_30d"] == 0
+        assert data["licenses_expired"] == 0

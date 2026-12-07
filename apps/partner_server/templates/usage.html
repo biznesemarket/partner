@@ -9,6 +9,8 @@
   </div>
 </header>
 
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
 <form class="month-filter" method="get" action="/app/usage">
   <label class="field">
     <span>Месяц</span>
@@ -52,3 +54,4 @@
   {% endif %}
 </section>
 {% endblock %}
+

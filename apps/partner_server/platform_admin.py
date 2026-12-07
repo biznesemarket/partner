@@ -1339,11 +1339,15 @@ def overview(db: Session, today: date | None = None) -> dict:
     overdue = [
         invoice for invoice in issued if invoice_display_status(invoice, today) == "overdue"
     ]
-    licenses = list(db.scalars(select(models.License)).all())
-    states = [license_state(license, today) for license in licenses]
+    current: list[models.License] = []
+    for tenant in db.scalars(select(models.Tenant)).all():
+        license = current_license(db, tenant.tenant_id)
+        if license is not None:
+            current.append(license)
+    states = [license_state(license, today) for license in current]
     expiring_30d = sum(
         1
-        for license, state in zip(licenses, states)
+        for license, state in zip(current, states)
         if license.status == "active"
         and state["days_left"] is not None
         and 0 <= state["days_left"] <= 30
@@ -1356,7 +1360,7 @@ def overview(db: Session, today: date | None = None) -> dict:
         "mrr_cents": mrr_cents,
         "overdue_invoices": len(overdue),
         "overdue_amount_cents": sum(i.amount_cents for i in overdue),
-        "licenses_total": len(licenses),
+        "licenses_total": len(current),
         "licenses_expiring_30d": expiring_30d,
         "licenses_expired": sum(1 for s in states if s["state"] == "expired"),
         "licenses_revoked": sum(1 for s in states if s["state"] == "revoked"),

@@ -9,6 +9,8 @@
   </div>
 </header>
 
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
 <form class="month-filter" method="get" action="/app/payments">
   <label class="field">
     <span>Компания</span>
@@ -23,7 +25,7 @@
     <span>Статус</span>
     <select name="status">
       <option value="">Все</option>
-      {% for code, label in invoice_labels.items() %}
+      {% for code, label in invoice_filter_labels.items() %}
       <option value="{{ code }}"{% if status == code %} selected{% endif %}>{{ label }}</option>
       {% endfor %}
     </select>

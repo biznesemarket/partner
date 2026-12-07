@@ -170,7 +170,7 @@
           <td>{{ license.expires_at }}{% if license.days_left is not none %} <span class="muted">({{ license.days_left }} дн.)</span>{% endif %}</td>
           <td><code>{{ license.fingerprint }}</code></td>
           <td class="actions">
-            {% if license.state != 'revoked' %}
+            {% if license.state != 'revoked' and license.license_id == current_license_id %}
             <form class="inline-form" method="post" action="/app/companies/{{ company.tenant_id }}/licenses/{{ license.license_id }}/renew">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="date" name="expires_at" required aria-label="Новый срок">

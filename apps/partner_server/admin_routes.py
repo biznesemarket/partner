@@ -39,6 +39,12 @@ INVOICE_STATUS_LABELS = {
     "paid": "Оплачен",
     "void": "Аннулирован",
 }
+INVOICE_FILTER_LABELS = {
+    "issued": "Выставлен",
+    "overdue": "Просрочен",
+    "paid": "Оплачен",
+    "void": "Аннулирован",
+}
 
 
 def _actor(context: web.AuthContext) -> str:
@@ -142,6 +148,11 @@ def _company_context(db: Session, tenant: models.Tenant) -> dict:
         "status_labels": TENANT_STATUS_LABELS,
         "license_labels": LICENSE_STATE_LABELS,
         "invoice_labels": INVOICE_STATUS_LABELS,
+        "current_license_id": (
+            platform_admin.current_license(db, tenant.tenant_id).license_id
+            if platform_admin.current_license(db, tenant.tenant_id) is not None
+            else None
+        ),
         "issued_license": None,
         "error": None,
     }
@@ -155,10 +166,16 @@ def companies_page(
     context: web.AuthContext = Depends(require_admin_page),
     db: Session = Depends(get_db),
 ):
-    return web.render(
-        request, "companies.html", _companies_context(db, status=status, q=q),
-        auth_context=context,
-    )
+    try:
+        data = _companies_context(db, status=status, q=q)
+    except platform_admin.AdminError as err:
+        data = _companies_context(db, status="", q=q)
+        data["error"] = _error_text(err)
+        return web.render(
+            request, "companies.html", data, status_code=err.status,
+            auth_context=context,
+        )
+    return web.render(request, "companies.html", data, auth_context=context)
 
 
 @router.post("/app/companies", include_in_schema=False)
@@ -640,28 +657,49 @@ def admin_payments_page(
     tenant_id: str = "",
     status: str = "",
 ):
-    tenants = platform_admin.list_tenants(db)
-    invoices = platform_admin.list_invoices(
-        db, tenant_id=tenant_id or None, status=status or None
-    )
-    payments = platform_admin.list_payments(
-        db, tenant_id=tenant_id or None
-    )
+    error: str | None = None
+    status_code = 200
+    try:
+        tenants = platform_admin.list_tenants(db)
+        if status == "overdue":
+            invoices = [
+                row
+                for row in platform_admin.list_invoices(
+                    db, tenant_id=tenant_id or None, status="issued"
+                )
+                if platform_admin.invoice_display_status(row) == "overdue"
+            ]
+        else:
+            invoices = platform_admin.list_invoices(
+                db, tenant_id=tenant_id or None, status=status or None
+            )
+        payments = platform_admin.list_payments(
+            db, tenant_id=tenant_id or None
+        )
+    except platform_admin.AdminError as err:
+        tenants = platform_admin.list_tenants(db)
+        invoices = []
+        payments = []
+        error = _error_text(err)
+        status_code = err.status
     data = {
         "active_section": "payments",
         "tenants": tenants,
         "tenant_id": tenant_id,
         "status": status,
         "invoice_labels": INVOICE_STATUS_LABELS,
+        "invoice_filter_labels": INVOICE_FILTER_LABELS,
         "invoices": [
             platform_admin.serialize_invoice(db, row) for row in invoices
         ],
         "payments": [
             platform_admin.serialize_payment(db, row) for row in payments
         ],
+        "error": error,
     }
     return web.render(
-        request, "admin_payments.html", data, auth_context=context
+        request, "admin_payments.html", data, status_code=status_code,
+        auth_context=context,
     )
 
 
@@ -674,9 +712,16 @@ def licenses_page(
     db: Session = Depends(get_db),
 ):
     tenants = platform_admin.list_tenants(db)
-    licenses = platform_admin.list_licenses(
-        db, tenant_id=tenant_id or None, state=state or None
-    )
+    error: str | None = None
+    status_code = 200
+    try:
+        licenses = platform_admin.list_licenses(
+            db, tenant_id=tenant_id or None, state=state or None
+        )
+    except platform_admin.AdminError as err:
+        licenses = []
+        error = _error_text(err)
+        status_code = err.status
     return web.render(
         request,
         "licenses.html",
@@ -689,7 +734,9 @@ def licenses_page(
             "licenses": [
                 platform_admin.serialize_license(db, row) for row in licenses
             ],
+            "error": error,
         },
+        status_code=status_code,
         auth_context=context,
     )
 
@@ -701,11 +748,24 @@ def usage_page(
     context: web.AuthContext = Depends(require_admin_page),
     db: Session = Depends(get_db),
 ):
-    rows = platform_admin.usage_summary(db, month=month or None)
+    error: str | None = None
+    status_code = 200
+    try:
+        rows = platform_admin.usage_summary(db, month=month or None)
+    except platform_admin.AdminError as err:
+        rows = []
+        error = _error_text(err)
+        status_code = err.status
     return web.render(
         request,
         "usage.html",
-        {"active_section": "usage", "month": month, "rows": rows},
+        {
+            "active_section": "usage",
+            "month": month,
+            "rows": rows,
+            "error": error,
+        },
+        status_code=status_code,
         auth_context=context,
     )
 
@@ -721,13 +781,20 @@ def audit_page(
     db: Session = Depends(get_db),
 ):
     tenants = platform_admin.list_tenants(db)
-    entries = platform_admin.list_audit(
-        db,
-        entity=entity or None,
-        action=action or None,
-        tenant_id=tenant_id or None,
-        limit=limit,
-    )
+    error: str | None = None
+    status_code = 200
+    try:
+        entries = platform_admin.list_audit(
+            db,
+            entity=entity or None,
+            action=action or None,
+            tenant_id=tenant_id or None,
+            limit=limit,
+        )
+    except platform_admin.AdminError as err:
+        entries = []
+        error = _error_text(err)
+        status_code = err.status
     return web.render(
         request,
         "audit.html",
@@ -739,7 +806,9 @@ def audit_page(
             "tenant_id": tenant_id,
             "limit": limit,
             "entries": [platform_admin.serialize_audit(row) for row in entries],
+            "error": error,
         },
+        status_code=status_code,
         auth_context=context,
     )
 
