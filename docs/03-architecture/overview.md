@@ -2,12 +2,12 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 3.5 |
-| Дата | 2026-12-06 |
+| Версия | 3.6 |
+| Дата | 2026-12-07 |
 | Назначение | Полное описание архитектуры по модели C4: контекст, контейнеры, компоненты, ключевые потоки, API |
 | Аудитория | разработчик клиента и продукта |
-| Статус | approved — C4 L1–L3 сверен с кодом; добавлены Фазы 1–5 (кабинеты, проекты и люди, сводки, договоры, бухгалтерия) |
-| Связанные | data-model.md, connectors.md, agent-kit.md, time-accounting.md, legal-module.md, ADR-0016, ADR-0017, ADR-0021, ADR-0029, installation.md |
+| Статус | approved — C4 L1–L3 сверен с кодом; добавлены Фазы 1–6 (кабинеты, проекты и люди, сводки, договоры, бухгалтерия, платформа) |
+| Связанные | data-model.md, connectors.md, agent-kit.md, time-accounting.md, legal-module.md, ADR-0016, ADR-0017, ADR-0021, ADR-0029, ADR-0030, installation.md |
 | Заменяет | overview.md 1.0 (сокращенный обзор) |
 
 ## 1. Назначение и принципы
@@ -143,6 +143,7 @@ HTTP API: routes.py, connector_routes.py
 | Договоры (Фаза 4) | `contracts.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/contracts*` и `/v1/me/documents*` — cookie-сессия, мутации с CSRF; статусы `draft→sent→viewed→signed/declined/expired`, повторная отправка `sent→sent` и подпись напрямую из `sent`; PDF черновика и подписанный файл только из `PARTNER_LEGAL_DOCS_DIR`; история `contract_events` append-only и аудит; вкладка «Договоры» у manager/lawyer, карточка договора, `/app/documents` разработчика |
 | Индивидуальные ставки (Фаза 4) | `projects.py`, `app_routes.py`, `templates/` | редактор в «Команде»: текущая ставка участника, создание новой с даты, запрет заднего числа и дубликата, права manager и аудит; Bearer `/v1/participant-rates` не меняется |
 | Бухгалтерия (Фаза 5) | `accounting.py`, `cabinet_api.py`, `app_routes.py`, `templates/` | `/v1/accounting/*` и `/v1/payouts*` — cookie-сессия; чтение/экспорт GET, мутации POST с CSRF. Начисления — агрегат закрытых `day_records` и append-only `adjustments`; денежная доля корректировки по ADR-0029. Выплаты `planned→approved→paid`/`cancelled` с guard переплаты под блокировкой проекта (PostgreSQL; SQLite игнорирует); статусы и audit. CSV/XLSX с формульной защитой. `/app/accounting` бухгалтера/директора, read-only `/app/payments` разработчика |
+| Платформа (Фаза 6) | `platform_admin.py`, `admin_api.py`, `admin_routes.py`, `templates/`, `licensing.py` | `/v1/admin/*` и `/app/companies*`, `/app/plans`, `/app/payments`, `/app/licenses`, `/app/usage`, `/app/audit` — только `users.is_superadmin` (без tenant), CSRF и аудит. Тарифы, подписки, счета, платформенные `payments` (tenant → вендор, не `payouts`), append-only реестр `licenses` с fingerprint; полный ключ/секрет — только в ответе на выпуск/продление. Runtime-гейт `close_day` не меняется (ADR-0030) |
 
 ## 5. Ключевые потоки
 
@@ -343,6 +344,33 @@ HTTP API: routes.py, connector_routes.py
    `/app/payments` и `/v1/me/payments`; ставки, чужие суммы, утверждение
    и экспорт ему недоступны.
 
+### 5.13 Платформа: компании, тарифы, платежи и лицензии (Фаза 6)
+
+1. Владелец платформы входит как `users.is_superadmin`; членство в
+   компании и активный tenant ему не нужны. `/v1/admin/*` и
+   `/app/companies*`, `/app/plans`, `/app/payments`, `/app/licenses`,
+   `/app/usage`, `/app/audit` проверяют флаг, а не `company_roles`.
+   Tenant-роли получают 403 и запись `access.denied` в аудите.
+2. Компания (`tenants`) получает `status` и текущий `plan_id`. Тариф
+   задаётся в `/app/plans`: цена в копейках, период `month|once`, лимиты
+   проектов/людей, `features_json`; архивация не удаляет историю.
+3. Подписка хранит снапшот цены и период. Смена тарифа отменяет прежнюю
+   активную подписку и создаёт новую; `tenants.plan_id` синхронизируется.
+   Неактивный tenant новую подписку не получает.
+4. Счёт (`invoices`) выставляется вручную; оплата создаёт платформенный
+   `payments` (tenant → вендор) и переводит счёт в `paid`. Это не Phase 5
+   `payouts`: закрытые дни, начисления и выплаты участникам не меняются.
+   Повторная оплата/void оплаченного — 409; на счёт не более одного
+   платежа.
+5. Лицензия выпускается из карточки компании: ключ
+   `PARTNER.<tenant>.<edition>.<дата>.<HMAC>` подписывается
+   `PARTNER_LICENSE_SECRET`. Полный ключ и секрет показываются один раз,
+   в БД остаются только sha256 fingerprints. Продление создаёт новую
+   запись; состояние `active|grace|expired|revoked` вычисляется из дат.
+6. Runtime-гейт закрытия дня продолжает читать env-ключ установки;
+   реестр лицензий — учёт выдачи (ADR-0030). Отзыв в реестре требует
+   замены/снятия ключа на клиенте, а не скрытого изменения `close_day`.
+
 ## 6. API v1.3
 
 Краткая выжимка для клиента — [`api-reference.md`](api-reference.md)
@@ -370,6 +398,7 @@ HTTP API: routes.py, connector_routes.py
 | Бухгалтерия | `GET /v1/accounting/summary`, `GET /v1/accounting/accruals`, `GET /v1/accounting/export?format=csv|xlsx` |
 | Выплаты | `GET/POST /v1/payouts`, `POST /v1/payouts/{payout_id}/approve`, `POST /v1/payouts/{payout_id}/paid`, `POST /v1/payouts/{payout_id}/cancel` |
 | Мои данные | `GET /v1/me/projects`, `GET /v1/me/contributions`, `GET /v1/me/days`, `GET /v1/me/payments`, `GET /v1/me/documents`, `POST /v1/me/documents/{contract_id}/signed`, `POST /v1/me/documents/{contract_id}/decline`, `GET /v1/me/documents/{contract_id}/file` |
+| Платформа | `GET /v1/admin/overview`, `GET/POST/PATCH /v1/admin/tenants*`, `GET/POST/PATCH /v1/admin/plans*`, `GET/POST /v1/admin/subscriptions*`, `GET/POST /v1/admin/invoices*`, `GET /v1/admin/payments`, `GET/POST /v1/admin/licenses*`, `GET /v1/admin/usage`, `GET /v1/admin/audit` |
 
 Все данные-эндпоинты требуют Bearer, кроме перечисленных открытых и
 ролевых cookie-эндпоинтов `/v1/projects*`, `/v1/people*`,
@@ -435,3 +464,5 @@ HTTP API: routes.py, connector_routes.py
 | 3.3 | 2026-12-03 | Фаза 3: месячные метрики, вкладки «Время и флаги»/«Деньги», день и explain, споры из UI, «Мой вклад»/«Мои дни», `/v1/me/*` |
 | 3.4 | 2026-12-05 | Фаза 4: договоры (`/v1/contracts*`, `/v1/me/documents*`), статусы и подписанный PDF, вкладка «Договоры», `/app/documents`, редактор индивидуальных ставок |
 | 3.5 | 2026-12-06 | Фаза 5: начисления (`/v1/accounting/*`), выплаты (`/v1/payouts*`), `/v1/me/payments`, CSV/XLSX, сверка со снапшотом, `/app/accounting` и `/app/payments`, ADR-0029 |
+| 3.6 | 2026-12-07 | Фаза 6: `/v1/admin/*`, компании, тарифы, подписки, счета и платформенные платежи, реестр лицензий с fingerprint, `/app/companies*|plans|payments|licenses|usage|audit`, ADR-0030 |
+
