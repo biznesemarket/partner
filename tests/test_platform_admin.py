@@ -682,6 +682,14 @@ def test_void_rules_and_overdue_display(factory):
         assert err.value.status == 409
         assert s.get(models.Invoice, paid.invoice_id).status == "paid"
 
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.void_invoice(
+                s, voided, reason="Повторное аннулирование",
+                actor="user:u1",
+            )
+        assert err.value.code == "invoice_not_voidable"
+        assert err.value.status == 409
+
         actions = {
             entry.action
             for entry in s.scalars(
@@ -691,3 +699,184 @@ def test_void_rules_and_overdue_display(factory):
             ).all()
         }
         assert "admin.invoice.voided" in actions
+
+
+def test_invoice_rejects_foreign_or_unknown_subscription(factory):
+    with factory() as s:
+        subscription = _subscribed_tenant(s)
+        platform_admin.create_tenant(
+            s, tenant_id="acme", name="Acme", actor="user:u1"
+        )
+        foreign = platform_admin.set_subscription(
+            s,
+            tenant_id="acme",
+            plan_id=subscription.plan_id,
+            period_start="2026-12-01",
+            period_end="2026-12-31",
+            seats=1,
+            actor="user:u1",
+        )
+        due_at = (date.today() + timedelta(days=7)).isoformat()
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.create_invoice(
+                s,
+                tenant_id="fonii",
+                subscription_id=foreign.subscription_id,
+                due_at=due_at,
+                actor="user:u1",
+            )
+        assert err.value.code == "invoice_subscription_mismatch"
+        assert err.value.status == 422
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.create_invoice(
+                s,
+                tenant_id="fonii",
+                subscription_id="sub-unknown",
+                due_at=due_at,
+                actor="user:u1",
+            )
+        assert err.value.code == "subscription_not_found"
+        assert err.value.status == 404
+        assert platform_admin.list_invoices(s) == []
+
+
+def test_invoice_number_collision_returns_conflict(factory, monkeypatch):
+    with factory() as s:
+        due_at = (date.today() + timedelta(days=7)).isoformat()
+        first = platform_admin.create_invoice(
+            s,
+            tenant_id="fonii",
+            amount_cents=100_000,
+            due_at=due_at,
+            actor="user:u1",
+        )
+        monkeypatch.setattr(
+            platform_admin,
+            "_new_invoice_number",
+            lambda db, issued_at: first.number,
+        )
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.create_invoice(
+                s,
+                tenant_id="fonii",
+                amount_cents=200_000,
+                due_at=due_at,
+                actor="user:u1",
+            )
+        assert err.value.code == "invoice_number_conflict"
+        assert err.value.status == 409
+        assert [
+            row.invoice_id for row in platform_admin.list_invoices(s)
+        ] == [first.invoice_id]
+
+
+def test_payment_rejects_invalid_method_and_reference(factory):
+    with factory() as s:
+        invoice = platform_admin.create_invoice(
+            s,
+            tenant_id="fonii",
+            amount_cents=100_000,
+            due_at=(date.today() + timedelta(days=7)).isoformat(),
+            actor="user:u1",
+        )
+        cases = (
+            {"method": "", "reference": "TX-1"},
+            {"method": "card", "reference": " "},
+            {"method": "x" * 33, "reference": "TX-1"},
+            {"method": "card", "reference": "x" * 129},
+        )
+        for values in cases:
+            with pytest.raises(platform_admin.AdminError) as err:
+                platform_admin.mark_invoice_paid(
+                    s,
+                    invoice,
+                    comment="",
+                    actor="user:u1",
+                    **values,
+                )
+            assert err.value.code == "invoice_payment_invalid"
+            assert err.value.status == 422
+        assert s.get(models.Invoice, invoice.invoice_id).status == "issued"
+        assert platform_admin.list_payments(s) == []
+
+
+def test_payment_is_unique_per_invoice(factory):
+    with factory() as s:
+        invoice = platform_admin.create_invoice(
+            s,
+            tenant_id="fonii",
+            amount_cents=100_000,
+            due_at=(date.today() + timedelta(days=7)).isoformat(),
+            actor="user:u1",
+        )
+        platform_admin.mark_invoice_paid(
+            s,
+            invoice,
+            method="card",
+            reference="TX-2026-004",
+            comment="",
+            actor="user:u1",
+        )
+        s.add(
+            models.Payment(
+                payment_id="pay-duplicate",
+                tenant_id="fonii",
+                invoice_id=invoice.invoice_id,
+                amount_cents=invoice.amount_cents,
+                status="recorded",
+                paid_at="2026-12-07T00:00:00+00:00",
+                method="card",
+                reference="TX-2026-005",
+                comment="",
+                created_at="2026-12-07T00:00:00+00:00",
+                created_by="user:u1",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            s.flush()
+        s.rollback()
+        assert len(platform_admin.list_payments(s)) == 1
+
+
+def test_mark_paid_maps_unique_conflict_to_admin_error(factory):
+    with factory() as s:
+        invoice = platform_admin.create_invoice(
+            s,
+            tenant_id="fonii",
+            amount_cents=100_000,
+            due_at=(date.today() + timedelta(days=7)).isoformat(),
+            actor="user:u1",
+        )
+        s.add(
+            models.Payment(
+                payment_id="pay-existing",
+                tenant_id="fonii",
+                invoice_id=invoice.invoice_id,
+                amount_cents=invoice.amount_cents,
+                status="recorded",
+                paid_at="2026-12-07T00:00:00+00:00",
+                method="card",
+                reference="TX-2026-006",
+                comment="",
+                created_at="2026-12-07T00:00:00+00:00",
+                created_by="user:u1",
+            )
+        )
+        s.commit()
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.mark_invoice_paid(
+                s,
+                invoice,
+                method="card",
+                reference="TX-2026-007",
+                comment="",
+                actor="user:u1",
+            )
+        assert err.value.code == "invoice_already_paid"
+        assert err.value.status == 409
+        assert s.get(models.Invoice, invoice.invoice_id).status == "issued"
+        assert len(platform_admin.list_payments(s)) == 1

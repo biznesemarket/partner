@@ -94,7 +94,7 @@ INDEXES = {
         "ix_subscriptions_tenant_period_end",
     },
     "invoices": {"ix_invoices_tenant_status", "ix_invoices_status_due"},
-    "payments": {"ix_payments_tenant_paid", "ix_payments_invoice"},
+    "payments": {"ix_payments_tenant_paid", "uq_payments_invoice"},
     "licenses": {"ix_licenses_tenant_issued", "ix_licenses_tenant_status"},
 }
 CHECKS = {
@@ -129,6 +129,12 @@ def _assert_schema(engine) -> None:
         assert indexes == INDEXES[table]
         checks = {c["name"] for c in inspector.get_check_constraints(table)}
         assert CHECKS[table] <= checks
+
+    payment_indexes = {
+        index["name"]: index
+        for index in inspector.get_indexes("payments")
+    }
+    assert payment_indexes["uq_payments_invoice"]["unique"]
 
     tenant_columns = {c["name"] for c in inspector.get_columns("tenants")}
     assert {"status", "plan_id"} <= tenant_columns

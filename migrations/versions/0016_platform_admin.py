@@ -246,32 +246,44 @@ def _add_tenant_columns(bind) -> None:
 
 
 _INDEXES = {
-    "plans": {"ix_plans_status_code": ["status", "code"]},
+    "plans": {
+        "ix_plans_status_code": (["status", "code"], False),
+    },
     "subscriptions": {
-        "ix_subscriptions_tenant_status": ["tenant_id", "status"],
-        "ix_subscriptions_tenant_period_end": ["tenant_id", "period_end"],
+        "ix_subscriptions_tenant_status": (["tenant_id", "status"], False),
+        "ix_subscriptions_tenant_period_end": (
+            ["tenant_id", "period_end"],
+            False,
+        ),
     },
     "invoices": {
-        "ix_invoices_tenant_status": ["tenant_id", "status"],
-        "ix_invoices_status_due": ["status", "due_at"],
+        "ix_invoices_tenant_status": (["tenant_id", "status"], False),
+        "ix_invoices_status_due": (["status", "due_at"], False),
     },
     "payments": {
-        "ix_payments_tenant_paid": ["tenant_id", "paid_at"],
-        "ix_payments_invoice": ["invoice_id"],
+        "ix_payments_tenant_paid": (["tenant_id", "paid_at"], False),
+        "uq_payments_invoice": (["invoice_id"], True),
     },
     "licenses": {
-        "ix_licenses_tenant_issued": ["tenant_id", "issued_at"],
-        "ix_licenses_tenant_status": ["tenant_id", "status"],
+        "ix_licenses_tenant_issued": (["tenant_id", "issued_at"], False),
+        "ix_licenses_tenant_status": (["tenant_id", "status"], False),
     },
 }
 
+# До уникального индекса здесь был обычный; убираем его при апгрейде.
+_LEGACY_INDEXES = {"payments": {"ix_payments_invoice"}}
+
 
 def _ensure_indexes(bind) -> None:
+    for table, names in _LEGACY_INDEXES.items():
+        existing = _indexes(bind, table)
+        for name in names & existing:
+            op.drop_index(name, table_name=table)
     for table, indexes in _INDEXES.items():
         existing = _indexes(bind, table)
-        for name, columns in indexes.items():
+        for name, (columns, unique) in indexes.items():
             if name not in existing:
-                op.create_index(name, table, columns, unique=False)
+                op.create_index(name, table, columns, unique=unique)
 
 
 def upgrade() -> None:

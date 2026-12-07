@@ -1033,7 +1033,7 @@ class Payment(Base):
             "status IN ('recorded','refunded')", name="ck_payments_status"
         ),
         Index("ix_payments_tenant_paid", "tenant_id", "paid_at"),
-        Index("ix_payments_invoice", "invoice_id"),
+        Index("uq_payments_invoice", "invoice_id", unique=True),
     )
 
     payment_id: Mapped[str] = mapped_column(String(64), primary_key=True)

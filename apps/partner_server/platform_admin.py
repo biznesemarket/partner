@@ -704,16 +704,17 @@ def create_invoice(
         created_by=actor,
     )
     db.add(invoice)
-    audit.add(
-        db,
-        actor=actor,
-        entity="invoices",
-        entity_id=invoice.invoice_id,
-        action="admin.invoice.created",
-        tenant_id=tenant_id,
-        new_value=serialize_invoice(db, invoice),
-    )
     try:
+        db.flush()
+        audit.add(
+            db,
+            actor=actor,
+            entity="invoices",
+            entity_id=invoice.invoice_id,
+            action="admin.invoice.created",
+            tenant_id=tenant_id,
+            new_value=serialize_invoice(db, invoice),
+        )
         db.commit()
     except IntegrityError as err:
         db.rollback()
@@ -758,42 +759,48 @@ def mark_invoice_paid(
         )
     old_value = serialize_invoice(db, invoice)
     now = _now_iso()
-    payment = models.Payment(
-        payment_id=f"pay-{uuid.uuid4().hex[:16]}",
-        tenant_id=invoice.tenant_id,
-        invoice_id=invoice.invoice_id,
-        amount_cents=invoice.amount_cents,
-        status="recorded",
-        paid_at=now,
-        method=method,
-        reference=reference,
-        comment=comment,
-        created_at=now,
-        created_by=actor,
-    )
-    invoice.status = "paid"
-    invoice.paid_at = now
-    db.add(payment)
-    audit.add(
-        db,
-        actor=actor,
-        entity="invoices",
-        entity_id=invoice.invoice_id,
-        action="admin.invoice.paid",
-        tenant_id=invoice.tenant_id,
-        old_value=old_value,
-        new_value=serialize_invoice(db, invoice),
-    )
-    audit.add(
-        db,
-        actor=actor,
-        entity="payments",
-        entity_id=payment.payment_id,
-        action="admin.payment.recorded",
-        tenant_id=invoice.tenant_id,
-        new_value=serialize_payment(db, payment),
-    )
-    db.commit()
+    try:
+        payment = models.Payment(
+            payment_id=f"pay-{uuid.uuid4().hex[:16]}",
+            tenant_id=invoice.tenant_id,
+            invoice_id=invoice.invoice_id,
+            amount_cents=invoice.amount_cents,
+            status="recorded",
+            paid_at=now,
+            method=method,
+            reference=reference,
+            comment=comment,
+            created_at=now,
+            created_by=actor,
+        )
+        invoice.status = "paid"
+        invoice.paid_at = now
+        db.add(payment)
+        audit.add(
+            db,
+            actor=actor,
+            entity="invoices",
+            entity_id=invoice.invoice_id,
+            action="admin.invoice.paid",
+            tenant_id=invoice.tenant_id,
+            old_value=old_value,
+            new_value=serialize_invoice(db, invoice),
+        )
+        audit.add(
+            db,
+            actor=actor,
+            entity="payments",
+            entity_id=payment.payment_id,
+            action="admin.payment.recorded",
+            tenant_id=invoice.tenant_id,
+            new_value=serialize_payment(db, payment),
+        )
+        db.commit()
+    except IntegrityError as err:
+        db.rollback()
+        raise AdminError(
+            "invoice_already_paid", "Счёт уже оплачен", 409
+        ) from err
     return invoice, payment
 
 
@@ -811,19 +818,25 @@ def void_invoice(
             "invoice_not_voidable", "Аннулировать можно только выставленный счёт", 409
         )
     old_value = serialize_invoice(db, invoice)
-    invoice.status = "void"
-    audit.add(
-        db,
-        actor=actor,
-        entity="invoices",
-        entity_id=invoice.invoice_id,
-        action="admin.invoice.voided",
-        tenant_id=invoice.tenant_id,
-        old_value=old_value,
-        new_value=serialize_invoice(db, invoice),
-        meta={"reason": reason},
-    )
-    db.commit()
+    try:
+        invoice.status = "void"
+        audit.add(
+            db,
+            actor=actor,
+            entity="invoices",
+            entity_id=invoice.invoice_id,
+            action="admin.invoice.voided",
+            tenant_id=invoice.tenant_id,
+            old_value=old_value,
+            new_value=serialize_invoice(db, invoice),
+            meta={"reason": reason},
+        )
+        db.commit()
+    except IntegrityError as err:
+        db.rollback()
+        raise AdminError(
+            "invoice_void_conflict", "Не удалось аннулировать счёт", 409
+        ) from err
     return invoice
 
 
