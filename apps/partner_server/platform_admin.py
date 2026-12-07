@@ -581,6 +581,343 @@ def list_subscriptions(
     return list(db.scalars(stmt).all())
 
 
+def _parse_invoice_date(value: str, field: str) -> date:
+    text = value if isinstance(value, str) else ""
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError as err:
+        raise AdminError(
+            "invoice_due_at_invalid", f"{field} должен быть YYYY-MM-DD", 422
+        ) from err
+    if parsed.isoformat() != text:
+        raise AdminError(
+            "invoice_due_at_invalid", f"{field} должен быть YYYY-MM-DD", 422
+        )
+    return parsed
+
+
+def _validate_invoice_amount(amount_cents: int) -> int:
+    if (
+        not isinstance(amount_cents, int)
+        or isinstance(amount_cents, bool)
+        or amount_cents <= 0
+    ):
+        raise AdminError(
+            "invoice_amount_invalid",
+            "Сумма счёта — положительное целое число копеек",
+            422,
+        )
+    return amount_cents
+
+
+def _validate_void_reason(reason: str) -> str:
+    if not isinstance(reason, str):
+        raise AdminError(
+            "invoice_void_reason_invalid", "Причина — строка 5–1000 символов", 422
+        )
+    text = reason.strip()
+    if not 5 <= len(text) <= 1000:
+        raise AdminError(
+            "invoice_void_reason_invalid", "Причина — строка 5–1000 символов", 422
+        )
+    return text
+
+
+def _validate_payment_text(value: str, field: str, max_len: int) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise AdminError(
+            "invoice_payment_invalid", f"{field} обязателен", 422
+        )
+    text = value.strip()
+    if len(text) > max_len:
+        raise AdminError(
+            "invoice_payment_invalid", f"{field} длиннее {max_len} символов", 422
+        )
+    return text
+
+
+def _new_invoice_number(db: Session, issued_at: date) -> str:
+    for _ in range(10):
+        number = f"INV-{issued_at:%Y%m}-{uuid.uuid4().hex[:6].upper()}"
+        exists = db.scalar(
+            select(models.Invoice.invoice_id).where(
+                models.Invoice.number == number
+            )
+        )
+        if exists is None:
+            return number
+    raise AdminError(
+        "invoice_number_conflict", "Не удалось сгенерировать номер счёта", 409
+    )
+
+
+def create_invoice(
+    db: Session,
+    *,
+    tenant_id: str,
+    subscription_id: str | None = None,
+    amount_cents: int | None = None,
+    due_at: str,
+    actor: str,
+) -> models.Invoice:
+    tenant = db.get(models.Tenant, tenant_id)
+    if tenant is None:
+        raise AdminError("tenant_not_found", f"Компания {tenant_id!r} не найдена", 404)
+    subscription = None
+    if subscription_id is not None:
+        subscription = db.get(models.Subscription, subscription_id)
+        if subscription is None:
+            raise AdminError(
+                "subscription_not_found",
+                f"Подписка {subscription_id!r} не найдена",
+                404,
+            )
+        if subscription.tenant_id != tenant_id:
+            raise AdminError(
+                "invoice_subscription_mismatch",
+                "Подписка принадлежит другой компании",
+                422,
+            )
+    if amount_cents is None:
+        if subscription is None:
+            raise AdminError(
+                "invoice_amount_invalid",
+                "Укажите сумму или подписку для счёта",
+                422,
+            )
+        amount_cents = subscription.amount_cents
+    amount_cents = _validate_invoice_amount(amount_cents)
+    due = _parse_invoice_date(due_at, "due_at")
+
+    issued = date.today()
+    now = _now_iso()
+    invoice = models.Invoice(
+        invoice_id=f"inv-{uuid.uuid4().hex[:16]}",
+        tenant_id=tenant_id,
+        subscription_id=subscription_id,
+        number=_new_invoice_number(db, issued),
+        amount_cents=amount_cents,
+        status="issued",
+        issued_at=issued.isoformat(),
+        due_at=due.isoformat(),
+        created_at=now,
+        created_by=actor,
+    )
+    db.add(invoice)
+    audit.add(
+        db,
+        actor=actor,
+        entity="invoices",
+        entity_id=invoice.invoice_id,
+        action="admin.invoice.created",
+        tenant_id=tenant_id,
+        new_value=serialize_invoice(db, invoice),
+    )
+    try:
+        db.commit()
+    except IntegrityError as err:
+        db.rollback()
+        raise AdminError(
+            "invoice_number_conflict", "Не удалось сохранить номер счёта", 409
+        ) from err
+    return invoice
+
+
+def _lock_invoice(db: Session, invoice: models.Invoice) -> models.Invoice:
+    locked = db.execute(
+        select(models.Invoice)
+        .where(models.Invoice.invoice_id == invoice.invoice_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if locked is None:
+        raise AdminError("invoice_not_found", "Счёт не найден", 404)
+    return locked
+
+
+def mark_invoice_paid(
+    db: Session,
+    invoice: models.Invoice,
+    *,
+    method: str,
+    reference: str,
+    comment: str,
+    actor: str,
+) -> tuple[models.Invoice, models.Payment]:
+    method = _validate_payment_text(method, "method", 32)
+    reference = _validate_payment_text(reference, "reference", 128)
+    if comment is None:
+        comment = ""
+    if not isinstance(comment, str):
+        raise AdminError("invoice_payment_invalid", "comment должен быть строкой", 422)
+
+    invoice = _lock_invoice(db, invoice)
+    if invoice.status != "issued":
+        raise AdminError(
+            "invoice_not_payable", "Оплатить можно только выставленный счёт", 409
+        )
+    old_value = serialize_invoice(db, invoice)
+    now = _now_iso()
+    payment = models.Payment(
+        payment_id=f"pay-{uuid.uuid4().hex[:16]}",
+        tenant_id=invoice.tenant_id,
+        invoice_id=invoice.invoice_id,
+        amount_cents=invoice.amount_cents,
+        status="recorded",
+        paid_at=now,
+        method=method,
+        reference=reference,
+        comment=comment,
+        created_at=now,
+        created_by=actor,
+    )
+    invoice.status = "paid"
+    invoice.paid_at = now
+    db.add(payment)
+    audit.add(
+        db,
+        actor=actor,
+        entity="invoices",
+        entity_id=invoice.invoice_id,
+        action="admin.invoice.paid",
+        tenant_id=invoice.tenant_id,
+        old_value=old_value,
+        new_value=serialize_invoice(db, invoice),
+    )
+    audit.add(
+        db,
+        actor=actor,
+        entity="payments",
+        entity_id=payment.payment_id,
+        action="admin.payment.recorded",
+        tenant_id=invoice.tenant_id,
+        new_value=serialize_payment(db, payment),
+    )
+    db.commit()
+    return invoice, payment
+
+
+def void_invoice(
+    db: Session,
+    invoice: models.Invoice,
+    *,
+    reason: str,
+    actor: str,
+) -> models.Invoice:
+    reason = _validate_void_reason(reason)
+    invoice = _lock_invoice(db, invoice)
+    if invoice.status != "issued":
+        raise AdminError(
+            "invoice_not_voidable", "Аннулировать можно только выставленный счёт", 409
+        )
+    old_value = serialize_invoice(db, invoice)
+    invoice.status = "void"
+    audit.add(
+        db,
+        actor=actor,
+        entity="invoices",
+        entity_id=invoice.invoice_id,
+        action="admin.invoice.voided",
+        tenant_id=invoice.tenant_id,
+        old_value=old_value,
+        new_value=serialize_invoice(db, invoice),
+        meta={"reason": reason},
+    )
+    db.commit()
+    return invoice
+
+
+def list_invoices(
+    db: Session,
+    *,
+    tenant_id: str | None = None,
+    status: str | None = None,
+) -> list[models.Invoice]:
+    if status is not None and status not in INVOICE_STATUSES:
+        raise AdminError(
+            "invoice_status_invalid",
+            f"Статус счёта: {'|'.join(INVOICE_STATUSES)}",
+            422,
+        )
+    stmt = select(models.Invoice)
+    if tenant_id is not None:
+        stmt = stmt.where(models.Invoice.tenant_id == tenant_id)
+    if status is not None:
+        stmt = stmt.where(models.Invoice.status == status)
+    stmt = stmt.order_by(
+        models.Invoice.issued_at.desc(),
+        models.Invoice.invoice_id.desc(),
+    )
+    return list(db.scalars(stmt).all())
+
+
+def list_payments(
+    db: Session, *, tenant_id: str | None = None
+) -> list[models.Payment]:
+    stmt = select(models.Payment)
+    if tenant_id is not None:
+        stmt = stmt.where(models.Payment.tenant_id == tenant_id)
+    stmt = stmt.order_by(
+        models.Payment.paid_at.desc(),
+        models.Payment.payment_id.desc(),
+    )
+    return list(db.scalars(stmt).all())
+
+
+def serialize_invoice(db: Session, invoice: models.Invoice) -> dict:
+    tenant = db.get(models.Tenant, invoice.tenant_id)
+    subscription = (
+        db.get(models.Subscription, invoice.subscription_id)
+        if invoice.subscription_id is not None
+        else None
+    )
+    plan = (
+        db.get(models.Plan, subscription.plan_id)
+        if subscription is not None
+        else None
+    )
+    return {
+        "invoice_id": invoice.invoice_id,
+        "number": invoice.number,
+        "tenant_id": invoice.tenant_id,
+        "tenant_name": tenant.name if tenant is not None else invoice.tenant_id,
+        "subscription_id": invoice.subscription_id,
+        "plan_id": plan.plan_id if plan is not None else None,
+        "plan_code": plan.code if plan is not None else None,
+        "plan_name": plan.name if plan is not None else None,
+        "amount_cents": invoice.amount_cents,
+        "status": invoice.status,
+        "display_status": invoice_display_status(invoice),
+        "issued_at": invoice.issued_at,
+        "due_at": invoice.due_at,
+        "paid_at": invoice.paid_at,
+        "created_at": invoice.created_at,
+        "created_by": invoice.created_by,
+    }
+
+
+def serialize_payment(db: Session, payment: models.Payment) -> dict:
+    tenant = db.get(models.Tenant, payment.tenant_id)
+    invoice = db.get(models.Invoice, payment.invoice_id)
+    return {
+        "payment_id": payment.payment_id,
+        "tenant_id": payment.tenant_id,
+        "tenant_name": (
+            tenant.name if tenant is not None else payment.tenant_id
+        ),
+        "invoice_id": payment.invoice_id,
+        "invoice_number": invoice.number if invoice is not None else None,
+        "amount_cents": payment.amount_cents,
+        "status": payment.status,
+        "paid_at": payment.paid_at,
+        "method": payment.method,
+        "reference": payment.reference,
+        "comment": payment.comment,
+        "created_at": payment.created_at,
+        "created_by": payment.created_by,
+    }
+
+
 def serialize_plan(plan: models.Plan) -> dict:
     return {
         "plan_id": plan.plan_id,

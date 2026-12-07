@@ -1,12 +1,14 @@
-"""Фаза 6, задачи 1–2: схема платформенной админки и доменные операции.
+"""Фаза 6, задачи 1–3: платформенная админка, счета и платежи.
 
 Проверяем модели plans/subscriptions/invoices/payments/licenses, колонки
 tenant.status/plan_id, вычисляемые состояния счёта/лицензии, CRUD тарифов
-и компаний, а также замену подписки с синхронизацией tenant.plan_id.
+и компаний, замену подписки с синхронизацией tenant.plan_id, а также
+выставление, оплату и аннулирование счетов платформы.
 """
 from __future__ import annotations
 
-from datetime import date
+import re
+from datetime import date, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -30,6 +32,30 @@ def _plan(**overrides) -> models.Plan:
     }
     values.update(overrides)
     return models.Plan(**values)
+
+
+def _subscribed_tenant(s, *, price_cents: int = 3_000_000):
+    plan = platform_admin.create_plan(
+        s,
+        code="basic",
+        name="Базовый",
+        price_cents=price_cents,
+        period="month",
+        max_projects=1,
+        max_people=10,
+        features={},
+        actor="user:u1",
+    )
+    subscription = platform_admin.set_subscription(
+        s,
+        tenant_id="fonii",
+        plan_id=plan.plan_id,
+        period_start="2026-12-01",
+        period_end="2026-12-31",
+        seats=2,
+        actor="user:u1",
+    )
+    return subscription
 
 
 def test_plan_defaults_and_constraints(factory):
@@ -467,3 +493,201 @@ def test_cancel_subscription_clears_plan_and_keeps_row(factory):
         assert len(rows) == 1
         assert rows[0].subscription_id == subscription.subscription_id
         assert rows[0].status == "cancelled"
+
+
+def test_invoice_create_and_number(factory):
+    with factory() as s:
+        subscription = _subscribed_tenant(s)
+        today = date.today()
+        due_at = (today + timedelta(days=7)).isoformat()
+
+        invoice = platform_admin.create_invoice(
+            s,
+            tenant_id="fonii",
+            subscription_id=subscription.subscription_id,
+            due_at=due_at,
+            actor="user:u1",
+        )
+        assert invoice.status == "issued"
+        assert invoice.amount_cents == subscription.amount_cents
+        assert invoice.subscription_id == subscription.subscription_id
+        assert invoice.issued_at == today.isoformat()
+        assert invoice.due_at == due_at
+        assert re.fullmatch(r"INV-\d{6}-[0-9A-F]{6}", invoice.number)
+
+        data = platform_admin.serialize_invoice(s, invoice)
+        assert data["number"] == invoice.number
+        assert data["tenant_name"] == "ООО ФОНИИ"
+        assert data["plan_name"] == "Базовый"
+        assert data["display_status"] == "issued"
+        assert data["amount_cents"] == subscription.amount_cents
+        assert data["paid_at"] is None
+
+        explicit = platform_admin.create_invoice(
+            s,
+            tenant_id="fonii",
+            amount_cents=123_400,
+            due_at=due_at,
+            actor="user:u1",
+        )
+        assert explicit.amount_cents == 123_400
+        assert explicit.subscription_id is None
+
+        rows = platform_admin.list_invoices(s, tenant_id="fonii")
+        assert [row.invoice_id for row in rows] == sorted(
+            (row.invoice_id for row in rows), reverse=True
+        )
+        assert rows[0].issued_at == today.isoformat()
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.create_invoice(
+                s, tenant_id="unknown", amount_cents=100, due_at=due_at,
+                actor="user:u1",
+            )
+        assert err.value.code == "tenant_not_found"
+        assert err.value.status == 404
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.create_invoice(
+                s, tenant_id="fonii", due_at=due_at, actor="user:u1"
+            )
+        assert err.value.code == "invoice_amount_invalid"
+        assert err.value.status == 422
+
+        entries = s.scalars(
+            select(models.AuditLog).where(models.AuditLog.entity == "invoices")
+        ).all()
+        created = [entry for entry in entries if entry.action == "admin.invoice.created"]
+        assert len(created) == 2
+        assert all(entry.tenant_id == "fonii" for entry in created)
+
+
+def test_mark_paid_creates_platform_payment_and_audit(factory):
+    with factory() as s:
+        today = date.today()
+        invoice = platform_admin.create_invoice(
+            s,
+            tenant_id="fonii",
+            amount_cents=3_000_000,
+            due_at=(today + timedelta(days=7)).isoformat(),
+            actor="user:u1",
+        )
+
+        paid, payment = platform_admin.mark_invoice_paid(
+            s,
+            invoice,
+            method="bank_transfer",
+            reference="TX-2026-001",
+            comment="Оплачено по счёту",
+            actor="user:u1",
+        )
+        assert paid.status == "paid"
+        assert paid.paid_at is not None
+        assert payment.status == "recorded"
+        assert payment.amount_cents == invoice.amount_cents
+        assert payment.invoice_id == invoice.invoice_id
+        assert payment.tenant_id == "fonii"
+        assert payment.method == "bank_transfer"
+        assert payment.created_by == "user:u1"
+
+        payments = platform_admin.list_payments(s, tenant_id="fonii")
+        assert [row.payment_id for row in payments] == [payment.payment_id]
+        assert list(s.scalars(select(models.Payout)).all()) == []
+
+        payment_data = platform_admin.serialize_payment(s, payment)
+        assert payment_data["invoice_number"] == invoice.number
+        assert payment_data["tenant_name"] == "ООО ФОНИИ"
+        assert payment_data["amount_cents"] == invoice.amount_cents
+        assert payment_data["status"] == "recorded"
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.mark_invoice_paid(
+                s,
+                invoice,
+                method="bank_transfer",
+                reference="TX-2026-002",
+                comment="Повтор",
+                actor="user:u1",
+            )
+        assert err.value.code == "invoice_not_payable"
+        assert err.value.status == 409
+        assert len(platform_admin.list_payments(s, tenant_id="fonii")) == 1
+
+        actions = {
+            entry.action
+            for entry in s.scalars(
+                select(models.AuditLog).where(
+                    models.AuditLog.entity.in_(("invoices", "payments"))
+                )
+            ).all()
+        }
+        assert {
+            "admin.invoice.created",
+            "admin.invoice.paid",
+            "admin.payment.recorded",
+        } <= actions
+
+
+def test_void_rules_and_overdue_display(factory):
+    with factory() as s:
+        today = date.today()
+        overdue = platform_admin.create_invoice(
+            s,
+            tenant_id="fonii",
+            amount_cents=100_000,
+            due_at=(today - timedelta(days=1)).isoformat(),
+            actor="user:u1",
+        )
+        assert (
+            platform_admin.serialize_invoice(s, overdue)["display_status"]
+            == "overdue"
+        )
+        assert platform_admin.list_invoices(s, status="issued") == [overdue]
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.void_invoice(
+                s, overdue, reason="нет", actor="user:u1"
+            )
+        assert err.value.code == "invoice_void_reason_invalid"
+        assert err.value.status == 422
+        assert s.get(models.Invoice, overdue.invoice_id).status == "issued"
+
+        voided = platform_admin.void_invoice(
+            s, overdue, reason="Счёт выставлен ошибочно", actor="user:u1"
+        )
+        assert voided.status == "void"
+        assert platform_admin.list_invoices(s, status="void") == [voided]
+        assert platform_admin.list_invoices(s, status="issued") == []
+
+        paid = platform_admin.create_invoice(
+            s,
+            tenant_id="fonii",
+            amount_cents=200_000,
+            due_at=(today + timedelta(days=7)).isoformat(),
+            actor="user:u1",
+        )
+        platform_admin.mark_invoice_paid(
+            s,
+            paid,
+            method="card",
+            reference="TX-2026-003",
+            comment="",
+            actor="user:u1",
+        )
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.void_invoice(
+                s, paid, reason="Оплаченный счёт нельзя аннулировать",
+                actor="user:u1",
+            )
+        assert err.value.status == 409
+        assert s.get(models.Invoice, paid.invoice_id).status == "paid"
+
+        actions = {
+            entry.action
+            for entry in s.scalars(
+                select(models.AuditLog).where(
+                    models.AuditLog.entity == "invoices"
+                )
+            ).all()
+        }
+        assert "admin.invoice.voided" in actions
