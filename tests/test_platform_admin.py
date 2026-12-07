@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import date
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from partner_server import models, platform_admin
@@ -141,3 +142,225 @@ def test_invoice_display_status_is_computed():
         platform_admin.invoice_display_status(invoice, today=date(2026, 12, 11))
         == "void"
     )
+
+
+def test_plan_crud_and_archive(factory):
+    with factory() as s:
+        plan = platform_admin.create_plan(
+            s,
+            code="basic",
+            name="Базовый",
+            price_cents=3_000_000,
+            period="month",
+            max_projects=1,
+            max_people=10,
+            features={"legal": True},
+            actor="user:u1",
+        )
+        assert plan.plan_id.startswith("plan-")
+        assert plan.status == "active"
+        assert plan.features_json == {"legal": True}
+        assert plan.created_by == "user:u1"
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.create_plan(
+                s,
+                code="basic",
+                name="Дубль",
+                price_cents=1_000,
+                period="month",
+                max_projects=None,
+                max_people=None,
+                features={},
+                actor="user:u1",
+            )
+        assert err.value.code == "plan_code_conflict"
+        assert err.value.status == 409
+
+        plan = platform_admin.update_plan(
+            s,
+            plan,
+            name="Старт",
+            price_cents=2_500_000,
+            actor="user:u1",
+        )
+        assert plan.name == "Старт"
+        assert plan.price_cents == 2_500_000
+        assert plan.period == "month"
+
+        plan = platform_admin.archive_plan(s, plan, actor="user:u1")
+        assert plan.status == "archived"
+        assert plan not in platform_admin.list_plans(s)
+        assert plan in platform_admin.list_plans(s, include_archived=True)
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.set_subscription(
+                s,
+                tenant_id="fonii",
+                plan_id=plan.plan_id,
+                period_start="2026-12-01",
+                period_end="2026-12-31",
+                seats=1,
+                actor="user:u1",
+            )
+        assert err.value.code == "plan_archived"
+        assert err.value.status == 409
+
+        actions = {
+            entry.action
+            for entry in s.scalars(
+                select(models.AuditLog).where(models.AuditLog.entity == "plans")
+            ).all()
+        }
+        assert {
+            "admin.plan.created",
+            "admin.plan.updated",
+            "admin.plan.archived",
+        } <= actions
+
+
+def test_tenant_crud_and_status(factory):
+    with factory() as s:
+        tenant = platform_admin.create_tenant(
+            s, tenant_id="acme", name="Acme", actor="user:u1"
+        )
+        assert tenant.status == "active"
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.create_tenant(
+                s, tenant_id="acme", name="Дубль", actor="user:u1"
+            )
+        assert err.value.code == "tenant_id_conflict"
+        assert err.value.status == 409
+
+        tenant = platform_admin.update_tenant(
+            s, tenant, name="Acme Corp", status="suspended", actor="user:u1"
+        )
+        assert tenant.name == "Acme Corp"
+        assert tenant.status == "suspended"
+
+        assert [t.tenant_id for t in platform_admin.list_tenants(s, q="ACME")] == [
+            "acme"
+        ]
+        assert [t.tenant_id for t in platform_admin.list_tenants(s, q="фонии")] == [
+            "fonii"
+        ]
+        assert [
+            t.tenant_id
+            for t in platform_admin.list_tenants(s, status="suspended")
+        ] == ["acme"]
+        assert "acme" not in [
+            t.tenant_id for t in platform_admin.list_tenants(s, status="active")
+        ]
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.update_tenant(
+                s, tenant, status="blocked", actor="user:u1"
+            )
+        assert err.value.code == "tenant_status_invalid"
+        assert err.value.status == 422
+
+        actions = {
+            entry.action
+            for entry in s.scalars(
+                select(models.AuditLog).where(models.AuditLog.entity == "tenants")
+            ).all()
+        }
+        assert {"admin.tenant.created", "admin.tenant.updated"} <= actions
+
+
+def test_subscription_replaces_active_and_syncs_tenant(factory):
+    with factory() as s:
+        plan_a = platform_admin.create_plan(
+            s,
+            code="plan-a",
+            name="Тариф A",
+            price_cents=3_000_000,
+            period="month",
+            max_projects=1,
+            max_people=5,
+            features={},
+            actor="user:u1",
+        )
+        plan_b = platform_admin.create_plan(
+            s,
+            code="plan-b",
+            name="Тариф B",
+            price_cents=5_000_000,
+            period="month",
+            max_projects=3,
+            max_people=20,
+            features={},
+            actor="user:u1",
+        )
+
+        sub_a = platform_admin.set_subscription(
+            s,
+            tenant_id="fonii",
+            plan_id=plan_a.plan_id,
+            period_start="2026-12-01",
+            period_end="2026-12-31",
+            seats=2,
+            actor="user:u1",
+        )
+        assert sub_a.status == "active"
+        assert sub_a.amount_cents == plan_a.price_cents
+        assert s.get(models.Tenant, "fonii").plan_id == plan_a.plan_id
+
+        sub_b = platform_admin.set_subscription(
+            s,
+            tenant_id="fonii",
+            plan_id=plan_b.plan_id,
+            period_start="2027-01-01",
+            period_end="2027-01-31",
+            seats=3,
+            actor="user:u1",
+        )
+        s.refresh(sub_a)
+        assert sub_a.status == "cancelled"
+        assert sub_b.status == "active"
+        assert sub_b.amount_cents == plan_b.price_cents
+        assert s.get(models.Tenant, "fonii").plan_id == plan_b.plan_id
+
+        history = platform_admin.list_subscriptions(s, tenant_id="fonii")
+        assert len(history) == 2
+        assert [
+            sub.subscription_id
+            for sub in platform_admin.list_subscriptions(
+                s, tenant_id="fonii", status="active"
+            )
+        ] == [sub_b.subscription_id]
+
+        sub_b = platform_admin.cancel_subscription(s, sub_b, actor="user:u1")
+        assert sub_b.status == "cancelled"
+        assert s.get(models.Tenant, "fonii").plan_id is None
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.cancel_subscription(s, sub_b, actor="user:u1")
+        assert err.value.code == "subscription_status_invalid"
+        assert err.value.status == 409
+
+        tenant_data = platform_admin.serialize_tenant(
+            s, s.get(models.Tenant, "fonii")
+        )
+        assert tenant_data["tenant_id"] == "fonii"
+        assert tenant_data["active_subscription"] is None
+        assert tenant_data["projects_count"] == 1
+        assert tenant_data["participants_count"] == 1
+        assert "amount_cents" not in tenant_data
+
+        subscription_data = platform_admin.serialize_subscription(s, sub_b)
+        assert subscription_data["subscription_id"] == sub_b.subscription_id
+        assert subscription_data["plan_id"] == plan_b.plan_id
+        assert subscription_data["status"] == "cancelled"
+        assert subscription_data["amount_cents"] == plan_b.price_cents
+
+        actions = {
+            entry.action
+            for entry in s.scalars(
+                select(models.AuditLog).where(
+                    models.AuditLog.entity == "subscriptions"
+                )
+            ).all()
+        }
+        assert {"admin.subscription.saved", "admin.subscription.cancelled"} <= actions

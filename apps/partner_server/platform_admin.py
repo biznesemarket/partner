@@ -1,12 +1,20 @@
-"""Фаза 6: платформенная админка — статусы и вычисляемые состояния.
+"""Фаза 6: платформенная админка — статусы, тарифы, компании и подписки.
 
 Деньги платформы — копейки; состояния счёта и лицензии вычисляются из
-дат и не хранятся в БД. Модуль не содержит I/O: доменные операции
-(выпуск лицензии, оплата счёта) добавляются задачами следующим этапом.
+дат и не хранятся в БД. Доменные операции пишут аудит в той же
+транзакции, что и изменение, и коммитят только после успешной проверки.
 """
 from __future__ import annotations
 
-from datetime import date
+import re
+import uuid
+from datetime import date, datetime, timezone
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from . import audit, models
 
 PLAN_STATUSES = ("active", "archived")
 PLAN_PERIODS = ("month", "once")
@@ -49,3 +57,606 @@ def license_state(license, today: date | None = None) -> dict:
     else:
         state = "expired"
     return {"state": state, "days_left": days_left}
+
+_PLAN_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_TENANT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _validate_code(code: str) -> str:
+    if not isinstance(code, str) or not _PLAN_CODE_RE.fullmatch(code):
+        raise AdminError(
+            "plan_code_invalid",
+            "Код тарифа: 2–32 символа [a-z0-9_-], начинается с буквы или цифры",
+            422,
+        )
+    return code
+
+
+def _validate_plan_name(name: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise AdminError("plan_name_invalid", "Название тарифа обязательно", 422)
+    text = name.strip()
+    if len(text) > 255:
+        raise AdminError(
+            "plan_name_invalid", "Название тарифа длиннее 255 символов", 422
+        )
+    return text
+
+
+def _validate_price(price_cents: int) -> int:
+    if not isinstance(price_cents, int) or isinstance(price_cents, bool):
+        raise AdminError("plan_price_invalid", "Цена — целое число копеек", 422)
+    if price_cents < 0:
+        raise AdminError("plan_price_invalid", "Цена не может быть отрицательной", 422)
+    return price_cents
+
+
+def _validate_period(period: str) -> str:
+    if period not in PLAN_PERIODS:
+        raise AdminError(
+            "plan_period_invalid",
+            f"Период тарифа: {'|'.join(PLAN_PERIODS)}",
+            422,
+        )
+    return period
+
+
+def _validate_limit(value: int | None, field: str) -> int | None:
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise AdminError(
+            "plan_limit_invalid", f"{field}: целое неотрицательное или пусто", 422
+        )
+    return value
+
+
+def _validate_features(features: dict | None) -> dict:
+    if features is None:
+        return {}
+    if not isinstance(features, dict):
+        raise AdminError("plan_features_invalid", "features должен быть объектом", 422)
+    return dict(features)
+
+
+def _validate_tenant_id(tenant_id: str) -> str:
+    if not isinstance(tenant_id, str) or not _TENANT_ID_RE.fullmatch(tenant_id):
+        raise AdminError(
+            "tenant_id_invalid",
+            "ID компании: 2–64 символа [a-z0-9_-], начинается с буквы или цифры",
+            422,
+        )
+    return tenant_id
+
+
+def _validate_tenant_name(name: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise AdminError("tenant_name_invalid", "Название компании обязательно", 422)
+    text = name.strip()
+    if len(text) > 255:
+        raise AdminError(
+            "tenant_name_invalid", "Название компании длиннее 255 символов", 422
+        )
+    return text
+
+
+def _validate_tenant_status(status: str) -> str:
+    if status not in ("active", "suspended", "archived"):
+        raise AdminError(
+            "tenant_status_invalid",
+            "Статус компании: active|suspended|archived",
+            422,
+        )
+    return status
+
+
+def _validate_subscription_status(status: str) -> str:
+    if status not in SUBSCRIPTION_STATUSES:
+        raise AdminError(
+            "subscription_status_invalid",
+            f"Статус подписки: {'|'.join(SUBSCRIPTION_STATUSES)}",
+            422,
+        )
+    return status
+
+
+def _parse_period_date(value: str, field: str) -> date:
+    text = value if isinstance(value, str) else ""
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError as err:
+        raise AdminError(
+            "subscription_period_invalid", f"{field} должен быть YYYY-MM-DD", 422
+        ) from err
+    if parsed.isoformat() != text:
+        raise AdminError(
+            "subscription_period_invalid", f"{field} должен быть YYYY-MM-DD", 422
+        )
+    return parsed
+
+
+def create_plan(
+    db: Session,
+    *,
+    code: str,
+    name: str,
+    price_cents: int,
+    period: str,
+    max_projects: int | None,
+    max_people: int | None,
+    features: dict | None,
+    actor: str,
+) -> models.Plan:
+    code = _validate_code(code)
+    name = _validate_plan_name(name)
+    price_cents = _validate_price(price_cents)
+    period = _validate_period(period)
+    max_projects = _validate_limit(max_projects, "max_projects")
+    max_people = _validate_limit(max_people, "max_people")
+    features = _validate_features(features)
+    if db.scalar(select(models.Plan.plan_id).where(models.Plan.code == code)):
+        raise AdminError(
+            "plan_code_conflict", f"Тариф с кодом {code!r} уже существует", 409
+        )
+    plan = models.Plan(
+        plan_id=f"plan-{uuid.uuid4().hex[:16]}",
+        code=code,
+        name=name,
+        price_cents=price_cents,
+        period=period,
+        max_projects=max_projects,
+        max_people=max_people,
+        features_json=features,
+        status="active",
+        created_at=_now_iso(),
+        created_by=actor,
+    )
+    db.add(plan)
+    audit.add(
+        db,
+        actor=actor,
+        entity="plans",
+        entity_id=plan.plan_id,
+        action="admin.plan.created",
+        new_value=serialize_plan(plan),
+    )
+    try:
+        db.commit()
+    except IntegrityError as err:
+        db.rollback()
+        raise AdminError(
+            "plan_code_conflict", f"Тариф с кодом {code!r} уже существует", 409
+        ) from err
+    return plan
+
+
+def update_plan(
+    db: Session,
+    plan: models.Plan,
+    *,
+    name: str | None = None,
+    price_cents: int | None = None,
+    period: str | None = None,
+    max_projects: int | None = None,
+    max_people: int | None = None,
+    features: dict | None = None,
+    actor: str,
+) -> models.Plan:
+    changes = {}
+    if name is not None:
+        changes["name"] = _validate_plan_name(name)
+    if price_cents is not None:
+        changes["price_cents"] = _validate_price(price_cents)
+    if period is not None:
+        changes["period"] = _validate_period(period)
+    if max_projects is not None:
+        changes["max_projects"] = _validate_limit(max_projects, "max_projects")
+    if max_people is not None:
+        changes["max_people"] = _validate_limit(max_people, "max_people")
+    if features is not None:
+        changes["features_json"] = _validate_features(features)
+    if not changes:
+        return plan
+    old_value = serialize_plan(plan)
+    for field, value in changes.items():
+        setattr(plan, field, value)
+    plan.updated_at = _now_iso()
+    audit.add(
+        db,
+        actor=actor,
+        entity="plans",
+        entity_id=plan.plan_id,
+        action="admin.plan.updated",
+        old_value=old_value,
+        new_value=serialize_plan(plan),
+    )
+    db.commit()
+    return plan
+
+
+def archive_plan(
+    db: Session, plan: models.Plan, *, actor: str
+) -> models.Plan:
+    if plan.status == "archived":
+        raise AdminError("plan_archived", "Тариф уже в архиве", 409)
+    old_value = serialize_plan(plan)
+    plan.status = "archived"
+    plan.updated_at = _now_iso()
+    audit.add(
+        db,
+        actor=actor,
+        entity="plans",
+        entity_id=plan.plan_id,
+        action="admin.plan.archived",
+        old_value=old_value,
+        new_value=serialize_plan(plan),
+    )
+    db.commit()
+    return plan
+
+
+def list_plans(
+    db: Session, *, include_archived: bool = False
+) -> list[models.Plan]:
+    stmt = select(models.Plan).order_by(models.Plan.status, models.Plan.code)
+    if not include_archived:
+        stmt = stmt.where(models.Plan.status == "active")
+    return list(db.scalars(stmt).all())
+
+
+def create_tenant(
+    db: Session,
+    *,
+    tenant_id: str,
+    name: str,
+    status: str = "active",
+    actor: str,
+) -> models.Tenant:
+    tenant_id = _validate_tenant_id(tenant_id)
+    name = _validate_tenant_name(name)
+    status = _validate_tenant_status(status)
+    if db.get(models.Tenant, tenant_id) is not None:
+        raise AdminError(
+            "tenant_id_conflict", f"Компания {tenant_id!r} уже существует", 409
+        )
+    tenant = models.Tenant(tenant_id=tenant_id, name=name, status=status)
+    db.add(tenant)
+    audit.add(
+        db,
+        actor=actor,
+        entity="tenants",
+        entity_id=tenant_id,
+        action="admin.tenant.created",
+        tenant_id=tenant_id,
+        new_value={"tenant_id": tenant_id, "name": name, "status": status},
+    )
+    try:
+        db.commit()
+    except IntegrityError as err:
+        db.rollback()
+        raise AdminError(
+            "tenant_id_conflict", f"Компания {tenant_id!r} уже существует", 409
+        ) from err
+    return tenant
+
+
+def update_tenant(
+    db: Session,
+    tenant: models.Tenant,
+    *,
+    name: str | None = None,
+    status: str | None = None,
+    actor: str,
+) -> models.Tenant:
+    changes = {}
+    if name is not None:
+        changes["name"] = _validate_tenant_name(name)
+    if status is not None:
+        changes["status"] = _validate_tenant_status(status)
+    if not changes:
+        return tenant
+    old_value = {
+        "tenant_id": tenant.tenant_id,
+        "name": tenant.name,
+        "status": tenant.status,
+    }
+    for field, value in changes.items():
+        setattr(tenant, field, value)
+    audit.add(
+        db,
+        actor=actor,
+        entity="tenants",
+        entity_id=tenant.tenant_id,
+        action="admin.tenant.updated",
+        tenant_id=tenant.tenant_id,
+        old_value=old_value,
+        new_value={
+            "tenant_id": tenant.tenant_id,
+            "name": tenant.name,
+            "status": tenant.status,
+        },
+    )
+    db.commit()
+    return tenant
+
+
+def list_tenants(
+    db: Session, *, status: str | None = None, q: str = ""
+) -> list[models.Tenant]:
+    if status is not None:
+        status = _validate_tenant_status(status)
+    stmt = select(models.Tenant)
+    if status is not None:
+        stmt = stmt.where(models.Tenant.status == status)
+    stmt = stmt.order_by(models.Tenant.name, models.Tenant.tenant_id)
+    rows = list(db.scalars(stmt).all())
+    needle = (q or "").strip().casefold()
+    if needle:
+        rows = [
+            tenant
+            for tenant in rows
+            if needle in (tenant.name or "").casefold()
+            or needle in tenant.tenant_id.casefold()
+        ]
+    return rows
+
+
+def set_subscription(
+    db: Session,
+    *,
+    tenant_id: str,
+    plan_id: str,
+    period_start: str,
+    period_end: str,
+    seats: int,
+    actor: str,
+) -> models.Subscription:
+    tenant = db.get(models.Tenant, tenant_id)
+    if tenant is None:
+        raise AdminError("tenant_not_found", f"Компания {tenant_id!r} не найдена", 404)
+    plan = db.get(models.Plan, plan_id)
+    if plan is None:
+        raise AdminError("plan_not_found", f"Тариф {plan_id!r} не найден", 404)
+    if plan.status != "active":
+        raise AdminError("plan_archived", "Нельзя подписать на архивный тариф", 409)
+    start = _parse_period_date(period_start, "period_start")
+    end = _parse_period_date(period_end, "period_end")
+    if end < start:
+        raise AdminError(
+            "subscription_period_invalid",
+            "period_end не может быть раньше period_start",
+            422,
+        )
+    if not isinstance(seats, int) or isinstance(seats, bool) or seats < 1:
+        raise AdminError(
+            "subscription_seats_invalid", "Число мест должно быть не меньше 1", 422
+        )
+
+    now = _now_iso()
+    active = list(
+        db.scalars(
+            select(models.Subscription).where(
+                models.Subscription.tenant_id == tenant_id,
+                models.Subscription.status == "active",
+            )
+        ).all()
+    )
+    for previous in active:
+        previous.status = "cancelled"
+        previous.updated_at = now
+    subscription = models.Subscription(
+        subscription_id=f"sub-{uuid.uuid4().hex[:16]}",
+        tenant_id=tenant_id,
+        plan_id=plan.plan_id,
+        status="active",
+        period_start=start.isoformat(),
+        period_end=end.isoformat(),
+        seats=seats,
+        amount_cents=plan.price_cents,
+        created_at=now,
+        created_by=actor,
+    )
+    db.add(subscription)
+    tenant.plan_id = plan.plan_id
+    audit.add(
+        db,
+        actor=actor,
+        entity="subscriptions",
+        entity_id=subscription.subscription_id,
+        action="admin.subscription.saved",
+        tenant_id=tenant_id,
+        old_value={
+            "cancelled_subscription_ids": [
+                previous.subscription_id for previous in active
+            ]
+        },
+        new_value={
+            "subscription_id": subscription.subscription_id,
+            "tenant_id": tenant_id,
+            "plan_id": plan.plan_id,
+            "status": "active",
+            "period_start": start.isoformat(),
+            "period_end": end.isoformat(),
+            "seats": seats,
+            "amount_cents": plan.price_cents,
+        },
+    )
+    db.commit()
+    return subscription
+
+
+def cancel_subscription(
+    db: Session,
+    subscription: models.Subscription,
+    *,
+    actor: str,
+) -> models.Subscription:
+    if subscription.status != "active":
+        raise AdminError(
+            "subscription_status_invalid",
+            "Отменить можно только активную подписку",
+            409,
+        )
+    old_value = serialize_subscription(db, subscription)
+    subscription.status = "cancelled"
+    subscription.updated_at = _now_iso()
+    tenant = db.get(models.Tenant, subscription.tenant_id)
+    if tenant is not None and tenant.plan_id == subscription.plan_id:
+        tenant.plan_id = None
+    audit.add(
+        db,
+        actor=actor,
+        entity="subscriptions",
+        entity_id=subscription.subscription_id,
+        action="admin.subscription.cancelled",
+        tenant_id=subscription.tenant_id,
+        old_value=old_value,
+        new_value=serialize_subscription(db, subscription),
+    )
+    db.commit()
+    return subscription
+
+
+def list_subscriptions(
+    db: Session,
+    *,
+    tenant_id: str | None = None,
+    status: str | None = None,
+) -> list[models.Subscription]:
+    if status is not None:
+        status = _validate_subscription_status(status)
+    stmt = select(models.Subscription)
+    if tenant_id is not None:
+        stmt = stmt.where(models.Subscription.tenant_id == tenant_id)
+    if status is not None:
+        stmt = stmt.where(models.Subscription.status == status)
+    stmt = stmt.order_by(
+        models.Subscription.created_at.desc(),
+        models.Subscription.subscription_id.desc(),
+    )
+    return list(db.scalars(stmt).all())
+
+
+def serialize_plan(plan: models.Plan) -> dict:
+    return {
+        "plan_id": plan.plan_id,
+        "code": plan.code,
+        "name": plan.name,
+        "price_cents": plan.price_cents,
+        "period": plan.period,
+        "max_projects": plan.max_projects,
+        "max_people": plan.max_people,
+        "features": dict(plan.features_json or {}),
+        "status": plan.status,
+        "created_at": plan.created_at,
+        "updated_at": plan.updated_at,
+        "created_by": plan.created_by,
+    }
+
+
+def serialize_subscription(
+    db: Session, subscription: models.Subscription
+) -> dict:
+    tenant = db.get(models.Tenant, subscription.tenant_id)
+    plan = db.get(models.Plan, subscription.plan_id)
+    return {
+        "subscription_id": subscription.subscription_id,
+        "tenant_id": subscription.tenant_id,
+        "tenant_name": tenant.name if tenant is not None else subscription.tenant_id,
+        "plan_id": subscription.plan_id,
+        "plan_code": plan.code if plan is not None else None,
+        "plan_name": plan.name if plan is not None else None,
+        "status": subscription.status,
+        "period_start": subscription.period_start,
+        "period_end": subscription.period_end,
+        "seats": subscription.seats,
+        "amount_cents": subscription.amount_cents,
+        "created_at": subscription.created_at,
+        "updated_at": subscription.updated_at,
+        "created_by": subscription.created_by,
+    }
+
+
+def _active_subscription(
+    db: Session, tenant_id: str
+) -> models.Subscription | None:
+    return db.scalar(
+        select(models.Subscription)
+        .where(
+            models.Subscription.tenant_id == tenant_id,
+            models.Subscription.status == "active",
+        )
+        .order_by(
+            models.Subscription.period_end.desc(),
+            models.Subscription.created_at.desc(),
+            models.Subscription.subscription_id.desc(),
+        )
+        .limit(1)
+    )
+
+
+def _current_license(
+    db: Session, tenant_id: str
+) -> models.License | None:
+    return db.scalar(
+        select(models.License)
+        .where(models.License.tenant_id == tenant_id)
+        .order_by(
+            models.License.issued_at.desc(),
+            models.License.license_id.desc(),
+        )
+        .limit(1)
+    )
+
+
+def serialize_tenant(db: Session, tenant: models.Tenant) -> dict:
+    projects_count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(models.Project)
+            .where(models.Project.tenant_id == tenant.tenant_id)
+        )
+        or 0
+    )
+    participants_count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(models.Participant)
+            .where(models.Participant.tenant_id == tenant.tenant_id)
+        )
+        or 0
+    )
+    subscription = _active_subscription(db, tenant.tenant_id)
+    plan = db.get(models.Plan, tenant.plan_id) if tenant.plan_id else None
+    license = _current_license(db, tenant.tenant_id)
+    license_payload = None
+    if license is not None:
+        state = license_state(license)
+        license_payload = {
+            "license_id": license.license_id,
+            "edition": license.edition,
+            "status": license.status,
+            "state": state["state"],
+            "days_left": state["days_left"],
+            "expires_at": license.expires_at,
+            "grace_days": license.grace_days,
+        }
+    return {
+        "tenant_id": tenant.tenant_id,
+        "name": tenant.name,
+        "status": tenant.status,
+        "plan_id": tenant.plan_id,
+        "plan": serialize_plan(plan) if plan is not None else None,
+        "active_subscription": (
+            serialize_subscription(db, subscription)
+            if subscription is not None
+            else None
+        ),
+        "projects_count": projects_count,
+        "participants_count": participants_count,
+        "license": license_payload,
+    }
