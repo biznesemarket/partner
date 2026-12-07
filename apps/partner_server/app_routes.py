@@ -40,6 +40,7 @@ from . import (
     models,
     notify,
     people,
+    platform_admin,
     projects,
     service,
     web,
@@ -984,48 +985,48 @@ def _render_day(
 
 
 def _overview_for_superadmin(db: Session) -> dict:
-    tenants = db.scalar(select(func.count()).select_from(models.Tenant)) or 0
-    users = db.scalar(select(func.count()).select_from(models.User)) or 0
-    memberships = (
-        db.scalar(
-            select(func.count())
-            .select_from(models.TenantMembership)
-            .where(models.TenantMembership.status == "active")
-        )
-        or 0
-    )
-    invitations = (
-        db.scalar(
-            select(func.count())
-            .select_from(models.Invitation)
-            .where(models.Invitation.status == "pending")
-        )
-        or 0
+    data = platform_admin.overview(db)
+    mrr = f"{data['mrr_cents'] / 100:,.0f}".replace(",", " ") + " ₽"
+    overdue = (
+        f"{data['overdue_amount_cents'] / 100:,.0f}".replace(",", " ")
+        + " ₽"
     )
     return {
-        "subtitle": "Платформа: компании, пользователи, доступы и лицензии.",
+        "subtitle": "Платформа: компании, тарифы, оплаты и лицензии.",
         "stats": [
-            {"label": "Компании", "value": tenants, "hint": "в базе"},
-            {"label": "Пользователи", "value": users, "hint": "аккаунты кабинетов"},
             {
-                "label": "Активные членства",
-                "value": memberships,
-                "hint": "роли в компаниях",
+                "label": "Компании",
+                "value": f"{data['tenants_active']} / {data['tenants_total']}",
+                "hint": "активные / всего",
+            },
+            {"label": "MRR", "value": mrr, "hint": "месячные подписки"},
+            {
+                "label": "Пользователи",
+                "value": data["users"],
+                "hint": "аккаунты кабинетов",
             },
             {
-                "label": "Приглашения",
-                "value": invitations,
-                "hint": "ожидают принятия",
+                "label": "Просрочено",
+                "value": overdue,
+                "hint": f"{data['overdue_invoices']} счетов",
+            },
+            {
+                "label": "Лицензии",
+                "value": data["licenses_expiring_30d"],
+                "hint": (
+                    f"истекают в 30 дней; "
+                    f"{data['licenses_expired']} истекли"
+                ),
             },
         ],
-        "empty_title": "Кабинет платформы готов",
+        "empty_title": "Кабинет платформы",
         "empty_text": (
-            "Разделы компаний, тарифов, платежей и лицензий появятся "
-            "в следующих фазах. Сейчас доступны вход и переключение компании."
+            "Разделы компаний, тарифов, платежей и лицензий доступны "
+            "в навигации. Начните с создания компании и тарифа."
         ),
         "empty_href": "/app/companies",
         "empty_label": "Компании",
-        "show_empty": True,
+        "show_empty": data["tenants_total"] == 0,
     }
 
 
