@@ -1293,6 +1293,190 @@ def current_license(
     )
 
 
+def overview(db: Session, today: date | None = None) -> dict:
+    """Платформенные счётчики: компании, MRR, просрочки и лицензии."""
+    today = today or date.today()
+    tenants_total = int(
+        db.scalar(select(func.count()).select_from(models.Tenant)) or 0
+    )
+    tenants_active = int(
+        db.scalar(
+            select(func.count())
+            .select_from(models.Tenant)
+            .where(models.Tenant.status == "active")
+        )
+        or 0
+    )
+    users = int(db.scalar(select(func.count()).select_from(models.User)) or 0)
+    active_subscriptions = list(
+        db.scalars(
+            select(models.Subscription).where(
+                models.Subscription.status == "active"
+            )
+        ).all()
+    )
+    plans = {
+        plan.plan_id: plan
+        for plan in db.scalars(
+            select(models.Plan).where(
+                models.Plan.plan_id.in_(
+                    {sub.plan_id for sub in active_subscriptions}
+                )
+            )
+        ).all()
+    }
+    mrr_cents = sum(
+        sub.amount_cents
+        for sub in active_subscriptions
+        if plans.get(sub.plan_id) is not None
+        and plans[sub.plan_id].period == "month"
+    )
+    issued = list(
+        db.scalars(
+            select(models.Invoice).where(models.Invoice.status == "issued")
+        ).all()
+    )
+    overdue = [
+        invoice for invoice in issued if invoice_display_status(invoice, today) == "overdue"
+    ]
+    licenses = list(db.scalars(select(models.License)).all())
+    states = [license_state(license, today) for license in licenses]
+    expiring_30d = sum(
+        1
+        for license, state in zip(licenses, states)
+        if license.status == "active"
+        and state["days_left"] is not None
+        and 0 <= state["days_left"] <= 30
+    )
+    return {
+        "tenants_total": tenants_total,
+        "tenants_active": tenants_active,
+        "users": users,
+        "active_subscriptions": len(active_subscriptions),
+        "mrr_cents": mrr_cents,
+        "overdue_invoices": len(overdue),
+        "overdue_amount_cents": sum(i.amount_cents for i in overdue),
+        "licenses_total": len(licenses),
+        "licenses_expiring_30d": expiring_30d,
+        "licenses_expired": sum(1 for s in states if s["state"] == "expired"),
+        "licenses_revoked": sum(1 for s in states if s["state"] == "revoked"),
+    }
+
+
+def usage_summary(db: Session, *, month: str | None = None) -> list[dict]:
+    """Использование по компаниям: проекты, люди, команда, дни, доступы."""
+    if month is not None:
+        _parse_period_date(f"{month}-01", "month")
+    rows: list[dict] = []
+    for tenant in list_tenants(db):
+        projects = int(
+            db.scalar(
+                select(func.count())
+                .select_from(models.Project)
+                .where(models.Project.tenant_id == tenant.tenant_id)
+            )
+            or 0
+        )
+        participants = int(
+            db.scalar(
+                select(func.count())
+                .select_from(models.Participant)
+                .where(models.Participant.tenant_id == tenant.tenant_id)
+            )
+            or 0
+        )
+        members = int(
+            db.scalar(
+                select(func.count())
+                .select_from(models.ProjectMember)
+                .join(
+                    models.Project,
+                    models.Project.project_id == models.ProjectMember.project_id,
+                )
+                .where(
+                    models.Project.tenant_id == tenant.tenant_id,
+                    models.ProjectMember.removed_at.is_(None),
+                )
+            )
+            or 0
+        )
+        day_stmt = (
+            select(func.count())
+            .select_from(models.DayRecord)
+            .join(
+                models.Project,
+                models.Project.project_id == models.DayRecord.project_id,
+            )
+            .where(models.Project.tenant_id == tenant.tenant_id)
+        )
+        if month is not None:
+            day_stmt = day_stmt.where(models.DayRecord.date.like(f"{month}%"))
+        closed_days = int(db.scalar(day_stmt) or 0)
+        users = int(
+            db.scalar(
+                select(func.count(func.distinct(models.TenantMembership.user_id)))
+                .select_from(models.TenantMembership)
+                .where(
+                    models.TenantMembership.tenant_id == tenant.tenant_id,
+                    models.TenantMembership.status == "active",
+                )
+            )
+            or 0
+        )
+        rows.append(
+            {
+                "tenant_id": tenant.tenant_id,
+                "tenant_name": tenant.name,
+                "status": tenant.status,
+                "projects": projects,
+                "participants": participants,
+                "members": members,
+                "closed_days": closed_days,
+                "users": users,
+            }
+        )
+    return rows
+
+
+def list_audit(
+    db: Session,
+    *,
+    entity: str | None = None,
+    action: str | None = None,
+    tenant_id: str | None = None,
+    limit: int = 100,
+) -> list[models.AuditLog]:
+    if not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise AdminError("audit_limit_invalid", "limit: 1..500", 422)
+    stmt = select(models.AuditLog)
+    if entity:
+        stmt = stmt.where(models.AuditLog.entity == entity)
+    if action:
+        stmt = stmt.where(models.AuditLog.action == action)
+    if tenant_id:
+        stmt = stmt.where(models.AuditLog.tenant_id == tenant_id)
+    stmt = stmt.order_by(
+        models.AuditLog.ts.desc(), models.AuditLog.audit_id.desc()
+    ).limit(limit)
+    return list(db.scalars(stmt).all())
+
+
+def serialize_audit(entry: models.AuditLog) -> dict:
+    return {
+        "audit_id": entry.audit_id,
+        "ts": entry.ts,
+        "actor": entry.actor,
+        "tenant_id": entry.tenant_id,
+        "project_id": entry.project_id,
+        "entity": entry.entity,
+        "entity_id": entry.entity_id,
+        "action": entry.action,
+        "old_value": entry.old_value,
+        "new_value": entry.new_value,
+        "meta": entry.meta,
+    }
+
+
 def serialize_tenant(db: Session, tenant: models.Tenant) -> dict:
     projects_count = int(
         db.scalar(

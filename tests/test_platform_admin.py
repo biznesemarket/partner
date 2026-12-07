@@ -1315,3 +1315,165 @@ def test_license_secret_missing(factory):
             assert platform_admin.list_licenses(s) == []
     finally:
         object.__setattr__(settings, "license_secret", old)
+
+# ---------- Task 5: обзор, использование, аудит ----------
+
+
+def _day(day_id: str, *, project_id: str = "partner", date_iso: str = "2026-11-12"):
+    return models.DayRecord(
+        day_id=day_id,
+        participant_id="dev1",
+        project_id=project_id,
+        date=date_iso,
+        tz="Europe/Moscow",
+        paid_seconds=3600,
+        amount_cents=100_000,
+        cash_cents=30_000,
+        equity_cents=70_000,
+        rate_cents=50_000,
+        valuation_rub=10_000_000,
+        share="0.001",
+        share_bp="10",
+        vmax_rub=10_000_000,
+        pending_share="0",
+        cap_unmet="0",
+        rate_version=1,
+        valuation_version=1,
+        policy_version=1,
+        sha256_input="0" * 64,
+        closed=1,
+    )
+
+
+def _user(user_id: str, email: str) -> models.User:
+    return models.User(
+        user_id=user_id,
+        email=email,
+        password_hash="x",
+        name=user_id,
+        status="active",
+        created_at="2026-12-07T00:00:00+00:00",
+    )
+
+
+def test_overview_counts_mrr_overdue_and_licenses(factory):
+    today = date(2026, 12, 15)
+    with factory() as s:
+        _subscribed_tenant(s)
+        s.add(models.Tenant(tenant_id="acme", name="Acme", status="active"))
+        s.add(
+            models.Invoice(
+                invoice_id="inv-overdue",
+                tenant_id="fonii",
+                number="INV-202612-OVER",
+                amount_cents=1_000_000,
+                status="issued",
+                issued_at="2026-12-01",
+                due_at="2026-12-10",
+                created_at="2026-12-01T00:00:00+00:00",
+                created_by="user:u1",
+            )
+        )
+        s.add(
+            models.Invoice(
+                invoice_id="inv-paid",
+                tenant_id="fonii",
+                number="INV-202612-PAID",
+                amount_cents=2_000_000,
+                status="paid",
+                issued_at="2026-12-01",
+                due_at="2026-12-10",
+                paid_at="2026-12-05T00:00:00+00:00",
+                created_at="2026-12-01T00:00:00+00:00",
+                created_by="user:u1",
+            )
+        )
+        s.add(models.License(
+            license_id="lic-expiring", tenant_id="fonii", edition="pro",
+            key_fingerprint="1" * 64, secret_fingerprint="a" * 64,
+            issued_at="2026-01-01T00:00:00+00:00", expires_at="2026-12-25",
+            grace_days=14, status="active", created_by="user:u1",
+        ))
+        s.add(models.License(
+            license_id="lic-expired", tenant_id="acme", edition="basic",
+            key_fingerprint="2" * 64, secret_fingerprint="b" * 64,
+            issued_at="2025-01-01T00:00:00+00:00", expires_at="2026-11-01",
+            grace_days=14, status="active", created_by="user:u1",
+        ))
+        s.add(models.License(
+            license_id="lic-revoked", tenant_id="acme", edition="basic",
+            key_fingerprint="3" * 64, secret_fingerprint="c" * 64,
+            issued_at="2026-01-01T00:00:00+00:00", expires_at="2027-01-01",
+            grace_days=14, status="revoked", created_by="user:u1",
+        ))
+        s.commit()
+
+        data = platform_admin.overview(s, today=today)
+        assert data["tenants_total"] == 2
+        assert data["tenants_active"] == 2
+        assert data["active_subscriptions"] == 1
+        assert data["mrr_cents"] == 3_000_000
+        assert data["overdue_invoices"] == 1
+        assert data["overdue_amount_cents"] == 1_000_000
+        assert data["licenses_total"] == 3
+        assert data["licenses_expiring_30d"] == 1
+        assert data["licenses_expired"] == 1
+        assert data["licenses_revoked"] == 1
+
+
+def test_usage_summary_counts_tenant_objects(factory):
+    with factory() as s:
+        s.add(models.Tenant(tenant_id="acme", name="Acme", status="active"))
+        s.add(models.Project(project_id="acme-proj", tenant_id="acme", name="Acme Proj"))
+        s.add(models.Participant(participant_id="acme-dev", tenant_id="acme", display_name="Acme Dev"))
+        s.add(models.ProjectMember(
+            member_id="pm-acme", project_id="acme-proj", participant_id="acme-dev",
+            role="developer", created_at="2026-12-07T00:00:00+00:00",
+        ))
+        s.add(_day("d-nov", date_iso="2026-11-12"))
+        s.add(_day("d-dec", date_iso="2026-12-01"))
+        s.add(_user("usr-1", "u1@example.com"))
+        s.add(models.TenantMembership(
+            membership_id="mem-1", user_id="usr-1", tenant_id="fonii",
+            role="director", status="active",
+            created_at="2026-12-07T00:00:00+00:00",
+        ))
+        s.commit()
+
+        rows = {row["tenant_id"]: row for row in platform_admin.usage_summary(s)}
+        assert rows["fonii"]["projects"] == 1
+        assert rows["fonii"]["participants"] == 1
+        assert rows["fonii"]["closed_days"] == 2
+        assert rows["fonii"]["users"] == 1
+        assert rows["acme"]["projects"] == 1
+        assert rows["acme"]["participants"] == 1
+        assert rows["acme"]["members"] == 1
+        assert rows["acme"]["closed_days"] == 0
+
+        november = {row["tenant_id"]: row for row in platform_admin.usage_summary(s, month="2026-11")}
+        assert november["fonii"]["closed_days"] == 1
+
+
+def test_audit_filters_order_and_limit(factory):
+    with factory() as s:
+        for i, (entity, action, tenant) in enumerate([
+            ("licenses", "admin.license.issued", "fonii"),
+            ("invoices", "admin.invoice.paid", "acme"),
+            ("licenses", "admin.license.revoked", "acme"),
+        ]):
+            s.add(models.AuditLog(
+                audit_id=f"aud-{i}", tenant_id=tenant, ts=f"2026-12-0{i + 1}T00:00:00+00:00",
+                actor="user:u1", entity=entity, entity_id=f"e-{i}",
+                action=action, meta={"i": i},
+            ))
+        s.commit()
+        assert [e.audit_id for e in platform_admin.list_audit(s)] == ["aud-2", "aud-1", "aud-0"]
+        assert [e.audit_id for e in platform_admin.list_audit(s, entity="licenses")] == ["aud-2", "aud-0"]
+        assert [e.audit_id for e in platform_admin.list_audit(s, action="admin.invoice.paid")] == ["aud-1"]
+        assert [e.audit_id for e in platform_admin.list_audit(s, tenant_id="acme")] == ["aud-2", "aud-1"]
+        assert len(platform_admin.list_audit(s, limit=2)) == 2
+        payload = platform_admin.serialize_audit(platform_admin.list_audit(s, limit=1)[0])
+        assert payload["audit_id"] == "aud-2" and payload["meta"] == {"i": 2}
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.list_audit(s, limit=0)
+        assert err.value.code == "audit_limit_invalid"
