@@ -25,6 +25,7 @@ SUBSCRIPTION_STATUSES = ("active", "past_due", "cancelled")
 INVOICE_STATUSES = ("issued", "paid", "void")
 PAYMENT_STATUSES = ("recorded", "refunded")
 LICENSE_STATUSES = ("active", "revoked")
+LICENSE_STATES = ("active", "grace", "expired", "revoked")
 LICENSE_EDITIONS = ("basic", "pro", "pilot")
 
 
@@ -897,6 +898,15 @@ def _sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _is_license_key_conflict(err: IntegrityError) -> bool:
+    """True только для нарушения уникальности fingerprint ключа лицензии."""
+    text = str(getattr(err, "orig", err)).casefold()
+    return (
+        "uq_licenses_key_fingerprint" in text
+        or "licenses.key_fingerprint" in text
+    )
+
+
 def _validate_license_edition(edition: str) -> str:
     if edition not in LICENSE_EDITIONS:
         raise AdminError(
@@ -988,8 +998,12 @@ def issue_license(
         db.commit()
     except IntegrityError as err:
         db.rollback()
+        if _is_license_key_conflict(err):
+            raise AdminError(
+                "license_key_conflict", "Такая лицензия уже выдана", 409
+            ) from err
         raise AdminError(
-            "license_key_conflict", "Такая лицензия уже выдана", 409
+            "license_save_failed", "Не удалось сохранить лицензию", 409
         ) from err
     return license, key, secret
 
@@ -1001,13 +1015,24 @@ def renew_license(
     expires_at: str,
     actor: str,
 ) -> tuple[models.License, str, str]:
-    if license.status == "revoked":
+    latest = current_license(db, license.tenant_id)
+    if latest is None or latest.license_id != license.license_id:
+        raise AdminError(
+            "license_not_current",
+            "Продлить можно только актуальную лицензию",
+            409,
+        )
+    if latest.status == "revoked":
         raise AdminError(
             "license_revoked", "Нельзя продлить отозванную лицензию", 409
         )
     expires = _parse_license_expiry(expires_at)
-    current_expires = date.fromisoformat(str(license.expires_at))
-    if expires <= current_expires:
+    if expires < date.today():
+        raise AdminError(
+            "license_expires_at_past", "Срок лицензии не может быть в прошлом", 422
+        )
+    latest_expires = date.fromisoformat(str(latest.expires_at))
+    if expires <= latest_expires:
         raise AdminError(
             "license_expires_not_extended",
             "Новый срок должен быть позже текущего",
@@ -1015,18 +1040,18 @@ def renew_license(
         )
     secret = _license_secret()
     key = licensing.issue_key(
-        secret, license.tenant_id, license.edition, expires.isoformat()
+        secret, latest.tenant_id, latest.edition, expires.isoformat()
     )
-    old_value = serialize_license(db, license)
+    old_value = serialize_license(db, latest)
     renewed = models.License(
         license_id=f"lic-{uuid.uuid4().hex[:16]}",
-        tenant_id=license.tenant_id,
-        edition=license.edition,
+        tenant_id=latest.tenant_id,
+        edition=latest.edition,
         key_fingerprint=_sha256(key),
         secret_fingerprint=_sha256(secret),
         issued_at=_license_now(),
         expires_at=expires.isoformat(),
-        grace_days=license.grace_days,
+        grace_days=latest.grace_days,
         status="active",
         created_by=actor,
     )
@@ -1046,8 +1071,12 @@ def renew_license(
         db.commit()
     except IntegrityError as err:
         db.rollback()
+        if _is_license_key_conflict(err):
+            raise AdminError(
+                "license_key_conflict", "Такая лицензия уже выдана", 409
+            ) from err
         raise AdminError(
-            "license_key_conflict", "Такая лицензия уже выдана", 409
+            "license_save_failed", "Не удалось сохранить лицензию", 409
         ) from err
     return renewed, key, secret
 
@@ -1059,26 +1088,32 @@ def revoke_license(
     reason: str,
     actor: str,
 ) -> models.License:
-    reason = _validate_license_revoke_reason(reason)
     if license.status != "active":
         raise AdminError(
             "license_not_revocable", "Отозвать можно только активную лицензию", 409
         )
+    reason = _validate_license_revoke_reason(reason)
     old_value = serialize_license(db, license)
-    license.status = "revoked"
-    license.revoked_at = _license_now()
-    license.revoke_reason = reason
-    audit.add(
-        db,
-        actor=actor,
-        entity="licenses",
-        entity_id=license.license_id,
-        action="admin.license.revoked",
-        tenant_id=license.tenant_id,
-        old_value=old_value,
-        new_value=serialize_license(db, license),
-    )
-    db.commit()
+    try:
+        license.status = "revoked"
+        license.revoked_at = _license_now()
+        license.revoke_reason = reason
+        audit.add(
+            db,
+            actor=actor,
+            entity="licenses",
+            entity_id=license.license_id,
+            action="admin.license.revoked",
+            tenant_id=license.tenant_id,
+            old_value=old_value,
+            new_value=serialize_license(db, license),
+        )
+        db.commit()
+    except IntegrityError as err:
+        db.rollback()
+        raise AdminError(
+            "license_revoke_conflict", "Не удалось отозвать лицензию", 409
+        ) from err
     return license
 
 
@@ -1088,6 +1123,12 @@ def list_licenses(
     tenant_id: str | None = None,
     state: str | None = None,
 ) -> list[models.License]:
+    if state is not None and state not in LICENSE_STATES:
+        raise AdminError(
+            "license_state_invalid",
+            f"Состояние лицензии: {'|'.join(LICENSE_STATES)}",
+            422,
+        )
     stmt = select(models.License)
     if tenant_id is not None:
         stmt = stmt.where(models.License.tenant_id == tenant_id)
