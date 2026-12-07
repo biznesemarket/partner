@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -15,7 +16,8 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import audit, models
+from . import audit, licensing, models
+from .config import settings
 
 PLAN_STATUSES = ("active", "archived")
 PLAN_PERIODS = ("month", "once")
@@ -877,6 +879,231 @@ def list_payments(
     return list(db.scalars(stmt).all())
 
 
+def _license_now() -> str:
+    """Метка времени выдачи: микросекунды, чтобы порядок выпусков был строгим."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _license_secret() -> str:
+    secret = (settings.license_secret or "").strip()
+    if not secret:
+        raise AdminError(
+            "license_secret_missing", "PARTNER_LICENSE_SECRET не задан", 409
+        )
+    return secret
+
+
+def _sha256(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _validate_license_edition(edition: str) -> str:
+    if edition not in LICENSE_EDITIONS:
+        raise AdminError(
+            "license_edition_invalid",
+            f"Редакция лицензии: {'|'.join(LICENSE_EDITIONS)}",
+            422,
+        )
+    return edition
+
+
+def _parse_license_expiry(value: str) -> date:
+    text = value if isinstance(value, str) else ""
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError as err:
+        raise AdminError(
+            "license_expires_at_invalid",
+            "expires_at должен быть YYYY-MM-DD",
+            422,
+        ) from err
+    if parsed.isoformat() != text:
+        raise AdminError(
+            "license_expires_at_invalid",
+            "expires_at должен быть YYYY-MM-DD",
+            422,
+        )
+    return parsed
+
+
+def _validate_license_revoke_reason(reason: str) -> str:
+    if not isinstance(reason, str):
+        raise AdminError(
+            "license_revoke_reason_invalid",
+            "Причина отзыва — строка 5–1000 символов",
+            422,
+        )
+    text = reason.strip()
+    if not 5 <= len(text) <= 1000:
+        raise AdminError(
+            "license_revoke_reason_invalid",
+            "Причина отзыва — строка 5–1000 символов",
+            422,
+        )
+    return text
+
+
+def issue_license(
+    db: Session,
+    *,
+    tenant_id: str,
+    edition: str,
+    expires_at: str,
+    actor: str,
+) -> tuple[models.License, str, str]:
+    if db.get(models.Tenant, tenant_id) is None:
+        raise AdminError("tenant_not_found", f"Компания {tenant_id!r} не найдена", 404)
+    edition = _validate_license_edition(edition)
+    expires = _parse_license_expiry(expires_at)
+    if expires < date.today():
+        raise AdminError(
+            "license_expires_at_past", "Срок лицензии не может быть в прошлом", 422
+        )
+    secret = _license_secret()
+    key = licensing.issue_key(secret, tenant_id, edition, expires.isoformat())
+    license = models.License(
+        license_id=f"lic-{uuid.uuid4().hex[:16]}",
+        tenant_id=tenant_id,
+        edition=edition,
+        key_fingerprint=_sha256(key),
+        secret_fingerprint=_sha256(secret),
+        issued_at=_license_now(),
+        expires_at=expires.isoformat(),
+        grace_days=settings.license_grace_days,
+        status="active",
+        created_by=actor,
+    )
+    new_value = serialize_license(db, license)
+    db.add(license)
+    audit.add(
+        db,
+        actor=actor,
+        entity="licenses",
+        entity_id=license.license_id,
+        action="admin.license.issued",
+        tenant_id=tenant_id,
+        new_value=new_value,
+    )
+    try:
+        db.commit()
+    except IntegrityError as err:
+        db.rollback()
+        raise AdminError(
+            "license_key_conflict", "Такая лицензия уже выдана", 409
+        ) from err
+    return license, key, secret
+
+
+def renew_license(
+    db: Session,
+    license: models.License,
+    *,
+    expires_at: str,
+    actor: str,
+) -> tuple[models.License, str, str]:
+    if license.status == "revoked":
+        raise AdminError(
+            "license_revoked", "Нельзя продлить отозванную лицензию", 409
+        )
+    expires = _parse_license_expiry(expires_at)
+    current_expires = date.fromisoformat(str(license.expires_at))
+    if expires <= current_expires:
+        raise AdminError(
+            "license_expires_not_extended",
+            "Новый срок должен быть позже текущего",
+            422,
+        )
+    secret = _license_secret()
+    key = licensing.issue_key(
+        secret, license.tenant_id, license.edition, expires.isoformat()
+    )
+    old_value = serialize_license(db, license)
+    renewed = models.License(
+        license_id=f"lic-{uuid.uuid4().hex[:16]}",
+        tenant_id=license.tenant_id,
+        edition=license.edition,
+        key_fingerprint=_sha256(key),
+        secret_fingerprint=_sha256(secret),
+        issued_at=_license_now(),
+        expires_at=expires.isoformat(),
+        grace_days=license.grace_days,
+        status="active",
+        created_by=actor,
+    )
+    new_value = serialize_license(db, renewed)
+    db.add(renewed)
+    audit.add(
+        db,
+        actor=actor,
+        entity="licenses",
+        entity_id=renewed.license_id,
+        action="admin.license.renewed",
+        tenant_id=renewed.tenant_id,
+        old_value=old_value,
+        new_value=new_value,
+    )
+    try:
+        db.commit()
+    except IntegrityError as err:
+        db.rollback()
+        raise AdminError(
+            "license_key_conflict", "Такая лицензия уже выдана", 409
+        ) from err
+    return renewed, key, secret
+
+
+def revoke_license(
+    db: Session,
+    license: models.License,
+    *,
+    reason: str,
+    actor: str,
+) -> models.License:
+    reason = _validate_license_revoke_reason(reason)
+    if license.status != "active":
+        raise AdminError(
+            "license_not_revocable", "Отозвать можно только активную лицензию", 409
+        )
+    old_value = serialize_license(db, license)
+    license.status = "revoked"
+    license.revoked_at = _license_now()
+    license.revoke_reason = reason
+    audit.add(
+        db,
+        actor=actor,
+        entity="licenses",
+        entity_id=license.license_id,
+        action="admin.license.revoked",
+        tenant_id=license.tenant_id,
+        old_value=old_value,
+        new_value=serialize_license(db, license),
+    )
+    db.commit()
+    return license
+
+
+def list_licenses(
+    db: Session,
+    *,
+    tenant_id: str | None = None,
+    state: str | None = None,
+) -> list[models.License]:
+    stmt = select(models.License)
+    if tenant_id is not None:
+        stmt = stmt.where(models.License.tenant_id == tenant_id)
+    stmt = stmt.order_by(
+        models.License.issued_at.desc(),
+        models.License.license_id.desc(),
+    )
+    rows = list(db.scalars(stmt).all())
+    if state is not None:
+        today = date.today()
+        rows = [
+            row for row in rows if license_state(row, today)["state"] == state
+        ]
+    return rows
+
+
 def serialize_invoice(db: Session, invoice: models.Invoice) -> dict:
     tenant = db.get(models.Tenant, invoice.tenant_id)
     subscription = (
@@ -928,6 +1155,28 @@ def serialize_payment(db: Session, payment: models.Payment) -> dict:
         "comment": payment.comment,
         "created_at": payment.created_at,
         "created_by": payment.created_by,
+    }
+
+
+def serialize_license(db: Session, license: models.License) -> dict:
+    tenant = db.get(models.Tenant, license.tenant_id)
+    state = license_state(license)
+    return {
+        "license_id": license.license_id,
+        "tenant_id": license.tenant_id,
+        "tenant_name": (
+            tenant.name if tenant is not None else license.tenant_id
+        ),
+        "edition": license.edition,
+        "status": license.status,
+        "state": state["state"],
+        "days_left": state["days_left"],
+        "issued_at": license.issued_at,
+        "expires_at": license.expires_at,
+        "grace_days": license.grace_days,
+        "fingerprint": f"{license.key_fingerprint[:12]}…",
+        "revoked_at": license.revoked_at,
+        "revoke_reason": license.revoke_reason,
     }
 
 
@@ -989,7 +1238,7 @@ def _active_subscription(
     )
 
 
-def _current_license(
+def current_license(
     db: Session, tenant_id: str
 ) -> models.License | None:
     return db.scalar(
@@ -1022,7 +1271,7 @@ def serialize_tenant(db: Session, tenant: models.Tenant) -> dict:
     )
     subscription = _active_subscription(db, tenant.tenant_id)
     plan = db.get(models.Plan, tenant.plan_id) if tenant.plan_id else None
-    license = _current_license(db, tenant.tenant_id)
+    license = current_license(db, tenant.tenant_id)
     license_payload = None
     if license is not None:
         state = license_state(license)

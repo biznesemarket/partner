@@ -1,12 +1,15 @@
-"""Фаза 6, задачи 1–3: платформенная админка, счета и платежи.
+"""Фаза 6, задачи 1–4: платформенная админка, счета, платежи и лицензии.
 
 Проверяем модели plans/subscriptions/invoices/payments/licenses, колонки
 tenant.status/plan_id, вычисляемые состояния счёта/лицензии, CRUD тарифов
-и компаний, замену подписки с синхронизацией tenant.plan_id, а также
-выставление, оплату и аннулирование счетов платформы.
+и компаний, замену подписки с синхронизацией tenant.plan_id, выставление,
+оплату и аннулирование счетов, а также выпуск, продление и отзыв лицензий
+без хранения ключа и секрета в открытом виде.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import date, timedelta
 
@@ -14,7 +17,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from partner_server import models, platform_admin
+from partner_server import licensing, models, platform_admin
+from partner_server.config import Settings
 
 
 def _plan(**overrides) -> models.Plan:
@@ -880,3 +884,275 @@ def test_mark_paid_maps_unique_conflict_to_admin_error(factory):
         assert err.value.status == 409
         assert s.get(models.Invoice, invoice.invoice_id).status == "issued"
         assert len(platform_admin.list_payments(s)) == 1
+
+
+@pytest.fixture()
+def license_secret():
+    """Подменить settings.license_secret на 64-hex и восстановить после теста."""
+    from partner_server.config import settings
+
+    old = settings.license_secret
+    secret = "ab" * 32
+    object.__setattr__(settings, "license_secret", secret)
+    try:
+        yield secret
+    finally:
+        object.__setattr__(settings, "license_secret", old)
+
+
+def _audit_entries(s, entity: str):
+    return s.scalars(
+        select(models.AuditLog).where(models.AuditLog.entity == entity)
+    ).all()
+
+
+def test_issue_license_returns_key_once_and_stores_fingerprints(
+    factory, license_secret
+):
+    with factory() as s:
+        expires_at = (date.today() + timedelta(days=365)).isoformat()
+        license, key, secret = platform_admin.issue_license(
+            s,
+            tenant_id="fonii",
+            edition="pro",
+            expires_at=expires_at,
+            actor="user:u1",
+        )
+
+        assert key.startswith("PARTNER.fonii.pro.")
+        assert re.fullmatch(r"[0-9a-f]{64}", secret)
+        assert secret == license_secret
+        assert license.status == "active"
+        assert license.tenant_id == "fonii"
+        assert license.edition == "pro"
+        assert license.expires_at == expires_at
+        assert license.grace_days == 14
+        assert license.created_by == "user:u1"
+        assert license.key_fingerprint == hashlib.sha256(key.encode()).hexdigest()
+        assert (
+            license.secret_fingerprint
+            == hashlib.sha256(secret.encode()).hexdigest()
+        )
+        assert key not in (license.key_fingerprint, license.secret_fingerprint)
+        assert secret not in (license.key_fingerprint, license.secret_fingerprint)
+        assert not {"key", "secret"} & set(
+            models.License.__table__.columns.keys()
+        )
+
+        stored = s.get(models.License, license.license_id)
+        assert stored.key_fingerprint == license.key_fingerprint
+        assert stored.secret_fingerprint == license.secret_fingerprint
+
+        state = licensing.current_state(
+            Settings(license_key=key, license_secret=secret)
+        )
+        assert (state.state, state.tenant_id, state.edition) == (
+            "active",
+            "fonii",
+            "pro",
+        )
+
+        data = platform_admin.serialize_license(s, stored)
+        assert "key" not in data and "secret" not in data
+        assert data["license_id"] == stored.license_id
+        assert data["tenant_id"] == "fonii"
+        assert data["edition"] == "pro"
+        assert data["status"] == "active"
+        assert data["state"] == "active"
+        assert isinstance(data["days_left"], int)
+        assert data["issued_at"] == stored.issued_at
+        assert data["expires_at"] == expires_at
+        assert data["grace_days"] == 14
+        assert data["fingerprint"] == stored.key_fingerprint[:12] + "…"
+        assert data["revoked_at"] is None
+        assert data["revoke_reason"] is None
+        assert key not in json.dumps(data)
+        assert secret not in json.dumps(data)
+
+        issued = [
+            entry
+            for entry in _audit_entries(s, "licenses")
+            if entry.action == "admin.license.issued"
+        ]
+        assert len(issued) == 1
+        assert issued[0].tenant_id == "fonii"
+        assert key not in json.dumps(issued[0].new_value)
+        assert secret not in json.dumps(issued[0].new_value)
+        assert stored.key_fingerprint[:12] in json.dumps(issued[0].new_value)
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.issue_license(
+                s,
+                tenant_id="unknown",
+                edition="pro",
+                expires_at=expires_at,
+                actor="user:u1",
+            )
+        assert err.value.code == "tenant_not_found"
+        assert err.value.status == 404
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.issue_license(
+                s,
+                tenant_id="fonii",
+                edition="enterprise",
+                expires_at=expires_at,
+                actor="user:u1",
+            )
+        assert err.value.code == "license_edition_invalid"
+        assert err.value.status == 422
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.issue_license(
+                s,
+                tenant_id="fonii",
+                edition="pro",
+                expires_at=(date.today() - timedelta(days=1)).isoformat(),
+                actor="user:u1",
+            )
+        assert err.value.code == "license_expires_at_past"
+        assert err.value.status == 422
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.issue_license(
+                s,
+                tenant_id="fonii",
+                edition="pro",
+                expires_at=expires_at,
+                actor="user:u1",
+            )
+        assert err.value.code == "license_key_conflict"
+        assert err.value.status == 409
+        assert len(platform_admin.list_licenses(s, tenant_id="fonii")) == 1
+
+
+def test_renew_and_revoke(factory, license_secret):
+    with factory() as s:
+        first_expires = (date.today() + timedelta(days=100)).isoformat()
+        first, first_key, first_secret = platform_admin.issue_license(
+            s,
+            tenant_id="fonii",
+            edition="pro",
+            expires_at=first_expires,
+            actor="user:u1",
+        )
+
+        renewed_expires = (date.today() + timedelta(days=365)).isoformat()
+        renewed, renewed_key, renewed_secret = platform_admin.renew_license(
+            s, first, expires_at=renewed_expires, actor="user:u1"
+        )
+        assert renewed.license_id != first.license_id
+        assert renewed_key != first_key
+        assert renewed_secret == first_secret == license_secret
+        assert renewed.tenant_id == first.tenant_id
+        assert renewed.edition == first.edition
+        assert renewed.expires_at == renewed_expires
+        assert renewed.grace_days == first.grace_days
+        assert renewed.status == "active"
+        assert s.get(models.License, first.license_id) is not None
+        assert s.get(models.License, first.license_id).status == "active"
+
+        current = platform_admin.current_license(s, "fonii")
+        assert current.license_id == renewed.license_id
+        rows = platform_admin.list_licenses(s, tenant_id="fonii")
+        assert [row.license_id for row in rows] == [
+            renewed.license_id,
+            first.license_id,
+        ]
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.renew_license(
+                s, renewed, expires_at=renewed.expires_at, actor="user:u1"
+            )
+        assert err.value.code == "license_expires_not_extended"
+        assert err.value.status == 422
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.renew_license(
+                s, renewed, expires_at=first_expires, actor="user:u1"
+            )
+        assert err.value.code == "license_expires_not_extended"
+        assert err.value.status == 422
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.revoke_license(
+                s, renewed, reason="нет", actor="user:u1"
+            )
+        assert err.value.code == "license_revoke_reason_invalid"
+        assert err.value.status == 422
+        assert s.get(models.License, renewed.license_id).status == "active"
+
+        revoked = platform_admin.revoke_license(
+            s, renewed, reason="Нарушение условий договора", actor="user:u1"
+        )
+        assert revoked.status == "revoked"
+        assert revoked.revoked_at is not None
+        assert revoked.revoke_reason == "Нарушение условий договора"
+        assert platform_admin.license_state(revoked)["state"] == "revoked"
+        assert [
+            row.license_id
+            for row in platform_admin.list_licenses(s, state="revoked")
+        ] == [renewed.license_id]
+        assert [
+            row.license_id
+            for row in platform_admin.list_licenses(s, state="active")
+        ] == [first.license_id]
+        assert platform_admin.list_licenses(s, state="expired") == []
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.revoke_license(
+                s, revoked, reason="Повторный отзыв лицензии", actor="user:u1"
+            )
+        assert err.value.code == "license_not_revocable"
+        assert err.value.status == 409
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.renew_license(
+                s, revoked, expires_at=renewed_expires, actor="user:u1"
+            )
+        assert err.value.code == "license_revoked"
+        assert err.value.status == 409
+
+        actions = {
+            entry.action for entry in _audit_entries(s, "licenses")
+        }
+        assert {
+            "admin.license.issued",
+            "admin.license.renewed",
+            "admin.license.revoked",
+        } <= actions
+
+
+def test_license_secret_missing(factory):
+    from partner_server.config import settings
+
+    old = settings.license_secret
+    object.__setattr__(settings, "license_secret", "")
+    try:
+        with factory() as s:
+            with pytest.raises(platform_admin.AdminError) as err:
+                platform_admin.issue_license(
+                    s,
+                    tenant_id="fonii",
+                    edition="pro",
+                    expires_at=(date.today() + timedelta(days=365)).isoformat(),
+                    actor="user:u1",
+                )
+            assert err.value.code == "license_secret_missing"
+            assert err.value.status == 409
+            assert platform_admin.list_licenses(s) == []
+
+            object.__setattr__(settings, "license_secret", "   ")
+            with pytest.raises(platform_admin.AdminError) as err:
+                platform_admin.issue_license(
+                    s,
+                    tenant_id="fonii",
+                    edition="pro",
+                    expires_at=(date.today() + timedelta(days=365)).isoformat(),
+                    actor="user:u1",
+                )
+            assert err.value.code == "license_secret_missing"
+            assert err.value.status == 409
+            assert platform_admin.list_licenses(s) == []
+    finally:
+        object.__setattr__(settings, "license_secret", old)
