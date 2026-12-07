@@ -417,4 +417,53 @@ def test_features_must_be_json_serializable(factory):
             )
         assert err.value.code == "features_invalid"
         assert err.value.status == 422
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.create_plan(
+                s,
+                code="nan",
+                name="NaN",
+                price_cents=1,
+                period="month",
+                max_projects=None,
+                max_people=None,
+                features={"legal": float("nan")},
+                actor="user:u1",
+            )
+        assert err.value.code == "features_invalid"
+        assert err.value.status == 422
         assert platform_admin.list_plans(s, include_archived=True) == []
+
+
+def test_cancel_subscription_clears_plan_and_keeps_row(factory):
+    with factory() as s:
+        plan = platform_admin.create_plan(
+            s,
+            code="basic",
+            name="Базовый",
+            price_cents=3_000_000,
+            period="month",
+            max_projects=1,
+            max_people=10,
+            features={},
+            actor="user:u1",
+        )
+        subscription = platform_admin.set_subscription(
+            s,
+            tenant_id="fonii",
+            plan_id=plan.plan_id,
+            period_start="2026-12-01",
+            period_end="2026-12-31",
+            seats=2,
+            actor="user:u1",
+        )
+        assert s.get(models.Tenant, "fonii").plan_id == plan.plan_id
+
+        cancelled = platform_admin.cancel_subscription(
+            s, subscription, actor="user:u1"
+        )
+        assert cancelled.status == "cancelled"
+        assert s.get(models.Tenant, "fonii").plan_id is None
+        rows = platform_admin.list_subscriptions(s, tenant_id="fonii")
+        assert len(rows) == 1
+        assert rows[0].subscription_id == subscription.subscription_id
+        assert rows[0].status == "cancelled"

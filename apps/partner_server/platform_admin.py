@@ -120,10 +120,10 @@ def _validate_features(features: dict | None) -> dict:
     if features is None:
         return {}
     if not isinstance(features, dict):
-        raise AdminError("plan_features_invalid", "features должен быть объектом", 422)
+        raise AdminError("features_invalid", "features должен быть объектом", 422)
     value = dict(features)
     try:
-        json.dumps(value, ensure_ascii=False)
+        json.dumps(value, ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError) as err:
         raise AdminError(
             "features_invalid", "features должен быть JSON-сериализуемым", 422
@@ -522,6 +522,18 @@ def cancel_subscription(
     *,
     actor: str,
 ) -> models.Subscription:
+    # Lock order tenant → subscription, как в set_subscription: иначе
+    # параллельные set/cancel могут взяться за строки в разном порядке.
+    tenant = _lock_tenant(db, subscription.tenant_id)
+    locked = db.execute(
+        select(models.Subscription)
+        .where(models.Subscription.subscription_id == subscription.subscription_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if locked is None:
+        raise AdminError("subscription_not_found", "Подписка не найдена", 404)
+    subscription = locked
     if subscription.status != "active":
         raise AdminError(
             "subscription_status_invalid",
@@ -531,8 +543,7 @@ def cancel_subscription(
     old_value = serialize_subscription(db, subscription)
     subscription.status = "cancelled"
     subscription.updated_at = _now_iso()
-    tenant = db.get(models.Tenant, subscription.tenant_id)
-    if tenant is not None and tenant.plan_id == subscription.plan_id:
+    if tenant.plan_id == subscription.plan_id:
         tenant.plan_id = None
     audit.add(
         db,
