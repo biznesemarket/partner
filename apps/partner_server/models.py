@@ -66,7 +66,7 @@ class Tenant(Base):
     status: Mapped[str] = mapped_column(String(16), default="active")
     # Текущий тариф (nullable); синхронизируется с активной подпиской.
     plan_id: Mapped[str | None] = mapped_column(
-        ForeignKey("plans.plan_id"), nullable=True
+        ForeignKey("plans.plan_id", name="fk_tenants_plan"), nullable=True
     )
 
 
@@ -950,7 +950,7 @@ class Plan(Base):
     code: Mapped[str] = mapped_column(String(64), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
-    period: Mapped[str] = mapped_column(String(16), default="month")
+    period: Mapped[str] = mapped_column(String(16), nullable=False)
     max_projects: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_people: Mapped[int | None] = mapped_column(Integer, nullable=True)
     features_json: Mapped[dict] = mapped_column(JSON, default=dict)

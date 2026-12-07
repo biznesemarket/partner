@@ -136,6 +136,12 @@ def _assert_schema(engine) -> None:
         c["name"] for c in inspector.get_check_constraints("tenants")
     }
     assert "ck_tenants_status" in tenant_checks
+    tenant_fks = inspector.get_foreign_keys("tenants")
+    assert any(
+        fk["referred_table"] == "plans"
+        and fk["constrained_columns"] == ["plan_id"]
+        for fk in tenant_fks
+    ), tenant_fks
 
 
 def _assert_removed(engine) -> None:
@@ -145,6 +151,48 @@ def _assert_removed(engine) -> None:
     tenant_columns = {c["name"] for c in inspector.get_columns("tenants")}
     assert "status" not in tenant_columns
     assert "plan_id" not in tenant_columns
+
+
+def test_tenant_plan_fk_added_when_column_exists(tmp_path, monkeypatch):
+    """Column may already exist (partial migration); FK must still be added."""
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    url = f"sqlite:///{(tmp_path / 'phase6_partial.db').as_posix()}"
+    cfg = _config(repo, url)
+    monkeypatch.setenv("PARTNER_DB_URL", url)
+
+    engine = sa.create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE alembic_version ("
+                "version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO alembic_version (version_num) "
+                "VALUES ('0015_payouts')"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE tenants ("
+                "tenant_id VARCHAR(64) NOT NULL PRIMARY KEY, "
+                "name VARCHAR(255) NOT NULL, "
+                "status VARCHAR(16) NOT NULL DEFAULT 'active', "
+                "plan_id VARCHAR(64))"
+            )
+    finally:
+        engine.dispose()
+
+    alembic.command.upgrade(cfg, "head")
+    engine = sa.create_engine(url)
+    try:
+        inspector = sa.inspect(engine)
+        fks = inspector.get_foreign_keys("tenants")
+        assert any(
+            fk["referred_table"] == "plans"
+            and fk["constrained_columns"] == ["plan_id"]
+            for fk in fks
+        ), fks
+    finally:
+        engine.dispose()
 
 
 def test_platform_admin_create_downgrade_and_recreate(tmp_path, monkeypatch):

@@ -40,13 +40,13 @@ def test_plan_defaults_and_constraints(factory):
             period="month",
             max_projects=1,
             max_people=10,
-            features_json={"legal": True},
-            status="active",
             created_at="2026-12-07T00:00:00+00:00",
         )
         s.add(plan)
         s.commit()
-        assert s.get(models.Plan, "plan-basic").status == "active"
+        stored = s.get(models.Plan, "plan-basic")
+        assert stored.status == "active"
+        assert stored.features_json == {}
 
 
 def test_plan_rejects_unknown_period(factory):
@@ -86,8 +86,16 @@ def test_license_state_is_computed():
         == "active"
     )
     assert (
+        platform_admin.license_state(lic, today=date(2026, 12, 31))["state"]
+        == "active"
+    )
+    assert (
         platform_admin.license_state(lic, today=date(2027, 1, 5))["state"]
         == "grace"
+    )
+    assert (
+        platform_admin.license_state(lic, today=date(2027, 1, 14))["state"]
+        == "expired"
     )
     assert (
         platform_admin.license_state(lic, today=date(2027, 2, 1))["state"]
@@ -113,6 +121,10 @@ def test_invoice_display_status_is_computed():
     )
     assert (
         platform_admin.invoice_display_status(invoice, today=date(2026, 12, 9))
+        == "issued"
+    )
+    assert (
+        platform_admin.invoice_display_status(invoice, today=date(2026, 12, 10))
         == "issued"
     )
     assert (

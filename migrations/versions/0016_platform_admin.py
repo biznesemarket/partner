@@ -64,6 +64,19 @@ def _check_constraint_names(bind, table: str) -> set[str | None]:
         return set()
 
 
+def _tenant_plan_fk_exists(bind) -> bool:
+    try:
+        if "tenants" not in _tables(bind):
+            return False
+        return any(
+            fk.get("referred_table") == "plans"
+            and fk.get("constrained_columns") == ["plan_id"]
+            for fk in sa.inspect(bind).get_foreign_keys("tenants")
+        )
+    except sa.exc.NoInspectionAvailable:
+        return False
+
+
 def _create_plans(bind) -> None:
     if "plans" in _tables(bind):
         return
@@ -205,7 +218,8 @@ def _add_tenant_columns(bind) -> None:
     needs_status = "status" not in columns
     needs_plan = "plan_id" not in columns
     needs_check = "ck_tenants_status" not in checks
-    if not needs_status and not needs_plan and not needs_check:
+    needs_fk = not _tenant_plan_fk_exists(bind)
+    if not any((needs_status, needs_plan, needs_check, needs_fk)):
         return
     with op.batch_alter_table("tenants") as batch:
         if needs_status:
@@ -225,6 +239,7 @@ def _add_tenant_columns(bind) -> None:
             batch.add_column(
                 sa.Column("plan_id", sa.String(length=64), nullable=True)
             )
+        if needs_fk:
             batch.create_foreign_key(
                 "fk_tenants_plan", "plans", ["plan_id"], ["plan_id"]
             )
