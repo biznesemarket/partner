@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from datetime import date, datetime, timezone
@@ -120,7 +121,14 @@ def _validate_features(features: dict | None) -> dict:
         return {}
     if not isinstance(features, dict):
         raise AdminError("plan_features_invalid", "features должен быть объектом", 422)
-    return dict(features)
+    value = dict(features)
+    try:
+        json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError) as err:
+        raise AdminError(
+            "features_invalid", "features должен быть JSON-сериализуемым", 422
+        ) from err
+    return value
 
 
 def _validate_tenant_id(tenant_id: str) -> str:
@@ -405,6 +413,23 @@ def list_tenants(
     return rows
 
 
+def _lock_tenant(db: Session, tenant_id: str) -> models.Tenant:
+    """Заблокировать компанию и обновить атрибуты из БД.
+
+    Явный `select` всегда делает запрос; `populate_existing` обновляет
+    статус из БД, поэтому параллельная смена статуса не теряется.
+    """
+    locked = db.execute(
+        select(models.Tenant)
+        .where(models.Tenant.tenant_id == tenant_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if locked is None:
+        raise AdminError("tenant_not_found", f"Компания {tenant_id!r} не найдена", 404)
+    return locked
+
+
 def set_subscription(
     db: Session,
     *,
@@ -415,9 +440,11 @@ def set_subscription(
     seats: int,
     actor: str,
 ) -> models.Subscription:
-    tenant = db.get(models.Tenant, tenant_id)
-    if tenant is None:
-        raise AdminError("tenant_not_found", f"Компания {tenant_id!r} не найдена", 404)
+    tenant = _lock_tenant(db, tenant_id)
+    if tenant.status != "active":
+        raise AdminError(
+            "tenant_inactive", "Нельзя подписать неактивную компанию", 409
+        )
     plan = db.get(models.Plan, plan_id)
     if plan is None:
         raise AdminError("plan_not_found", f"Тариф {plan_id!r} не найден", 404)
@@ -536,6 +563,8 @@ def list_subscriptions(
         stmt = stmt.where(models.Subscription.status == status)
     stmt = stmt.order_by(
         models.Subscription.created_at.desc(),
+        models.Subscription.period_end.desc(),
+        models.Subscription.period_start.desc(),
         models.Subscription.subscription_id.desc(),
     )
     return list(db.scalars(stmt).all())

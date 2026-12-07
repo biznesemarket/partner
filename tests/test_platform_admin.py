@@ -1,7 +1,8 @@
-"""Фаза 6, задача 1: ORM-схема платформенной админки и чистые функции.
+"""Фаза 6, задачи 1–2: схема платформенной админки и доменные операции.
 
 Проверяем модели plans/subscriptions/invoices/payments/licenses, колонки
-tenant.status/plan_id и вычисляемые состояния счёта/лицензии.
+tenant.status/plan_id, вычисляемые состояния счёта/лицензии, CRUD тарифов
+и компаний, а также замену подписки с синхронизацией tenant.plan_id.
 """
 from __future__ import annotations
 
@@ -364,3 +365,56 @@ def test_subscription_replaces_active_and_syncs_tenant(factory):
             ).all()
         }
         assert {"admin.subscription.saved", "admin.subscription.cancelled"} <= actions
+
+
+def test_subscription_rejects_inactive_tenant(factory):
+    with factory() as s:
+        plan = platform_admin.create_plan(
+            s,
+            code="basic",
+            name="Базовый",
+            price_cents=3_000_000,
+            period="month",
+            max_projects=1,
+            max_people=10,
+            features={},
+            actor="user:u1",
+        )
+        tenant = s.get(models.Tenant, "fonii")
+        platform_admin.update_tenant(
+            s, tenant, status="suspended", actor="user:u1"
+        )
+
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.set_subscription(
+                s,
+                tenant_id="fonii",
+                plan_id=plan.plan_id,
+                period_start="2026-12-01",
+                period_end="2026-12-31",
+                seats=1,
+                actor="user:u1",
+            )
+        assert err.value.code == "tenant_inactive"
+        assert err.value.status == 409
+        assert platform_admin.list_subscriptions(s, tenant_id="fonii") == []
+        assert s.get(models.Tenant, "fonii").plan_id is None
+
+
+def test_features_must_be_json_serializable(factory):
+    with factory() as s:
+        with pytest.raises(platform_admin.AdminError) as err:
+            platform_admin.create_plan(
+                s,
+                code="basic",
+                name="Базовый",
+                price_cents=3_000_000,
+                period="month",
+                max_projects=1,
+                max_people=10,
+                features={"legal": object()},
+                actor="user:u1",
+            )
+        assert err.value.code == "features_invalid"
+        assert err.value.status == 422
+        assert platform_admin.list_plans(s, include_archived=True) == []
