@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 from decimal import ROUND_HALF_UP, Decimal, DecimalException
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
@@ -479,4 +480,266 @@ def revoke_license_page(
             auth_context=context,
         )
     return RedirectResponse(f"/app/companies/{tenant_id}", status_code=303)
+
+
+
+def _parse_features(value: str) -> dict:
+    text = (value or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as err:
+        raise platform_admin.AdminError(
+            "features_invalid", "features должен быть JSON-объектом", 422
+        ) from err
+    if not isinstance(parsed, dict):
+        raise platform_admin.AdminError(
+            "features_invalid", "features должен быть JSON-объектом", 422
+        )
+    return parsed
+
+
+def _plans_context(db: Session) -> dict:
+    plans = platform_admin.list_plans(db, include_archived=True)
+    return {
+        "active_section": "plans",
+        "plans": [platform_admin.serialize_plan(row) for row in plans],
+        "period_labels": PLAN_PERIOD_LABELS,
+        "error": None,
+    }
+
+
+@router.get("/app/plans", include_in_schema=False)
+def plans_page(
+    request: Request,
+    context: web.AuthContext = Depends(require_admin_page),
+    db: Session = Depends(get_db),
+):
+    return web.render(
+        request, "plans.html", _plans_context(db), auth_context=context
+    )
+
+
+@router.post("/app/plans", include_in_schema=False)
+def create_plan_page(
+    request: Request,
+    code: str = Form(default=""),
+    name: str = Form(default=""),
+    price_rub: str = Form(default=""),
+    period: str = Form(default="month"),
+    max_projects: str = Form(default=""),
+    max_people: str = Form(default=""),
+    features: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(require_admin_page),
+    db: Session = Depends(get_db),
+):
+    web.require_csrf(request, csrf_token, context.session)
+    try:
+        platform_admin.create_plan(
+            db,
+            code=code.strip(),
+            name=name,
+            price_cents=_to_cents(price_rub),
+            period=period,
+            max_projects=int(max_projects) if max_projects.strip() else None,
+            max_people=int(max_people) if max_people.strip() else None,
+            features=_parse_features(features),
+            actor=_actor(context),
+        )
+    except (platform_admin.AdminError, ValueError) as err:
+        admin_err = (
+            err
+            if isinstance(err, platform_admin.AdminError)
+            else platform_admin.AdminError("plan_limit_invalid", "Лимиты: целые числа", 422)
+        )
+        data = _plans_context(db)
+        data["error"] = _error_text(admin_err)
+        return web.render(
+            request, "plans.html", data, status_code=admin_err.status,
+            auth_context=context,
+        )
+    return RedirectResponse("/app/plans", status_code=303)
+
+
+@router.post("/app/plans/{plan_id}", include_in_schema=False)
+def update_plan_page(
+    plan_id: str,
+    request: Request,
+    name: str = Form(default=""),
+    price_rub: str = Form(default=""),
+    period: str = Form(default="month"),
+    max_projects: str = Form(default=""),
+    max_people: str = Form(default=""),
+    features: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(require_admin_page),
+    db: Session = Depends(get_db),
+):
+    web.require_csrf(request, csrf_token, context.session)
+    plan = db.get(models.Plan, plan_id)
+    if plan is None:
+        raise HTTPException(404, "Тариф не найден")
+    try:
+        platform_admin.update_plan(
+            db,
+            plan,
+            name=name,
+            price_cents=_to_cents(price_rub),
+            period=period,
+            max_projects=int(max_projects) if max_projects.strip() else None,
+            max_people=int(max_people) if max_people.strip() else None,
+            features=_parse_features(features),
+            actor=_actor(context),
+        )
+    except (platform_admin.AdminError, ValueError) as err:
+        admin_err = (
+            err
+            if isinstance(err, platform_admin.AdminError)
+            else platform_admin.AdminError("plan_limit_invalid", "Лимиты: целые числа", 422)
+        )
+        data = _plans_context(db)
+        data["error"] = _error_text(admin_err)
+        return web.render(
+            request, "plans.html", data, status_code=admin_err.status,
+            auth_context=context,
+        )
+    return RedirectResponse("/app/plans", status_code=303)
+
+
+@router.post("/app/plans/{plan_id}/archive", include_in_schema=False)
+def archive_plan_page(
+    plan_id: str,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    context: web.AuthContext = Depends(require_admin_page),
+    db: Session = Depends(get_db),
+):
+    web.require_csrf(request, csrf_token, context.session)
+    plan = db.get(models.Plan, plan_id)
+    if plan is None:
+        raise HTTPException(404, "Тариф не найден")
+    try:
+        platform_admin.archive_plan(db, plan, actor=_actor(context))
+    except platform_admin.AdminError as err:
+        data = _plans_context(db)
+        data["error"] = _error_text(err)
+        return web.render(
+            request, "plans.html", data, status_code=err.status,
+            auth_context=context,
+        )
+    return RedirectResponse("/app/plans", status_code=303)
+
+
+def admin_payments_page(
+    request: Request,
+    *,
+    context: web.AuthContext,
+    db: Session,
+    tenant_id: str = "",
+    status: str = "",
+):
+    tenants = platform_admin.list_tenants(db)
+    invoices = platform_admin.list_invoices(
+        db, tenant_id=tenant_id or None, status=status or None
+    )
+    payments = platform_admin.list_payments(
+        db, tenant_id=tenant_id or None
+    )
+    data = {
+        "active_section": "payments",
+        "tenants": tenants,
+        "tenant_id": tenant_id,
+        "status": status,
+        "invoice_labels": INVOICE_STATUS_LABELS,
+        "invoices": [
+            platform_admin.serialize_invoice(db, row) for row in invoices
+        ],
+        "payments": [
+            platform_admin.serialize_payment(db, row) for row in payments
+        ],
+    }
+    return web.render(
+        request, "admin_payments.html", data, auth_context=context
+    )
+
+
+@router.get("/app/licenses", include_in_schema=False)
+def licenses_page(
+    request: Request,
+    tenant_id: str = "",
+    state: str = "",
+    context: web.AuthContext = Depends(require_admin_page),
+    db: Session = Depends(get_db),
+):
+    tenants = platform_admin.list_tenants(db)
+    licenses = platform_admin.list_licenses(
+        db, tenant_id=tenant_id or None, state=state or None
+    )
+    return web.render(
+        request,
+        "licenses.html",
+        {
+            "active_section": "licenses",
+            "tenants": tenants,
+            "tenant_id": tenant_id,
+            "state": state,
+            "state_labels": LICENSE_STATE_LABELS,
+            "licenses": [
+                platform_admin.serialize_license(db, row) for row in licenses
+            ],
+        },
+        auth_context=context,
+    )
+
+
+@router.get("/app/usage", include_in_schema=False)
+def usage_page(
+    request: Request,
+    month: str = "",
+    context: web.AuthContext = Depends(require_admin_page),
+    db: Session = Depends(get_db),
+):
+    rows = platform_admin.usage_summary(db, month=month or None)
+    return web.render(
+        request,
+        "usage.html",
+        {"active_section": "usage", "month": month, "rows": rows},
+        auth_context=context,
+    )
+
+
+@router.get("/app/audit", include_in_schema=False)
+def audit_page(
+    request: Request,
+    entity: str = "",
+    action: str = "",
+    tenant_id: str = "",
+    limit: int = 100,
+    context: web.AuthContext = Depends(require_admin_page),
+    db: Session = Depends(get_db),
+):
+    tenants = platform_admin.list_tenants(db)
+    entries = platform_admin.list_audit(
+        db,
+        entity=entity or None,
+        action=action or None,
+        tenant_id=tenant_id or None,
+        limit=limit,
+    )
+    return web.render(
+        request,
+        "audit.html",
+        {
+            "active_section": "audit",
+            "tenants": tenants,
+            "entity": entity,
+            "action": action,
+            "tenant_id": tenant_id,
+            "limit": limit,
+            "entries": [platform_admin.serialize_audit(row) for row in entries],
+        },
+        auth_context=context,
+    )
 

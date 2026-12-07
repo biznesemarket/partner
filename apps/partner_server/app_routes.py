@@ -3238,13 +3238,19 @@ def accounting_payout_cancel(
 def developer_payments_page(
     request: Request,
     month: str | None = None,
+    tenant_id: str = "",
+    status: str = "",
     context: web.AuthContext = Depends(web.require_page),
     db: Session = Depends(get_db),
 ):
     """Личный кабинет выплат разработчика: только собственные суммы."""
     if context.is_superadmin:
         # У платформы тот же путь /app/payments («Платежи») в навигации.
-        return section_page("payments", request, context)
+        from .admin_routes import admin_payments_page
+
+        return admin_payments_page(
+            request, context=context, db=db, tenant_id=tenant_id, status=status
+        )
     _page_roles(db, context, "developer")
     tenant = _tenant(context)
     participant = people.participant_for_user(

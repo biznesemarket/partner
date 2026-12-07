@@ -1,0 +1,54 @@
+{% extends "shell.html" %}
+{% block title %}Использование — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Использование</h1>
+    <p class="muted">Проекты, люди, команда и закрытые дни по компаниям.</p>
+  </div>
+</header>
+
+<form class="month-filter" method="get" action="/app/usage">
+  <label class="field">
+    <span>Месяц</span>
+    <input type="month" name="month" value="{{ month }}">
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+<section class="panel">
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Компания</th>
+          <th scope="col">Статус</th>
+          <th scope="col" class="num">Проекты</th>
+          <th scope="col" class="num">Люди</th>
+          <th scope="col" class="num">В командах</th>
+          <th scope="col" class="num">Закрытые дни</th>
+          <th scope="col" class="num">Пользователи</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td><a href="/app/companies/{{ row.tenant_id }}">{{ row.tenant_name }}</a></td>
+          <td>{{ row.status }}</td>
+          <td class="num">{{ row.projects }}</td>
+          <td class="num">{{ row.participants }}</td>
+          <td class="num">{{ row.members }}</td>
+          <td class="num">{{ row.closed_days }}</td>
+          <td class="num">{{ row.users }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Компаний пока нет.</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -254,3 +254,129 @@ def test_company_form_requires_csrf(client, factory):
         data={"tenant_id": "nocsrf", "name": "No CSRF", "status": "active"},
     )
     assert response.status_code == 403
+
+
+def test_plans_page_create_update_archive(client, factory):
+    _superadmin(factory)
+    login(client)
+    page = client.get("/app/plans")
+    assert page.status_code == 200
+    created = client.post(
+        "/app/plans",
+        data={
+            "csrf_token": form_csrf(client),
+            "code": "pro",
+            "name": "Про",
+            "price_rub": "75000",
+            "period": "month",
+            "max_projects": "5",
+            "max_people": "50",
+            "features": '{"legal": true}',
+        },
+        follow_redirects=False,
+    )
+    assert created.status_code == 303
+    with factory() as s:
+        plan = s.query(models.Plan).filter_by(code="pro").one()
+        plan_id = plan.plan_id
+        assert plan.price_cents == 7_500_000
+    updated = client.post(
+        f"/app/plans/{plan_id}",
+        data={
+            "csrf_token": form_csrf(client),
+            "name": "Про плюс",
+            "price_rub": "80000",
+            "period": "month",
+            "max_projects": "6",
+            "max_people": "60",
+            "features": "{}",
+        },
+        follow_redirects=False,
+    )
+    assert updated.status_code == 303
+    with factory() as s:
+        assert s.get(models.Plan, plan_id).name == "Про плюс"
+    archived = client.post(
+        f"/app/plans/{plan_id}/archive",
+        data={"csrf_token": form_csrf(client)},
+        follow_redirects=False,
+    )
+    assert archived.status_code == 303
+    with factory() as s:
+        assert s.get(models.Plan, plan_id).status == "archived"
+
+
+def test_admin_payments_page_and_license_registry(client, factory, license_secret):
+    _superadmin(factory)
+    login(client)
+    with factory() as s:
+        plan = platform_admin.create_plan(
+            s, code="basic", name="Базовый", price_cents=3_000_000,
+            period="month", max_projects=1, max_people=10, features={},
+            actor="user:u1",
+        )
+        platform_admin.create_tenant(
+            s, tenant_id="acme", name="Acme", status="active", actor="user:u1"
+        )
+        platform_admin.set_subscription(
+            s, tenant_id="acme", plan_id=plan.plan_id,
+            period_start="2026-12-01", period_end="2026-12-31", seats=1,
+            actor="user:u1",
+        )
+        invoice = platform_admin.create_invoice(
+            s, tenant_id="acme", amount_cents=3_000_000, due_at="2026-12-31",
+            actor="user:u1",
+        )
+        platform_admin.mark_invoice_paid(
+            s, invoice, method="bank", reference="P-1", comment="",
+            actor="user:u1",
+        )
+        platform_admin.issue_license(
+            s, tenant_id="acme", edition="pro",
+            expires_at=(date.today() + timedelta(days=365)).isoformat(),
+            actor="user:u1",
+        )
+
+    payments = client.get("/app/payments")
+    assert payments.status_code == 200
+    assert "Счета" in payments.text and "Поступления" in payments.text
+    assert "Acme" in payments.text
+
+    licenses = client.get("/app/licenses")
+    assert licenses.status_code == 200
+    assert "Активна" in licenses.text
+    assert "PARTNER.acme" not in licenses.text
+    assert "test-platform-secret" not in licenses.text
+
+    usage = client.get("/app/usage")
+    assert usage.status_code == 200
+    assert "Acme" in usage.text
+
+    audit_page = client.get("/app/audit")
+    assert audit_page.status_code == 200
+    assert "admin.plan.created" in audit_page.text
+
+
+def test_plans_page_denied_for_company_role(client, factory):
+    user = make_user(factory, email="director@example.com", name="Директор")
+    make_membership(factory, user.user_id)
+    login(client, "director@example.com")
+    for path in ("/app/plans", "/app/licenses", "/app/usage", "/app/audit"):
+        assert client.get(path).status_code == 403
+
+
+def test_audit_page_filters(client, factory):
+    _superadmin(factory)
+    login(client)
+    with factory() as s:
+        platform_admin.create_plan(
+            s, code="basic", name="Базовый", price_cents=3_000_000,
+            period="month", max_projects=1, max_people=10, features={},
+            actor="user:u1",
+        )
+    page = client.get("/app/audit", params={"action": "admin.plan.created"})
+    assert page.status_code == 200
+    assert "admin.plan.created" in page.text
+    empty = client.get("/app/audit", params={"action": "admin.nope"})
+    assert empty.status_code == 200
+    assert "Записей нет" in empty.text

@@ -1,0 +1,92 @@
+{% extends "shell.html" %}
+{% block title %}Тарифы — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Тарифы</h1>
+    <p class="muted">Цены, лимиты и модули платформы. Тарифы задаются здесь, не в коде.</p>
+  </div>
+</header>
+
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+<section class="panel">
+  <h2>Новый тариф</h2>
+  <form class="inline-form" method="post" action="/app/plans">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="text" name="code" required pattern="[a-z0-9][a-z0-9_-]{1,31}" placeholder="код" aria-label="Код тарифа">
+    <input type="text" name="name" required maxlength="255" placeholder="название" aria-label="Название тарифа">
+    <input type="number" name="price_rub" required min="0" step="0.01" placeholder="цена, ₽" aria-label="Цена">
+    <select name="period" aria-label="Период">
+      <option value="month">в месяц</option>
+      <option value="once">разово</option>
+    </select>
+    <input type="number" name="max_projects" min="0" step="1" placeholder="проектов" aria-label="Лимит проектов">
+    <input type="number" name="max_people" min="0" step="1" placeholder="людей" aria-label="Лимит людей">
+    <input type="text" name="features" placeholder='модули JSON, напр. {"legal": true}' aria-label="Модули JSON">
+    <button class="button" type="submit">Создать</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>Список тарифов</h2>
+  {% if plans %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Код</th>
+          <th scope="col">Название</th>
+          <th scope="col" class="num">Цена</th>
+          <th scope="col">Период</th>
+          <th scope="col" class="num">Проекты</th>
+          <th scope="col" class="num">Люди</th>
+          <th scope="col">Модули</th>
+          <th scope="col">Статус</th>
+          <th scope="col" class="actions">Действия</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for plan in plans %}
+        <tr>
+          <td>{{ plan.code }}</td>
+          <td>
+            <form class="inline-form" method="post" action="/app/plans/{{ plan.plan_id }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="text" name="name" value="{{ plan.name }}" required maxlength="255" aria-label="Название {{ plan.code }}">
+              <input type="number" name="price_rub" min="0" step="0.01" value="{{ '%.2f'|format(plan.price_cents / 100) }}" aria-label="Цена {{ plan.code }}">
+              <select name="period" aria-label="Период {{ plan.code }}">
+                <option value="month"{% if plan.period == 'month' %} selected{% endif %}>в месяц</option>
+                <option value="once"{% if plan.period == 'once' %} selected{% endif %}>разово</option>
+              </select>
+              <input type="number" name="max_projects" min="0" step="1" value="{{ plan.max_projects if plan.max_projects is not none else '' }}" aria-label="Проекты {{ plan.code }}">
+              <input type="number" name="max_people" min="0" step="1" value="{{ plan.max_people if plan.max_people is not none else '' }}" aria-label="Люди {{ plan.code }}">
+              <input type="text" name="features" value='{{ plan.features|tojson }}' aria-label="Модули {{ plan.code }}">
+              <button class="button button--ghost" type="submit">Сохранить</button>
+            </form>
+          </td>
+          <td class="num">{{ plan.price_cents|rub_cents }}</td>
+          <td>{{ period_labels.get(plan.period, plan.period) }}</td>
+          <td class="num">{{ plan.max_projects if plan.max_projects is not none else '—' }}</td>
+          <td class="num">{{ plan.max_people if plan.max_people is not none else '—' }}</td>
+          <td><code>{{ plan.features|tojson }}</code></td>
+          <td><span class="badge{% if plan.status == 'active' %} badge--ok{% else %} badge--muted{% endif %}">{{ plan.status }}</span></td>
+          <td class="actions">
+            {% if plan.status == 'active' %}
+            <form method="post" action="/app/plans/{{ plan.plan_id }}/archive">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button class="button button--ghost" type="submit">Архивировать</button>
+            </form>
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Тарифов пока нет. Создайте первый тариф выше.</p>
+  {% endif %}
+</section>
+{% endblock %}
