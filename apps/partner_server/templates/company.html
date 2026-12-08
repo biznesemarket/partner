@@ -1,0 +1,228 @@
+{% extends "shell.html" %}
+{% block title %}{{ company.name }} — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>{{ company.name }}</h1>
+    <p class="muted">{{ company.tenant_id }} · {{ status_labels.get(company.status, company.status) }}</p>
+  </div>
+  <a class="button button--ghost" href="/app/companies">К компаниям</a>
+</header>
+
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+{% if issued_license %}
+<section class="panel" aria-live="polite">
+  <h2>Ключ лицензии выдан</h2>
+  <p class="muted">Ключ и секрет показываются один раз. Передайте ключ и секрет разными каналами; после закрытия страницы получить их снова нельзя.</p>
+  <label class="field">
+    <span>PARTNER_LICENSE_KEY</span>
+    <input type="text" readonly value="{{ issued_license.key }}" aria-label="Ключ лицензии">
+  </label>
+  <label class="field">
+    <span>PARTNER_LICENSE_SECRET</span>
+    <input type="text" readonly value="{{ issued_license.secret }}" aria-label="Секрет лицензии">
+  </label>
+  <p class="muted">Издание: {{ issued_license.license.edition }}; срок: {{ issued_license.license.expires_at }}.</p>
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>Профиль компании</h2>
+  <form class="inline-form" method="post" action="/app/companies/{{ company.tenant_id }}/profile">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="text" name="name" value="{{ company.name }}" required maxlength="255" aria-label="Название компании">
+    <select name="status" aria-label="Статус компании">
+      {% for code, label in status_labels.items() %}
+      <option value="{{ code }}"{% if company.status == code %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+    <button class="button" type="submit">Сохранить</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>Подписка</h2>
+  {% if subscription %}
+  <p>
+    Тариф <strong>{{ subscription.plan_name }}</strong>,
+    {{ subscription.amount_cents|rub_cents }} {{ period_labels.get(subscription.plan_period, '') }},
+    период {{ subscription.period_start }} — {{ subscription.period_end }},
+    мест: {{ subscription.seats }}.
+  </p>
+  {% else %}
+  <p class="muted">Активной подписки нет.</p>
+  {% endif %}
+  {% if plans %}
+  <form class="inline-form" method="post" action="/app/companies/{{ company.tenant_id }}/subscription">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <select name="plan_id" required aria-label="Тариф">
+      <option value="">Тариф</option>
+      {% for plan in plans %}
+      <option value="{{ plan.plan_id }}"{% if subscription and subscription.plan_id == plan.plan_id %} selected{% endif %}>{{ plan.name }} — {{ plan.price_cents|rub_cents }} {{ period_labels.get(plan.period, '') }}</option>
+      {% endfor %}
+    </select>
+    <input type="date" name="period_start" required value="{{ subscription.period_start if subscription else '' }}" aria-label="Начало периода">
+    <input type="date" name="period_end" required value="{{ subscription.period_end if subscription else '' }}" aria-label="Конец периода">
+    <input type="number" name="seats" min="1" step="1" value="{{ subscription.seats if subscription else 1 }}" aria-label="Мест">
+    <button class="button" type="submit">Сохранить подписку</button>
+  </form>
+  {% else %}
+  <p class="muted">Сначала создайте активный тариф в разделе «Тарифы».</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Счета</h2>
+  <form class="inline-form" method="post" action="/app/companies/{{ company.tenant_id }}/invoices">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <select name="subscription_id" aria-label="Подписка">
+      <option value="">Без подписки</option>
+      {% for invoice_subscription in ([subscription] if subscription else []) %}
+      <option value="{{ invoice_subscription.subscription_id }}">Подписка {{ invoice_subscription.subscription_id }}</option>
+      {% endfor %}
+    </select>
+    <input type="number" name="amount_rub" min="0.01" step="0.01" placeholder="Сумма, ₽" aria-label="Сумма счёта">
+    <input type="date" name="due_at" required aria-label="Оплатить до">
+    <button class="button button--ghost" type="submit">Выставить счёт</button>
+  </form>
+  {% if invoices %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Номер</th>
+          <th scope="col" class="num">Сумма</th>
+          <th scope="col">Статус</th>
+          <th scope="col">Выставлен</th>
+          <th scope="col">Оплатить до</th>
+          <th scope="col">Оплачен</th>
+          <th scope="col" class="actions">Действия</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for invoice in invoices %}
+        <tr>
+          <td>{{ invoice.number }}</td>
+          <td class="num">{{ invoice.amount_cents|rub_cents }}</td>
+          <td><span class="badge{% if invoice.display_status == 'paid' %} badge--ok{% elif invoice.display_status == 'overdue' %} badge--danger{% elif invoice.display_status == 'void' %} badge--muted{% else %} badge--info{% endif %}">{{ invoice_labels.get(invoice.display_status, invoice.display_status) }}</span></td>
+          <td>{{ invoice.issued_at }}</td>
+          <td>{{ invoice.due_at }}</td>
+          <td>{{ invoice.paid_at|date }}</td>
+          <td class="actions">
+            {% if invoice.display_status == 'issued' or invoice.display_status == 'overdue' %}
+            <form class="inline-form" method="post" action="/app/companies/{{ company.tenant_id }}/invoices/{{ invoice.invoice_id }}/pay">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="text" name="method" required maxlength="32" placeholder="способ" aria-label="Способ оплаты">
+              <input type="text" name="reference" required maxlength="128" placeholder="номер платежа" aria-label="Номер платежа">
+              <input type="text" name="comment" maxlength="2000" placeholder="комментарий" aria-label="Комментарий">
+              <button class="button button--ghost" type="submit">Оплатить</button>
+            </form>
+            <form class="inline-form" method="post" action="/app/companies/{{ company.tenant_id }}/invoices/{{ invoice.invoice_id }}/void">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="text" name="reason" required minlength="5" maxlength="1000" placeholder="причина" aria-label="Причина аннулирования">
+              <button class="button button--ghost" type="submit">Аннулировать</button>
+            </form>
+            {% else %}
+            <span class="muted">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Счетов пока нет.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Лицензии</h2>
+  <form class="inline-form" method="post" action="/app/companies/{{ company.tenant_id }}/licenses">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <select name="edition" required aria-label="Издание">
+      <option value="basic">basic</option>
+      <option value="pro">pro</option>
+      <option value="pilot">pilot</option>
+    </select>
+    <input type="date" name="expires_at" required aria-label="Действует до">
+    <button class="button" type="submit">Выпустить ключ</button>
+  </form>
+  {% if licenses %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Издание</th>
+          <th scope="col">Состояние</th>
+          <th scope="col">Срок</th>
+          <th scope="col">Fingerprint</th>
+          <th scope="col" class="actions">Действия</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for license in licenses %}
+        <tr>
+          <td>{{ license.edition }}</td>
+          <td><span class="badge{% if license.state == 'active' %} badge--ok{% elif license.state == 'grace' %} badge--warn{% elif license.state == 'expired' %} badge--danger{% else %} badge--muted{% endif %}">{{ license_labels.get(license.state, license.state) }}</span></td>
+          <td>{{ license.expires_at }}{% if license.days_left is not none %} <span class="muted">({{ license.days_left }} дн.)</span>{% endif %}</td>
+          <td><code>{{ license.fingerprint }}</code></td>
+          <td class="actions">
+            {% if license.state != 'revoked' and license.license_id == current_license_id %}
+            <form class="inline-form" method="post" action="/app/companies/{{ company.tenant_id }}/licenses/{{ license.license_id }}/renew">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="date" name="expires_at" required aria-label="Новый срок">
+              <button class="button button--ghost" type="submit">Продлить</button>
+            </form>
+            <form class="inline-form" method="post" action="/app/companies/{{ company.tenant_id }}/licenses/{{ license.license_id }}/revoke">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="text" name="reason" required minlength="5" maxlength="1000" placeholder="причина" aria-label="Причина отзыва">
+              <button class="button button--ghost" type="submit">Отозвать</button>
+            </form>
+            {% else %}
+            <span class="muted">{{ license.revoked_at|date }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Лицензий пока нет.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Пользователи компании</h2>
+  {% if memberships %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Имя</th>
+          <th scope="col">Почта</th>
+          <th scope="col">Роль</th>
+          <th scope="col">Статус</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in memberships %}
+        <tr>
+          <td>{{ item.user.name }}</td>
+          <td>{{ item.user.email }}</td>
+          <td>{{ item.membership.role }}</td>
+          <td>{{ item.membership.status }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Пользователей пока нет.</p>
+  {% endif %}
+</section>
+{% endblock %}
+

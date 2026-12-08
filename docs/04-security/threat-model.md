@@ -138,6 +138,20 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
   доменные отказы валидации (переплата, недопустимый переход, причина
   отмены) возвращаются до `audit.record` и отдельной записи не создают.
   Выплаты и экспорт не изменяют закрытые дни, корректировки и снапшоты.
+- Платформа (Фаза 6): `/v1/admin/*` и админ-страницы доступны только
+  `users.is_superadmin`; членство в tenant и `company_roles` не
+  используются. Tenant-роли получают 403 + аудит `access.denied`.
+  Платформенные `payments` (tenant → вендор) отделены от `payouts`
+  (tenant → участники) и не меняют закрытые дни/начисления. Все мутации
+  требуют CSRF и аудируются; счета оплачиваются один раз (unique
+  `payments.invoice_id`), повторная оплата/void оплаченного — 409.
+- Лицензии: полный ключ `PARTNER.<tenant>.<edition>.<дата>.<HMAC>` и
+  секрет возвращаются только в ответе на выпуск/продление; в БД —
+  sha256 fingerprints. GET/UI после перезагрузки показывают только
+  fingerprint. Подпись — `PARTNER_LICENSE_SECRET`; runtime-гейт
+  `service.close_day` продолжает читать env-ключ установки и не
+  управляется записями `licenses` (ADR-0030). Отзыв в реестре — основание
+  заменить/снять ключ на клиенте.
 - Аудит (M5.4): append-only журнал audit_logs — кто, когда, старое/новое
   значение; инциденты (replay, duplicate_seq, cross_tenant_denied,
   rate_backdated) пишутся тем же механизмом; просмотр — GET /v1/audit.
@@ -166,6 +180,9 @@ late_rejected, 0 ₽ до решения директора (S-10). Оба пу�
 | Переплата сверх `due` | 422, ничего не создано | ★ тест overpay guard |
 | Чужой проект/выплата в бухгалтерии | 404 + аудит | ★ тесты tenant isolation accounting |
 | Разработчик в чужой бухгалтерии | 403 `role_denied` / 404 | ★ тесты прав accounting |
+| Tenant-роль в `/v1/admin/*` | 403 `role_denied` + аудит | ★ test_admin_api_requires_superadmin, test_plans_page_denied_for_company_role |
+| Повторный GET лицензии | нет key/secret, только fingerprint | ★ test_admin_api_license_key_shown_once, test_license_key_shown_once_and_expired_state |
+| Повторная оплата счёта | 409, второй платёж не создан | ★ test_admin_api_plan_tenant_subscription_invoice_flow, test_payment_is_unique_per_invoice |
 
 ## 6. Остаточные риски (приняты)
 

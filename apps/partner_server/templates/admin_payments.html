@@ -1,0 +1,107 @@
+{% extends "shell.html" %}
+{% block title %}Платежи — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Платежи</h1>
+    <p class="muted">Счета и оплаты компаний. Платформенные платежи не меняют выплаты участникам.</p>
+  </div>
+</header>
+
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+<form class="month-filter" method="get" action="/app/payments">
+  <label class="field">
+    <span>Компания</span>
+    <select name="tenant_id">
+      <option value="">Все</option>
+      {% for tenant in tenants %}
+      <option value="{{ tenant.tenant_id }}"{% if tenant_id == tenant.tenant_id %} selected{% endif %}>{{ tenant.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span>Статус</span>
+    <select name="status">
+      <option value="">Все</option>
+      {% for code, label in invoice_filter_labels.items() %}
+      <option value="{{ code }}"{% if status == code %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+<section class="panel">
+  <h2>Счета</h2>
+  {% if invoices %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Компания</th>
+          <th scope="col">Номер</th>
+          <th scope="col" class="num">Сумма</th>
+          <th scope="col">Статус</th>
+          <th scope="col">Выставлен</th>
+          <th scope="col">Оплатить до</th>
+          <th scope="col">Оплачен</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for invoice in invoices %}
+        <tr>
+          <td><a href="/app/companies/{{ invoice.tenant_id }}">{{ invoice.tenant_name }}</a></td>
+          <td>{{ invoice.number }}</td>
+          <td class="num">{{ invoice.amount_cents|rub_cents }}</td>
+          <td><span class="badge{% if invoice.display_status == 'paid' %} badge--ok{% elif invoice.display_status == 'overdue' %} badge--danger{% elif invoice.display_status == 'void' %} badge--muted{% else %} badge--info{% endif %}">{{ invoice_labels.get(invoice.display_status, invoice.display_status) }}</span></td>
+          <td>{{ invoice.issued_at }}</td>
+          <td>{{ invoice.due_at }}</td>
+          <td>{{ invoice.paid_at|date }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Счетов нет.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Поступления</h2>
+  {% if payments %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Компания</th>
+          <th scope="col">Счёт</th>
+          <th scope="col" class="num">Сумма</th>
+          <th scope="col">Дата</th>
+          <th scope="col">Способ</th>
+          <th scope="col">Ссылка</th>
+          <th scope="col">Комментарий</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for payment in payments %}
+        <tr>
+          <td><a href="/app/companies/{{ payment.tenant_id }}">{{ payment.tenant_name }}</a></td>
+          <td>{{ payment.invoice_number }}</td>
+          <td class="num">{{ payment.amount_cents|rub_cents }}</td>
+          <td>{{ payment.paid_at|date }}</td>
+          <td>{{ payment.method }}</td>
+          <td>{{ payment.reference }}</td>
+          <td>{{ payment.comment or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Поступлений нет.</p>
+  {% endif %}
+</section>
+{% endblock %}

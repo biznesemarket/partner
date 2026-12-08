@@ -2,10 +2,10 @@
 
 | Поле | Значение |
 |---|---|
-| Версия | 3.4 |
-| Дата | 2026-12-06 |
-| Заменяет | 3.3 (добавлены `payouts`, расчетные таблицы не меняются) |
-| Связанные | ADR-0027, ADR-0026, ADR-0029, equity-model, apps/partner_server/models.py, accounting.py, migrations/versions/0010_project_equity.py, 0011_legal_documents.py, 0012_auth_users.py, 0013_projects_team.py, 0014_contracts.py, 0015_payouts.py |
+| Версия | 3.5 |
+| Дата | 2026-12-07 |
+| Заменяет | 3.4 (добавлены платформенные таблицы Phase 6, расчетные таблицы не меняются) |
+| Связанные | ADR-0027, ADR-0026, ADR-0029, ADR-0030, equity-model, apps/partner_server/models.py, accounting.py, platform_admin.py, migrations/versions/0010_project_equity.py, 0011_legal_documents.py, 0012_auth_users.py, 0013_projects_team.py, 0014_contracts.py, 0015_payouts.py, 0016_platform_admin.py |
 | Статус | Реализовано: ORM + Alembic; SQLite (demo) и PostgreSQL (prod) |
 
 ## 1. Реализация и единицы
@@ -52,6 +52,11 @@ INTEGER, доля — `Decimal` в TEXT (18 знаков; в отчетах — 
 | contracts | договоры с участниками (Фаза 4) | contract_id, FK project/participant, kind, status, document_id, signed_file, signed_sha256 |
 | contract_events | append-only журнал событий договора | event_id, FK contract, type, actor, payload_json |
 | payouts | выплаты участнику за месяц (Фаза 5) | payout_id, FK project/participant, month, amount_cents, status |
+| plans | тарифы платформы (Фаза 6) | plan_id, code (unique), price_cents, period, limits, features_json, status |
+| subscriptions | подписка tenant на тариф | subscription_id, FK tenant/plan, status, period, seats, amount_cents |
+| invoices | счета tenant за подписку | invoice_id, FK tenant/subscription, number (unique), amount_cents, status, due_at |
+| payments | платформенные платежи tenant → вендор | payment_id, FK tenant/invoice (unique), amount_cents, status, paid_at |
+| licenses | реестр выдачи лицензий | license_id, FK tenant, edition, key_fingerprint (unique), expires_at, status |
 | users | вход в кабинеты по почте/паролю | user_id, email (unique), password_hash, is_superadmin |
 | user_sessions | cookie-сессии кабинетов | session_id, token_hash (unique), csrf_token, expires_at |
 | tenant_memberships | роль пользователя в компании | membership_id, user_id, tenant_id, role |
@@ -271,6 +276,68 @@ paid_by, paid_at, cancelled_by, cancelled_at, cancel_reason
   (`unpaid = cash_accrued − paid`, не `due`). Итоги остаются в
   `/v1/accounting/summary|accruals`.
 
+### 2.8 Платформенный кабинет (Фаза 6)
+
+`tenants` дополняется `status` (`active|suspended|archived`,
+`ck_tenants_status`) и `plan_id` (FK `plans`, NULL — тарифа нет).
+`plan_id` синхронизируется с активной подпиской.
+
+`plans`:
+
+```text
+plan_id, code (unique), name, price_cents, period (month|once),
+max_projects (NULL = без лимита), max_people (NULL = без лимита),
+features_json, status (active|archived), created_at, updated_at, created_by
+```
+
+`subscriptions`:
+
+```text
+subscription_id, tenant_id, plan_id, status (active|past_due|cancelled),
+period_start, period_end, seats, amount_cents, created_at, updated_at,
+created_by
+```
+
+Смена тарифа отменяет прежнюю активную подписку и создаёт новую;
+`amount_cents` — снапшот цены тарифа. Неактивный tenant (`suspended`,
+`archived`) не получает новую подписку.
+
+`invoices`:
+
+```text
+invoice_id, tenant_id, subscription_id (NULL), number (unique),
+amount_cents, status (issued|paid|void), issued_at, due_at, paid_at,
+created_at, created_by
+```
+
+`payments` — платформенные платежи tenant → вендор, не путать с
+Phase 5 `payouts`:
+
+```text
+payment_id, tenant_id, invoice_id (unique), amount_cents,
+status (recorded|refunded), paid_at, method, reference, comment,
+created_at, created_by
+```
+
+Оплата счёта создаёт один `recorded` платёж и переводит счёт в `paid`;
+повторная оплата и void оплаченного — 409. «Просрочен» — вычисляемое
+состояние счёта (`issued` + `due_at < today`), не запись в БД.
+
+`licenses` — append-only реестр выдачи:
+
+```text
+license_id, tenant_id, edition, key_fingerprint (unique),
+secret_fingerprint, issued_at, expires_at, grace_days,
+status (active|revoked), revoked_at, revoke_reason, created_by
+```
+
+Полный ключ и секрет не хранятся: в БД только sha256 fingerprints.
+Состояние `active|grace|expired|revoked` вычисляется из `expires_at`,
+`grace_days` и `status`. Продление создаёт новую запись; продлевать можно
+только актуальную (последнюю) запись, новый срок должен быть в будущем и
+позже текущего. Runtime-гейт `service.close_day` продолжает читать
+env-ключ установки (ADR-0030).
+
 ## 3. HTTP API
 
 | Эндпоинт | Метод | Назначение |
@@ -320,6 +387,13 @@ paid_by, paid_at, cancelled_by, cancelled_at, cancel_reason
 | /v1/accounting/export?format=csv|xlsx | GET | выгрузка начислений и сверки со снапшотом; роль/tenant проверяются, экспорт в аудите |
 | /v1/payouts, /v1/payouts/{payout_id}/approve, /v1/payouts/{payout_id}/paid, /v1/payouts/{payout_id}/cancel | GET/POST | реестр и жизненный цикл выплат; POST с CSRF и guard переплаты |
 | /v1/me/payments | GET | свои начисления и выплаты разработчика (только собственный participant_id) |
+| /v1/admin/overview, /v1/admin/usage, /v1/admin/audit | GET | платформенные агрегаты, использование и аудит (только superadmin) |
+| /v1/admin/tenants, /v1/admin/tenants/{id} | GET/POST/PATCH | компании: список, создание, карточка, статус |
+| /v1/admin/plans, /v1/admin/plans/{id}, /v1/admin/plans/{id}/archive | GET/POST/PATCH | тарифы: список, создание, изменение, архивация |
+| /v1/admin/subscriptions, /v1/admin/subscriptions/{id}/cancel | GET/POST | подписки tenant и смена тарифа |
+| /v1/admin/invoices, /v1/admin/invoices/{id}/pay, /v1/admin/invoices/{id}/void | GET/POST | счета, оплата (создаёт платформенный Payment) и аннулирование |
+| /v1/admin/payments | GET | платформенные платежи tenant → вендор |
+| /v1/admin/licenses, /v1/admin/licenses/{id}/renew, /v1/admin/licenses/{id}/revoke | GET/POST | реестр лицензий, выпуск/продление (ключ один раз) и отзыв |
 | /v1/me/documents, /v1/me/documents/{contract_id}/file | GET | свои договоры разработчика и скачивание PDF (истечение, затем просмотр → viewed) |
 | /v1/me/documents/{contract_id}/signed, /v1/me/documents/{contract_id}/decline | POST | загрузка подписанного PDF и отказ с причиной |
 | /app/projects, /app/projects/new, /app/projects/{id} | GET/POST | страницы проектов: список, создание, карточка (обзор/команда/договоры/настройки) |
@@ -327,6 +401,8 @@ paid_by, paid_at, cancelled_by, cancelled_at, cancel_reason
 | /app/accounting | GET/POST | бухгалтерия: начисления, выплаты, CSV/XLSX; создание/утверждение/оплата/отмена |
 | /app/payments | GET | выплаты разработчика: только свои начисления и выплаты, read-only |
 | /app/documents | GET | документы разработчика: свои договоры, скачивание, подпись, отказ |
+| /app/companies, /app/companies/{id} | GET/POST | платформенные компании и карточка: подписка, счета, лицензии, пользователи (superadmin) |
+| /app/plans, /app/payments, /app/licenses, /app/usage, /app/audit | GET/POST | платформенные тарифы, счета/платежи, лицензии, использование, аудит (superadmin) |
 | /app, /app/{section} | GET | кабинеты ролей (Jinja2, cookie-сессия) |
 
 Аутентификация: Bearer при заданном `PARTNER_API_TOKEN`; tenant-токены

@@ -1,0 +1,69 @@
+{% extends "shell.html" %}
+{% block title %}Лицензии — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Лицензии</h1>
+    <p class="muted">Реестр выдачи ключей. Полный ключ показывается один раз в карточке компании; здесь только fingerprint.</p>
+  </div>
+</header>
+
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+<form class="month-filter" method="get" action="/app/licenses">
+  <label class="field">
+    <span>Компания</span>
+    <select name="tenant_id">
+      <option value="">Все</option>
+      {% for tenant in tenants %}
+      <option value="{{ tenant.tenant_id }}"{% if tenant_id == tenant.tenant_id %} selected{% endif %}>{{ tenant.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span>Состояние</span>
+    <select name="state">
+      <option value="">Все</option>
+      {% for code, label in state_labels.items() %}
+      <option value="{{ code }}"{% if state == code %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+<section class="panel">
+  {% if licenses %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Компания</th>
+          <th scope="col">Издание</th>
+          <th scope="col">Состояние</th>
+          <th scope="col">Срок</th>
+          <th scope="col">Fingerprint</th>
+          <th scope="col">Выдан</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for license in licenses %}
+        <tr>
+          <td><a href="/app/companies/{{ license.tenant_id }}">{{ license.tenant_name }}</a></td>
+          <td>{{ license.edition }}</td>
+          <td><span class="badge{% if license.state == 'active' %} badge--ok{% elif license.state == 'grace' %} badge--warn{% elif license.state == 'expired' %} badge--danger{% else %} badge--muted{% endif %}">{{ state_labels.get(license.state, license.state) }}</span></td>
+          <td>{{ license.expires_at }}{% if license.days_left is not none %} <span class="muted">({{ license.days_left }} дн.)</span>{% endif %}</td>
+          <td><code>{{ license.fingerprint }}</code></td>
+          <td>{{ license.issued_at|date }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Лицензий нет.</p>
+  {% endif %}
+</section>
+{% endblock %}
+

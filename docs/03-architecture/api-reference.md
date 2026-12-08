@@ -190,6 +190,34 @@
 | POST | `/v1/payouts/{payout_id}/cancel` | Отменить выплату; бухгалтер может отменять только плановую. |
 | POST | `/v1/payouts/{payout_id}/paid` | Отметить утверждённую выплату выплаченной (только manager-роли). |
 
+### Платформа (суперадмин)
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/v1/admin/audit` | Audit Api |
+| GET | `/v1/admin/invoices` | List Invoices Api |
+| POST | `/v1/admin/invoices` | Create Invoice Api |
+| POST | `/v1/admin/invoices/{invoice_id}/pay` | Pay Invoice Api |
+| POST | `/v1/admin/invoices/{invoice_id}/void` | Void Invoice Api |
+| GET | `/v1/admin/licenses` | List Licenses Api |
+| POST | `/v1/admin/licenses` | Issue License Api |
+| POST | `/v1/admin/licenses/{license_id}/renew` | Renew License Api |
+| POST | `/v1/admin/licenses/{license_id}/revoke` | Revoke License Api |
+| GET | `/v1/admin/overview` | Get Overview |
+| GET | `/v1/admin/payments` | List Payments Api |
+| GET | `/v1/admin/plans` | List Plans Api |
+| POST | `/v1/admin/plans` | Create Plan Api |
+| PATCH | `/v1/admin/plans/{plan_id}` | Update Plan Api |
+| POST | `/v1/admin/plans/{plan_id}/archive` | Archive Plan Api |
+| GET | `/v1/admin/subscriptions` | List Subscriptions Api |
+| POST | `/v1/admin/subscriptions` | Set Subscription Api |
+| POST | `/v1/admin/subscriptions/{subscription_id}/cancel` | Cancel Subscription Api |
+| GET | `/v1/admin/tenants` | List Tenants Api |
+| POST | `/v1/admin/tenants` | Create Tenant Api |
+| GET | `/v1/admin/tenants/{tenant_id}` | Get Tenant Api |
+| PATCH | `/v1/admin/tenants/{tenant_id}` | Update Tenant Api |
+| GET | `/v1/admin/usage` | Usage Api |
+
 ### Мои данные
 
 | Метод | Путь | Назначение |
@@ -226,11 +254,19 @@
 | `HeartbeatIn` | `event_id`, `session_id`, `seq`, `cls`, `start_utc`, `end_utc` | `event_id`, `session_id`, `seq`, `cls`, `start_utc`, `end_utc`, `signals`, `received_at_utc` |
 | `ImportIn` | `project_id`, `repo` | `project_id`, `repo`, `forge`, `source`, `delivery_id`, `items` |
 | `InviteIn` | `email`, `role` | `email`, `role`, `name` |
+| `InvoiceIn` | `tenant_id`, `due_at` | `tenant_id`, `subscription_id`, `amount_cents`, `due_at` |
+| `InvoicePayIn` | — | `method`, `reference`, `comment` |
+| `InvoiceVoidIn` | `reason` | `reason` |
 | `LegalDocumentIn` | `project_id`, `kind`, `recipient`, `actor` | `project_id`, `kind`, `recipient`, `data`, `actor` |
+| `LicenseIn` | `tenant_id`, `edition`, `expires_at` | `tenant_id`, `edition`, `expires_at` |
+| `LicenseRenewIn` | `expires_at` | `expires_at` |
+| `LicenseRevokeIn` | `reason` | `reason` |
 | `ParticipantRateIn` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by`, `participant_id` | `project_id`, `effective_from`, `value_cents`, `reason`, `approved_by`, `participant_id` |
 | `PayoutCancelIn` | `reason` | `reason` |
 | `PayoutCreateIn` | `project_id`, `participant_id`, `month`, `amount_cents` | `project_id`, `participant_id`, `month`, `amount_cents`, `note` |
 | `PersonIn` | `display_name` | `display_name` |
+| `PlanIn` | `code`, `name`, `price_cents`, `period` | `code`, `name`, `price_cents`, `period`, `max_projects`, `max_people`, `features` |
+| `PlanPatchIn` | — | `name`, `price_cents`, `period`, `max_projects`, `max_people`, `features` |
 | `PolicyIn` | `project_id`, `params_json`, `approved_by` | `project_id`, `params_json`, `approved_by`, `reason` |
 | `ProjectCreateIn` | `name`, `rate_cents_per_hour`, `valuation_rub`, `start_date` | `name`, `description`, `timezone`, `currency`, `repo`, `forge`, `rate_cents_per_hour`, `valuation_rub`, `start_date`, `daily_cap_hours`, `cash_share_pct`, `member_participant_ids` |
 | `ProjectMemberIn` | `participant_id`, `role` | `participant_id`, `role` |
@@ -240,7 +276,10 @@
 | `ProjectValuationIn` | `project_id`, `effective_from`, `value_rub`, `reason`, `approved_by` | `project_id`, `effective_from`, `value_rub`, `reason`, `approved_by`, `adr_ref` |
 | `RateVersionIn` | `policy_id`, `effective_from`, `value_cents`, `reason`, `approved_by` | `policy_id`, `effective_from`, `value_cents`, `reason`, `approved_by` |
 | `SessionIn` | `session_id`, `participant_id`, `project_id`, `started_at_utc` | `session_id`, `participant_id`, `project_id`, `task_ref`, `branch`, `agent_attached`, `started_at_utc` |
+| `SubscriptionIn` | `tenant_id`, `plan_id`, `period_start`, `period_end`, `seats` | `tenant_id`, `plan_id`, `period_start`, `period_end`, `seats` |
 | `TemplateApprovalIn` | `version`, `actor` | `version`, `actor`, `pdf_enabled`, `evidence` |
+| `TenantIn` | `tenant_id`, `name` | `tenant_id`, `name`, `status` |
+| `TenantPatchIn` | — | `name`, `status` |
 
 ## 4. Ошибки
 

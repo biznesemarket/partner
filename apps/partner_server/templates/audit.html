@@ -1,0 +1,81 @@
+{% extends "shell.html" %}
+{% block title %}Аудит — Партнер{% endblock %}
+{% block page %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">{{ role_label }}</p>
+    <h1>Аудит платформы</h1>
+    <p class="muted">Действия суперадмина и компаний. Журнал append-only.</p>
+  </div>
+</header>
+
+{% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+<form class="month-filter" method="get" action="/app/audit">
+  <label class="field">
+    <span>Компания</span>
+    <select name="tenant_id">
+      <option value="">Все</option>
+      {% for tenant in tenants %}
+      <option value="{{ tenant.tenant_id }}"{% if tenant_id == tenant.tenant_id %} selected{% endif %}>{{ tenant.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span>Сущность</span>
+    <input type="search" name="entity" value="{{ entity }}" placeholder="licenses">
+  </label>
+  <label class="field">
+    <span>Действие</span>
+    <input type="search" name="action" value="{{ action }}" placeholder="admin.license.issued">
+  </label>
+  <label class="field">
+    <span>Лимит</span>
+    <input type="number" name="limit" min="1" max="500" value="{{ limit }}">
+  </label>
+  <button class="button button--ghost" type="submit">Показать</button>
+</form>
+
+<section class="panel">
+  {% if entries %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Время</th>
+          <th scope="col">Актор</th>
+          <th scope="col">Компания</th>
+          <th scope="col">Сущность</th>
+          <th scope="col">Действие</th>
+          <th scope="col">Детали</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for entry in entries %}
+        <tr>
+          <td>{{ entry.ts }}</td>
+          <td>{{ entry.actor }}</td>
+          <td>{{ entry.tenant_id or '—' }}</td>
+          <td>{{ entry.entity }} / {{ entry.entity_id }}</td>
+          <td><code>{{ entry.action }}</code></td>
+          <td>
+            {% if entry.meta or entry.old_value or entry.new_value %}
+            <details>
+              <summary>показать</summary>
+              <pre>{{ entry.old_value|tojson }}</pre>
+              <pre>{{ entry.new_value|tojson }}</pre>
+              <pre>{{ entry.meta|tojson }}</pre>
+            </details>
+            {% else %}—{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Записей нет.</p>
+  {% endif %}
+</section>
+{% endblock %}
+
