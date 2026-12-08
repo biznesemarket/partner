@@ -1,0 +1,268 @@
+{
+  "package": "Партнер кодер",
+  "product": "Партнер",
+  "version": "1.3.0",
+  "generated_at": "2026-12-08T18:29:15+00:00",
+  "git_commit": "c64c65f6d4570756a6bb779e7b27b22e60c4f849",
+  "source_root": "docs/11-manuals",
+  "client_archive": {
+    "path": "Партнер_Кодер_клиент.zip",
+    "sha256": "925f341370b52049e94dba25a22d916526faf0678fb0d11c496a5c47f6d481b4",
+    "bytes": 726440,
+    "files": 11
+  },
+  "vendor_excluded_from_client": true,
+  "artifacts": [
+    {
+      "path": "Партнер_Кодер_Администратор.pdf",
+      "audience": "client",
+      "format": "pdf",
+      "source": "docs/11-manuals/customer/02-administrator.md",
+      "source_sha256": "44dccdefca510c2a69334af07bdaad64580c9471a66ee85f50a429f5e9aa249b",
+      "sha256": "7c9f352eb9b87e7473b98a4e293eec9d82d9314cd2513e094f346bf3147e9726",
+      "bytes": 95885,
+      "pages": 8,
+      "role": "администратор клиента (ИТ-специалист покупателя)",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Администратор.docx",
+      "audience": "client",
+      "format": "docx",
+      "source": "docs/11-manuals/customer/02-administrator.md",
+      "source_sha256": "44dccdefca510c2a69334af07bdaad64580c9471a66ee85f50a429f5e9aa249b",
+      "sha256": "0c293f01a9c422d84a74c7013196808247157bb98b2b3808b9c48cf8ca5f11f2",
+      "bytes": 45029,
+      "pages": null,
+      "role": "администратор клиента (ИТ-специалист покупателя)",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Шпаргалка_Администратор.pdf",
+      "audience": "client",
+      "format": "pdf",
+      "source": "docs/11-manuals/customer/02-administrator-cheatsheet.md",
+      "source_sha256": "72c16bea2aef7fc602615a3255914f31a66de5b91778d56825d2bc149d381d19",
+      "sha256": "4e78afe4d1ca8e9fd0a2e673e8fe8e785867ad8e01bb69adc84b3033809e81c4",
+      "bytes": 70059,
+      "pages": 1,
+      "role": "администратор клиента",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Директор.pdf",
+      "audience": "client",
+      "format": "pdf",
+      "source": "docs/11-manuals/customer/03-director.md",
+      "source_sha256": "3222605e58536cb511a1123998be1b422ea213623476fc46283ff1d8529dc987",
+      "sha256": "80fe723753f09624826fa89265a3ccb1deb912988fd16dfb7d40e6dc34a7c259",
+      "bytes": 97818,
+      "pages": 8,
+      "role": "директор (владелец проекта)",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Директор.docx",
+      "audience": "client",
+      "format": "docx",
+      "source": "docs/11-manuals/customer/03-director.md",
+      "source_sha256": "3222605e58536cb511a1123998be1b422ea213623476fc46283ff1d8529dc987",
+      "sha256": "3f9cafd7478c30835a47c84dfba19754e6f1ab8a91c95161938cc57648c4f926",
+      "bytes": 45162,
+      "pages": null,
+      "role": "директор (владелец проекта)",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Шпаргалка_Директор.pdf",
+      "audience": "client",
+      "format": "pdf",
+      "source": "docs/11-manuals/customer/03-director-cheatsheet.md",
+      "source_sha256": "88cbf4cb6c37f03be3bf53df941033aa8cfeb3385df21caf223eb1ff80d72775",
+      "sha256": "3628aad6550633ce5edbb1fc571ba62c9239cc605fff09f4d96bec8f5f0e510c",
+      "bytes": 69460,
+      "pages": 1,
+      "role": "директор",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Разработчик.pdf",
+      "audience": "client",
+      "format": "pdf",
+      "source": "docs/11-manuals/customer/04-developer.md",
+      "source_sha256": "48f44941313366b7512e1e7a07f6c13d62ce41394a9620d6cb84c423661f4b72",
+      "sha256": "26184cf440549cfa4bd4848949e91d3b816a78749e19b5dcd3d929c37e5a52ef",
+      "bytes": 88711,
+      "pages": 6,
+      "role": "разработчик (участник проекта)",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Разработчик.docx",
+      "audience": "client",
+      "format": "docx",
+      "source": "docs/11-manuals/customer/04-developer.md",
+      "source_sha256": "48f44941313366b7512e1e7a07f6c13d62ce41394a9620d6cb84c423661f4b72",
+      "sha256": "c85326a8b745c83fb3c74d0c4c0c6dce297601e070588561b0356abd0101f8ec",
+      "bytes": 43190,
+      "pages": null,
+      "role": "разработчик (участник проекта)",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Шпаргалка_Разработчик.pdf",
+      "audience": "client",
+      "format": "pdf",
+      "source": "docs/11-manuals/customer/04-developer-cheatsheet.md",
+      "source_sha256": "a58116a1e679fcdced4c9296f2c0575f5d587458e418176f636ecc0fb7ecd668",
+      "sha256": "c9e52a3703df5b707379a05526d4b258588e93b9bd59bedee434b5908c630d1a",
+      "bytes": 69191,
+      "pages": 1,
+      "role": "разработчик",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Юрист.pdf",
+      "audience": "client",
+      "format": "pdf",
+      "source": "docs/11-manuals/customer/05-lawyer.md",
+      "source_sha256": "571ba62061ae8c59e50c9d0d03fb6e77b3495ae1e63d91bf5f8e058463380af0",
+      "sha256": "2fe9b71f8834be6859c904650e5cf54d828e72dcce510e34542462815d400eb3",
+      "bytes": 92895,
+      "pages": 7,
+      "role": "юрист клиента",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "Партнер_Кодер_Бухгалтер.pdf",
+      "audience": "client",
+      "format": "pdf",
+      "source": "docs/11-manuals/customer/06-accountant.md",
+      "source_sha256": "602c18837d97364eede175041e8f1ce428137438f4dc10f5987b87bd8f41c658",
+      "sha256": "ea11408c85b70aa71e349259922f72830e81b268125396dd3bc534170d2d9896",
+      "bytes": 87299,
+      "pages": 6,
+      "role": "бухгалтер клиента",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "vendor/Партнер_Суперадминистратор.pdf",
+      "audience": "vendor",
+      "format": "pdf",
+      "source": "docs/11-manuals/vendor/01-superadmin.md",
+      "source_sha256": "3c848dfa34fc205de014bb9a9a60d5937f5fb753631fca297be44c814d590ebb",
+      "sha256": "1643f1de14b943b17fbcc0f87c0e9edb441da7193a5b1e7453021854e99d2ac4",
+      "bytes": 95346,
+      "pages": 8,
+      "role": "суперадминистратор вендора",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "vendor/Партнер_Суперадминистратор_Шпаргалка.pdf",
+      "audience": "vendor",
+      "format": "pdf",
+      "source": "docs/11-manuals/vendor/01-superadmin-cheatsheet.md",
+      "source_sha256": "35e64343128b3ae47b0ad338c25142f0dfce54cfcc3775b09603e1260ea60e30",
+      "sha256": "092ea16cd372e203295b68b2e3a2e1566f94cc4fab8057a7587e06f357b84ad7",
+      "bytes": 70659,
+      "pages": 1,
+      "role": "суперадминистратор вендора",
+      "version": "1.0",
+      "status": "approved"
+    }
+  ],
+  "sources": [
+    {
+      "path": "docs/11-manuals/customer/02-administrator.md",
+      "sha256": "44dccdefca510c2a69334af07bdaad64580c9471a66ee85f50a429f5e9aa249b",
+      "title": "Администратор клиента: установка и эксплуатация",
+      "role": "администратор клиента (ИТ-специалист покупателя)",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "docs/11-manuals/customer/02-administrator-cheatsheet.md",
+      "sha256": "72c16bea2aef7fc602615a3255914f31a66de5b91778d56825d2bc149d381d19",
+      "title": "Администратор: шпаргалка",
+      "role": "администратор клиента",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "docs/11-manuals/customer/03-director.md",
+      "sha256": "3222605e58536cb511a1123998be1b422ea213623476fc46283ff1d8529dc987",
+      "title": "Директор: политика, ставки, доля и закрытие месяца",
+      "role": "директор (владелец проекта)",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "docs/11-manuals/customer/03-director-cheatsheet.md",
+      "sha256": "88cbf4cb6c37f03be3bf53df941033aa8cfeb3385df21caf223eb1ff80d72775",
+      "title": "Директор: шпаргалка",
+      "role": "директор",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "docs/11-manuals/customer/04-developer.md",
+      "sha256": "48f44941313366b7512e1e7a07f6c13d62ce41394a9620d6cb84c423661f4b72",
+      "title": "Разработчик: agent kit, сессии и дайджест",
+      "role": "разработчик (участник проекта)",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "docs/11-manuals/customer/04-developer-cheatsheet.md",
+      "sha256": "a58116a1e679fcdced4c9296f2c0575f5d587458e418176f636ecc0fb7ecd668",
+      "title": "Разработчик: шпаргалка",
+      "role": "разработчик",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "docs/11-manuals/customer/05-lawyer.md",
+      "sha256": "571ba62061ae8c59e50c9d0d03fb6e77b3495ae1e63d91bf5f8e058463380af0",
+      "title": "Юрист: гейты, шаблоны, PDF и фиксация доли",
+      "role": "юрист клиента",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "docs/11-manuals/customer/06-accountant.md",
+      "sha256": "602c18837d97364eede175041e8f1ce428137438f4dc10f5987b87bd8f41c658",
+      "title": "Бухгалтер: сверка начислений и закрытие месяца",
+      "role": "бухгалтер клиента",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "docs/11-manuals/vendor/01-superadmin.md",
+      "sha256": "3c848dfa34fc205de014bb9a9a60d5937f5fb753631fca297be44c814d590ebb",
+      "title": "Суперадминистратор: лицензии, релизы, внедрение и поддержка",
+      "role": "суперадминистратор вендора",
+      "version": "1.0",
+      "status": "approved"
+    },
+    {
+      "path": "docs/11-manuals/vendor/01-superadmin-cheatsheet.md",
+      "sha256": "35e64343128b3ae47b0ad338c25142f0dfce54cfcc3775b09603e1260ea60e30",
+      "title": "Суперадминистратор: шпаргалка",
+      "role": "суперадминистратор вендора",
+      "version": "1.0",
+      "status": "approved"
+    }
+  ]
+}

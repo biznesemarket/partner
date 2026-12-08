@@ -60,7 +60,7 @@ def init(
     dry_run: bool = typer.Option(False, "--dry-run", help="Только предпросмотр"),
     root: pathlib.Path = typer.Option(pathlib.Path("."), help="Корень репозитория клиента"),
 ) -> None:
-    """Мастер настройки: 10 обязательных вопросов, опциональные можно пропустить."""
+    """Мастер настройки: 8 обязательных вопросов, опциональные можно пропустить."""
     if demo:
         answers = wizard.WizardAnswers.demo()
     else:

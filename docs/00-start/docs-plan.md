@@ -265,6 +265,30 @@ docs-сайт — tools/build_docs_site.py, только approved, артефа�
 | docs/10-gtm/positioning.md | продажи | approved | 1.0 (D9.1) |
 | docs/10-gtm/licensing-pricing.md | продажи, юрист | approved | 1.0 (D9.2) |
 
+### 5.1 Мануалы «Партнер кодер» (v1.3, 2026-11-30)
+
+| Путь | Аудитория | Статус | Версия |
+|---|---|---|---|
+| docs/11-manuals/README.md | все | approved | 1.0 |
+| docs/11-manuals/00-role-map.md | все | approved | 1.0 |
+| docs/11-manuals/07-faq.md | все | approved | 1.0 |
+| docs/11-manuals/08-security-privacy.md | все | approved | 1.0 |
+| docs/11-manuals/09-glossary-simple.md | все | approved | 1.0 |
+| docs/11-manuals/customer/02-administrator.md | администратор | approved | 1.0 |
+| docs/11-manuals/customer/02-administrator-cheatsheet.md | администратор | approved | 1.0 |
+| docs/11-manuals/customer/03-director.md | директор | approved | 1.0 |
+| docs/11-manuals/customer/03-director-cheatsheet.md | директор | approved | 1.0 |
+| docs/11-manuals/customer/04-developer.md | разработчик | approved | 1.0 |
+| docs/11-manuals/customer/04-developer-cheatsheet.md | разработчик | approved | 1.0 |
+| docs/11-manuals/customer/05-lawyer.md | юрист | approved | 1.0 |
+| docs/11-manuals/customer/06-accountant.md | бухгалтер | approved | 1.0 |
+| docs/11-manuals/vendor/01-superadmin.md | суперадминистратор | approved | 1.0 |
+| docs/11-manuals/vendor/01-superadmin-cheatsheet.md | суперадминистратор | approved | 1.0 |
+
+Вендорские документы (`docs/11-manuals/vendor/`) не публикуются на
+клиентском docs-сайте (`tools/build_docs_site.py` исключает префикс) и
+не входят в клиентский ZIP (`tools/build_manuals.py`).
+
 ## 6. Оценка и порядок
 
 | Итерация | Оценка | Зависимости |

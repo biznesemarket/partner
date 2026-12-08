@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import html
 import pathlib
+import posixpath
 import re
 import shutil
 
@@ -28,6 +29,8 @@ except ImportError:  # pragma: no cover
 
 APPROVED_MARKERS = ("approved", "принято", "действует", "реализовано")
 DRAFT_MARKERS = ("draft", "черновик", "на утверждении")
+# Вендорские руководства не публикуются на клиентском docs-сайте.
+EXCLUDED_PREFIXES = ("docs/11-manuals/vendor/", "docs/09-delivery/")
 SITE_CSS = """
 :root { --ink:#1a1d21; --paper:#ffffff; --accent:#0b62c4; --line:#e3e7ec; }
 * { box-sizing: border-box; }
@@ -112,6 +115,7 @@ GROUP_TITLES = {
     "07-ops": "Эксплуатация",
     "08-guides": "Руководства",
     "10-gtm": "Поставки и тарифы",
+    "11-manuals": "Руководства «Партнер кодер»",
 }
 
 
@@ -125,8 +129,11 @@ def build(root: pathlib.Path, out: pathlib.Path) -> tuple[int, int]:
     rendered: dict[str, str] = {}
 
     for path in docs:
-        text = path.read_text(encoding="utf-8")
         rel = path.relative_to(root).as_posix()
+        if rel.startswith(EXCLUDED_PREFIXES):
+            skipped += 1
+            continue
+        text = path.read_text(encoding="utf-8")
         status = resolve_status(text, registry, rel)
         if not is_approved(status):
             skipped += 1
@@ -162,8 +169,39 @@ def _nav(published: list[tuple[str, str]], current: str | None = None) -> str:
     return "\n".join(parts)
 
 
+_HREF_RE = re.compile(r'href="([^"]+)"')
+
+
+def _rewrite_links(body: str, rel: str, published: set[str]) -> str:
+    """Относительные .md-ссылки → страницы docs-сайта (docs__...html)."""
+
+    def replace(match: re.Match) -> str:
+        href = match.group(1)
+        if href.startswith(("http://", "https://", "mailto:", "#", "/")):
+            return match.group(0)
+        if href == "index.html" or ".md" not in href:
+            return match.group(0)
+        path, _, anchor = href.partition("#")
+        if not path.endswith(".md"):
+            return match.group(0)
+        target = (
+            posixpath.normpath(path)
+            if path.startswith("docs/")
+            else posixpath.normpath(posixpath.join(posixpath.dirname(rel), path))
+        )
+        if target not in published:
+            return match.group(0)
+        new_href = target.replace("/", "__")[:-3] + ".html"
+        if anchor:
+            new_href += "#" + anchor
+        return f'href="{new_href}"'
+
+    return _HREF_RE.sub(replace, body)
+
+
 def _page(rel: str, body: str, published, root: pathlib.Path) -> str:
     title = next(t for r, t in published if r == rel)
+    body = _rewrite_links(body, rel, {r for r, _ in published})
     crumbs = " / ".join(
         f'<a href="index.html">{_b}</a>' if i == 0 else html.escape(_b)
         for i, _b in enumerate(rel.split("/")[:-1])
@@ -201,9 +239,10 @@ def _index(published: list[tuple[str, str]]) -> str:
 <h1>Документация «Партнера»</h1>
 <p>Самохост-система учета времени работы разработчика с ИИ-агентами и
 ежедневного начисления денежных вознаграждений и проектных долей
-(фантомный динамический пул 30%). Установка —
+(ADR-0027: проектные доли, рублёвый порог, лимит 100%). Установка —
 <a href="docs__07-ops__installation.html">installation.md</a>,
-эксплуатация — <a href="docs__07-ops__runbook.html">runbook.md</a>.</p>
+эксплуатация — <a href="docs__07-ops__runbook.html">runbook.md</a>,
+руководства — <a href="docs__11-manuals__README.html">docs/11-manuals</a>.</p>
 <p>Публикуются только документы со статусом <strong>approved</strong>
 (см. docs-plan.md §5). Всего опубликовано: {len(published)}.</p>
 </main></div>
@@ -222,7 +261,7 @@ def main() -> int:
     root = pathlib.Path(args.root).resolve()
     out = pathlib.Path(args.out).resolve()
     n, skipped = build(root, out)
-    print(f"docs-site: опубликовано {n}, пропущено (не approved) {skipped} → {out}")
+    print(f"docs-site: опубликовано {n}, пропущено (не approved или исключено) {skipped} → {out}")
     return 0
 
 

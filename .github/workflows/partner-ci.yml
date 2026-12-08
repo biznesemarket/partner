@@ -50,6 +50,32 @@ jobs:
           name: docs-site-${{ matrix.os }}
           path: docs-site/
 
+  manuals:
+    name: manuals
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Установить пакет и зависимости сборки руководств
+        run: pip install --constraint constraints.txt -e ".[dev,server,docs]"
+      - name: Проверить исходники, ссылки и вендорскую изоляцию
+        run: python tools/build_manuals.py --check
+      - name: Собрать PDF/DOCX/MANIFEST
+        run: python tools/build_manuals.py --out /tmp/partner-manuals
+      - name: Проверить manifest и клиентский архив
+        run: |
+          test -f /tmp/partner-manuals/MANIFEST.json
+          test -f /tmp/partner-manuals/Партнер_Кодер_клиент.zip
+          test -f /tmp/partner-manuals/vendor/Партнер_Суперадминистратор.pdf
+          ! unzip -l /tmp/partner-manuals/Партнер_Кодер_клиент.zip | grep -q vendor
+      - name: Артефакт руководств
+        uses: actions/upload-artifact@v4
+        with:
+          name: partner-manuals
+          path: /tmp/partner-manuals/
+
   postgres-smoke:
     name: postgres-smoke
     runs-on: ubuntu-latest
