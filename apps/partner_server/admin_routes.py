@@ -288,7 +288,7 @@ def set_subscription_page(
             request, "company.html", data, status_code=admin_err.status,
             auth_context=context,
         )
-    return RedirectResponse(f"/app/companies/{tenant_id}", status_code=303)
+    return RedirectResponse(f"/app/companies/{tenant.tenant_id}", status_code=303)
 
 
 @router.post("/app/companies/{tenant_id}/invoices", include_in_schema=False)
@@ -323,7 +323,7 @@ def create_invoice_page(
             request, "company.html", data, status_code=err.status,
             auth_context=context,
         )
-    return RedirectResponse(f"/app/companies/{tenant_id}", status_code=303)
+    return RedirectResponse(f"/app/companies/{tenant.tenant_id}", status_code=303)
 
 
 @router.post(
@@ -358,7 +358,7 @@ def pay_invoice_page(
             request, "company.html", data, status_code=err.status,
             auth_context=context,
         )
-    return RedirectResponse(f"/app/companies/{tenant_id}", status_code=303)
+    return RedirectResponse(f"/app/companies/{tenant.tenant_id}", status_code=303)
 
 
 @router.post(
@@ -390,7 +390,7 @@ def void_invoice_page(
             request, "company.html", data, status_code=err.status,
             auth_context=context,
         )
-    return RedirectResponse(f"/app/companies/{tenant_id}", status_code=303)
+    return RedirectResponse(f"/app/companies/{tenant.tenant_id}", status_code=303)
 
 
 @router.post("/app/companies/{tenant_id}/licenses", include_in_schema=False)
@@ -495,7 +495,7 @@ def revoke_license_page(
             request, "company.html", data, status_code=err.status,
             auth_context=context,
         )
-    return RedirectResponse(f"/app/companies/{tenant_id}", status_code=303)
+    return RedirectResponse(f"/app/companies/{tenant.tenant_id}", status_code=303)
 
 
 
